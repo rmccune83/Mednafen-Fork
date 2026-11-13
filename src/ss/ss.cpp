@@ -49,6 +49,7 @@ using namespace Mednafen;
 #include "stvio.h"
 #include "cdb.h"
 #include "vdp1.h"
+#include "vdp1_hwr.h"
 #include "vdp2.h"
 #include "scu.h"
 #include "cart.h"
@@ -988,6 +989,7 @@ static MDFN_COLD void Cleanup(void)
  CART_Kill();
 
  DBG_Kill();
+ VDP1::HWR_Kill();
  VDP1::Kill();
  VDP2::Kill();
  SOUND_Kill();
@@ -1513,6 +1515,7 @@ static void MDFN_COLD InitCommon(unsigned cpucache_emumode, unsigned horrible_ha
   STVIO_Init(sgi);
 
  VDP1::Init();
+ VDP1::HWR_Init(MDFN_GetSettingUI("ss.vdp1.renderer"));
  VDP2::Init(PAL, vdp2_affinity);
  CDB_Init();
  SOUND_Init(cart_type == CART_STV);
@@ -2436,6 +2439,14 @@ static const MDFNSetting_EnumList HH_List[] =
  { NULL, 0 },
 };
 
+static const MDFNSetting_EnumList VDP1Renderer_List[] =
+{
+ { "software", VDP1::RENDERER_SOFTWARE, gettext_noop("Software"), gettext_noop("The reference renderer.  Always used for everything the emulated system can observe, regardless of this setting.") },
+ { "opengl", VDP1::RENDERER_OPENGL, gettext_noop("OpenGL (experimental)"), gettext_noop("Requires OpenGL 3.3.  Currently a proof of concept: polygons are additionally rendered on the GPU and compared against the software renderer's output, with statistics printed to the console; what is displayed is not affected.  Falls back to software if OpenGL initialization fails.") },
+
+ { NULL, 0 },
+};
+
 static const MDFNSetting SSSettings[] =
 {
  { "ss.bios_jp", MDFNSF_EMU_STATE | MDFNSF_CAT_PATH, gettext_noop("Path to the Japan ROM BIOS"), NULL, MDFNST_STRING, "sega_101.bin" },
@@ -2496,6 +2507,8 @@ static const MDFNSetting SSSettings[] =
 
  { "ss.slstartp", MDFNSF_NOFLAGS, gettext_noop("First displayed scanline in PAL mode."), NULL, MDFNST_INT, "0", "-16", "271" },
  { "ss.slendp", MDFNSF_NOFLAGS, gettext_noop("Last displayed scanline in PAL mode."), NULL, MDFNST_INT, "255", "-16", "271" },
+
+ { "ss.vdp1.renderer", MDFNSF_NOFLAGS, gettext_noop("VDP1 renderer."), gettext_noop("Takes effect when a game is loaded."), MDFNST_ENUM, "software", NULL, NULL, NULL, NULL, VDP1Renderer_List },
 
  { "ss.affinity.vdp2", MDFNSF_NOFLAGS, gettext_noop("VDP2 rendering thread CPU affinity mask."), gettext_noop("Set to 0 to disable changing affinity."), MDFNST_UINT, "0", "0x0000000000000000", "0xFFFFFFFFFFFFFFFF" },
 

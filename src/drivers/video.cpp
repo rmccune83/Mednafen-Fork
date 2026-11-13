@@ -2031,3 +2031,92 @@ float Video_PtoV_J(const int32 inv, const bool axis, const bool scr_scale)
  else
   return inv * JoyGunTranslate[axis].mul - JoyGunTranslate[axis].sub;
 }
+
+//
+// Offscreen OpenGL context support for emulation modules; see mednafen-driver.h.
+//
+#include <new>
+
+struct Mednafen::MDFND_OSGLContext
+{
+ SDL_Window* win;
+ SDL_GLContext ctx;
+};
+
+MDFND_OSGLContext* Mednafen::MDFND_OSGL_Create(unsigned major, unsigned minor) noexcept
+{
+ if(!SDL_WasInit(SDL_INIT_VIDEO))
+  return nullptr;
+ //
+ // Creating a context makes it current on this thread, so remember what was current(if anything) to restore it afterward.
+ //
+ SDL_Window* const prev_win = SDL_GL_GetCurrentWindow();
+ SDL_GLContext const prev_ctx = SDL_GL_GetCurrentContext();
+ SDL_Window* win = nullptr;
+ SDL_GLContext ctx = nullptr;
+
+ SDL_GL_ResetAttributes();
+ SDL_GL_SetAttribute(SDL_GL_ACCELERATED_VISUAL, 1);
+ SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+ SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major);
+ SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
+ SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 0);
+ SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+ SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+
+ if((win = SDL_CreateWindow("Mednafen Offscreen GL", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN)))
+  ctx = SDL_GL_CreateContext(win);
+
+ // Don't leave our attributes lying around to affect contexts created later by Video_Sync().
+ SDL_GL_ResetAttributes();
+
+ if(ctx)
+  SDL_GL_MakeCurrent(win, nullptr);
+
+ if(prev_win && prev_ctx)
+  SDL_GL_MakeCurrent(prev_win, prev_ctx);
+
+ if(!ctx)
+ {
+  if(win)
+   SDL_DestroyWindow(win);
+
+  return nullptr;
+ }
+ //
+ //
+ MDFND_OSGLContext* ret = new(std::nothrow) MDFND_OSGLContext;
+
+ if(!ret)
+ {
+  SDL_GL_DeleteContext(ctx);
+  SDL_DestroyWindow(win);
+
+  return nullptr;
+ }
+
+ ret->win = win;
+ ret->ctx = ctx;
+
+ return ret;
+}
+
+bool Mednafen::MDFND_OSGL_MakeCurrent(MDFND_OSGLContext* ctx, bool current) noexcept
+{
+ return !SDL_GL_MakeCurrent(ctx->win, current ? ctx->ctx : nullptr);
+}
+
+void* Mednafen::MDFND_OSGL_GetProcAddress(MDFND_OSGLContext* ctx, const char* name) noexcept
+{
+ return SDL_GL_GetProcAddress(name);
+}
+
+void Mednafen::MDFND_OSGL_Destroy(MDFND_OSGLContext* ctx) noexcept
+{
+ if(ctx)
+ {
+  SDL_GL_DeleteContext(ctx->ctx);
+  SDL_DestroyWindow(ctx->win);
+  delete ctx;
+ }
+}

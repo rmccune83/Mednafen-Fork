@@ -2172,7 +2172,9 @@ static bool MSW_GetArgcArgv(int *argc, char ***argv)
 extern "C"
 {
  void __set_app_type(int);
- extern int mingw_app_type;
+ // Only the patched mingw-w64 CRT (mswin/mingw-w64-v5.0.3-win9x.patch) provides
+ // this; stock CRTs do not, so define it weakly here so either kind links.
+ int mingw_app_type __attribute__((weak)) = 0;
 }
 __attribute__((force_align_arg_pointer))	// Not sure what's going on to cause this to be needed.
 #endif

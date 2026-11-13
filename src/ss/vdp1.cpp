@@ -45,6 +45,7 @@
 #include "vdp1.h"
 #include "vdp2.h"
 #include "vdp1_common.h"
+#include "vdp1_hwr.h"
 
 enum : int { VDP1_UpdateTimingGran = 263 };
 enum : int { VDP1_IdleTimingGran = 1019 };
@@ -289,6 +290,9 @@ void Reset(bool powering_up)
   LocalX = 0;
   LocalY = 0;
  }
+
+ if(MDFN_UNLIKELY(HWR_Active))
+  HWR_Invalidate();
 
  FBDrawWhich = 0;
  FBDrawWhichPtr = FB[FBDrawWhich];
@@ -744,6 +748,8 @@ static INLINE void DoDrawing(void)
     {
      DrawingActive = false;
      VRAMUsageEnd();
+     if(MDFN_UNLIKELY(HWR_Active))
+      HWR_PassEnd(false);
      goto Breakout;
     }
     else
@@ -772,6 +778,9 @@ static INLINE void DoDrawing(void)
      VDP1_EAT_CLOCKS(command_table[CommandData[0] & 0xF](CommandData));
      if(!(CommandData[0] & 0x8))
      {
+      if(MDFN_UNLIKELY(HWR_Active))
+       HWR_CmdBegin(CommandData);
+
       for(;;)
       {
        int32 cycles;
@@ -783,6 +792,9 @@ static INLINE void DoDrawing(void)
 
        VDP1_EAT_CLOCKS(cycles);
       }
+
+      if(MDFN_UNLIKELY(HWR_Active))
+       HWR_CmdEnd(CommandData);
      }
     }
    }
@@ -791,6 +803,8 @@ static INLINE void DoDrawing(void)
     SS_DBGTI(SS_DBG_VDP1, "[VDP1] Drawing finished at 0x%05x", CurCommandAddr);
     DrawingActive = false;
     VRAMUsageEnd();
+    if(MDFN_UNLIKELY(HWR_Active))
+     HWR_PassEnd(false);
 
     EDSR |= 0x2;	// TODO: Does EDSR reflect IRQ out status?
 
@@ -876,6 +890,9 @@ static void StartDrawing(void)
  if(DrawingActive)
  {
   SS_DBGTI(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing interrupted by new drawing start request.");
+
+  if(MDFN_UNLIKELY(HWR_Active))
+   HWR_PassEnd(true);
  }
 
  SS_DBGTI(SS_DBG_VDP1, "[VDP1] Started drawing to framebuffer %d.", FBDrawWhich);
@@ -890,6 +907,9 @@ static void StartDrawing(void)
  VRAMUsageStart();
 
  CycleCounter = VDP1_UpdateTimingGran;
+
+ if(MDFN_UNLIKELY(HWR_Active))
+  HWR_PassBegin();
 }
 
 void SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_status, const bool new_vb_status)
@@ -980,6 +1000,8 @@ void SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_status, 
      SS_DBGTI(SS_DBG_WARNING | SS_DBG_VDP1, "[VDP1] Drawing aborted by framebuffer swap.");
      DrawingActive = false;
      VRAMUsageEnd();
+     if(MDFN_UNLIKELY(HWR_Active))
+      HWR_PassEnd(true);
     }
 
     FBDrawWhich = !FBDrawWhich;
@@ -1173,6 +1195,8 @@ static INLINE void WriteReg(const unsigned which, const uint16 value)
 	{
 	 DrawingActive = false;
          VRAMUsageEnd();
+	 if(MDFN_UNLIKELY(HWR_Active))
+	  HWR_PassEnd(true);
 	 if(CycleCounter < 0)
 	  CycleCounter = 0;
 	 nt = SH7095_mem_timestamp + VDP1_IdleTimingGran;
@@ -1260,6 +1284,9 @@ MDFN_FASTCALL void Write8_DB(uint32 A, uint16 DB)
    FBA = (FBA & 0x1FF) | ((FBA << 1) & 0x3FC00) | ((FBA >> 8) & 0x200);
 
   ne16_wbo_be<uint8>(FB[FBDrawWhich], FBA & 0x3FFFF, DB >> (((A & 1) ^ 1) << 3) );
+
+  if(MDFN_UNLIKELY(HWR_Active))
+   HWR_FBWrite();
   return;
  }
 
@@ -1289,6 +1316,9 @@ MDFN_FASTCALL void Write16_DB(uint32 A, uint16 DB)
    FBA = (FBA & 0x1FF) | ((FBA << 1) & 0x3FC00) | ((FBA >> 8) & 0x200);
 
   FB[FBDrawWhich][(FBA >> 1) & 0x1FFFF] = DB;
+
+  if(MDFN_UNLIKELY(HWR_Active))
+   HWR_FBWrite();
   return;
  }
 
@@ -1478,6 +1508,9 @@ void StateAction(StateMem* sm, const unsigned load, const bool data_only)
 
  if(load)
  {
+  if(MDFN_UNLIKELY(HWR_Active))
+   HWR_Invalidate();
+
   CurCommandAddr &= 0x3FFFF;
   if(RetCommandAddr >= 0)
    RetCommandAddr &= 0x3FFFF;

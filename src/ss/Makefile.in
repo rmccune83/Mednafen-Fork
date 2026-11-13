@@ -139,6 +139,7 @@ am_libss_a_OBJECTS = db.$(OBJEXT) stvio.$(OBJEXT) ak93c45.$(OBJEXT) \
 	ss.$(OBJEXT) scu_dsp_gen.$(OBJEXT) scu_dsp_mvi.$(OBJEXT) \
 	scu_dsp_jmp.$(OBJEXT) scu_dsp_misc.$(OBJEXT) vdp1.$(OBJEXT) \
 	vdp1_line.$(OBJEXT) vdp1_sprite.$(OBJEXT) vdp1_poly.$(OBJEXT) \
+	vdp1_hwr.$(OBJEXT) \
 	vdp2.$(OBJEXT) vdp2_render.$(OBJEXT) smpc.$(OBJEXT) \
 	input/multitap.$(OBJEXT) input/gamepad.$(OBJEXT) \
 	input/3dpad.$(OBJEXT) input/mouse.$(OBJEXT) \
@@ -170,6 +171,7 @@ am__depfiles_remade = ./$(DEPDIR)/ak93c45.Po ./$(DEPDIR)/cart.Po \
 	./$(DEPDIR)/scu_dsp_misc.Po ./$(DEPDIR)/scu_dsp_mvi.Po \
 	./$(DEPDIR)/smpc.Po ./$(DEPDIR)/sound.Po ./$(DEPDIR)/ss.Po \
 	./$(DEPDIR)/ssf.Po ./$(DEPDIR)/stvio.Po ./$(DEPDIR)/vdp1.Po \
+	./$(DEPDIR)/vdp1_hwr.Po \
 	./$(DEPDIR)/vdp1_line.Po ./$(DEPDIR)/vdp1_poly.Po \
 	./$(DEPDIR)/vdp1_sprite.Po ./$(DEPDIR)/vdp2.Po \
 	./$(DEPDIR)/vdp2_render.Po cart/$(DEPDIR)/ar4mp.Po \
@@ -419,7 +421,7 @@ libss_a_SOURCES = db.cpp stvio.cpp ak93c45.cpp cdb.cpp sound.cpp \
 	cart/extram.cpp cart/rom.cpp cart/ar4mp.cpp cart/stv.cpp \
 	ss.cpp scu_dsp_gen.cpp scu_dsp_mvi.cpp scu_dsp_jmp.cpp \
 	scu_dsp_misc.cpp vdp1.cpp vdp1_line.cpp vdp1_sprite.cpp \
-	vdp1_poly.cpp vdp2.cpp vdp2_render.cpp smpc.cpp \
+	vdp1_poly.cpp vdp1_hwr.cpp vdp2.cpp vdp2_render.cpp smpc.cpp \
 	input/multitap.cpp input/gamepad.cpp input/3dpad.cpp \
 	input/mouse.cpp input/wheel.cpp input/mission.cpp \
 	input/gun.cpp input/keyboard.cpp input/jpkeyboard.cpp
@@ -537,6 +539,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ssf.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/stvio.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/vdp1.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/vdp1_hwr.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/vdp1_line.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/vdp1_poly.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/vdp1_sprite.Po@am__quote@ # am--include-marker
@@ -723,6 +726,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/ssf.Po
 	-rm -f ./$(DEPDIR)/stvio.Po
 	-rm -f ./$(DEPDIR)/vdp1.Po
+	-rm -f ./$(DEPDIR)/vdp1_hwr.Po
 	-rm -f ./$(DEPDIR)/vdp1_line.Po
 	-rm -f ./$(DEPDIR)/vdp1_poly.Po
 	-rm -f ./$(DEPDIR)/vdp1_sprite.Po
@@ -803,6 +807,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/ssf.Po
 	-rm -f ./$(DEPDIR)/stvio.Po
 	-rm -f ./$(DEPDIR)/vdp1.Po
+	-rm -f ./$(DEPDIR)/vdp1_hwr.Po
 	-rm -f ./$(DEPDIR)/vdp1_line.Po
 	-rm -f ./$(DEPDIR)/vdp1_poly.Po
 	-rm -f ./$(DEPDIR)/vdp1_sprite.Po

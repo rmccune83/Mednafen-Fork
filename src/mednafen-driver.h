@@ -90,6 +90,31 @@ void MDFND_MidSync(EmulateSpecStruct *espec, const unsigned flags);
 // Called from inside blocking loops on unreliable resources(e.g. netplay).
 bool MDFND_CheckNeedExit(void);
 
+//
+// Optional offscreen OpenGL context support, for emulation modules that want to do their own GPU rendering
+// independently of the driver's presentation path.  A driver that can't provide it returns nullptr from
+// MDFND_OSGL_Create(), and the emulation module must then carry on without it.
+//
+// None of these functions throw.
+//
+struct MDFND_OSGLContext;
+
+// Creates an OpenGL core profile context of at least the specified version, with no visible window.
+// Call only from the thread that called MDFNI_LoadGame().  The context is not current on any thread upon return, and
+// whatever context was current on the calling thread before the call is current again after it.
+MDFND_OSGLContext* MDFND_OSGL_Create(unsigned major, unsigned minor) noexcept;
+
+// Makes the context current(or not current, if 'current' is false) on the calling thread.  A context may only be current
+// on one thread at a time.  Returns false on error.
+bool MDFND_OSGL_MakeCurrent(MDFND_OSGLContext* ctx, bool current) noexcept;
+
+// Returns the address of the named OpenGL function, or nullptr.  The context must be current on the calling thread.
+void* MDFND_OSGL_GetProcAddress(MDFND_OSGLContext* ctx, const char* name) noexcept;
+
+// Destroys the context.  Call only from the thread that called MDFND_OSGL_Create(), and only when the context isn't
+// current on any thread.
+void MDFND_OSGL_Destroy(MDFND_OSGLContext* ctx) noexcept;
+
 void MDFNI_Reset(void);
 void MDFNI_Power(void);
 
