@@ -109,6 +109,7 @@ enum : uint16
  OP_EOS_AT,
 
  // GPU primitive count, fallback count, followed by FBWords framebuffer words to compare against.
+ OP_DUMPREQ,	// Scale experiment: write the framebuffer to a file at the end of this pass.
  OP_END
 };
 
@@ -290,6 +291,15 @@ static void ApplyForceModes(void)
   }
  }
 }
+
+//
+// Experiment: if the environment variable MDFN_SS_VDP1_HWR_SCALE is set to a number from 2 through 8, the GPU framebuffer
+// is that many times larger in each direction, and primitives are drawn by applying the VDP1's own rules to vertex
+// coordinates multiplied by the same number.  There's nothing to compare the result against, so no comparison is made;
+// the framebuffer can be written to a file instead, by setting HWR_DumpRequest to non-zero(from a debugger).
+//
+static unsigned Scale = 1;
+volatile int HWR_DumpRequest = 0;
 
 static std::atomic<int> RTInitStatus;
 static char RTInfo[256];
@@ -904,6 +914,11 @@ void HWR_PassEnd(const bool aborted)
  b[o + 1] = std::min<uint32>(0xFFFF, PassPrims);
  b[o + 2] = std::min<uint32>(0xFFFF, PassFallbacks);
  memcpy(&b[o + 3], FBDrawWhichPtr, FBWords * sizeof(uint16));
+
+ const bool dump_req = (MDFN_UNLIKELY(HWR_DumpRequest) && PassPrims);
+
+ if(dump_req)
+  b[o + 0] = OP_DUMPREQ;	// Same layout as OP_END.
  //
  //
  bool queued = false;
@@ -920,6 +935,9 @@ void HWR_PassEnd(const bool aborted)
 
  if(queued)
  {
+  if(dump_req)
+   HWR_DumpRequest = 0;
+
   CurPass = nullptr;
   MThreading::Sem_Post(QSem);
  }
@@ -1070,6 +1088,7 @@ layout(location = 3) in ivec4 aT2;
 layout(location = 4) in ivec4 aC;
 layout(location = 5) in ivec4 aU;
 uniform int uSerialBase;
+uniform int uScale;
 flat out int vSerial;
 flat out ivec4 vP;	// x0, y0, flags, category
 flat out ivec4 vL;	// x-major, major length, minor length, error offset
@@ -1203,7 +1222,7 @@ void main()
   float be = b0 + 0.5 + (ae - (a0 + 0.5)) * slope + mix(-hw0, hw1, j);
   vec2 pos = xmaj ? vec2(ae, be) : vec2(be, ae);
 
-  gl_Position = vec4(pos.x / 256.0 - 1.0, pos.y / 128.0 - 1.0, 0.0, 1.0);
+  gl_Position = vec4(pos.x / (256.0 * float(uScale)) - 1.0, pos.y / (128.0 * float(uScale)) - 1.0, 0.0, 1.0);
  }
 }
 )";
@@ -1212,6 +1231,7 @@ static const char* const FragmentShaderSrc = R"(#version 330 core
 uniform usampler2D uVRAM;
 uniform usampler2D uBg;
 uniform usampler2D uCLUT;
+uniform int uScale;
 flat in ivec4 vP;
 flat in ivec4 vL;
 flat in ivec4 vL2;
@@ -1318,7 +1338,7 @@ void main()
    discard;
  }
 
- if((mode & 0x100) != 0 && ((f.x ^ f.y) & 1) != 0)
+ if((mode & 0x100) != 0 && (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0)
   discard;
  //
  // Texel; see TexFetch().
@@ -1551,11 +1571,11 @@ static bool RT_InitGL(void)
  // Framebuffer: raw VDP1 framebuffer words, not colors, plus the category of the primitive that drew each pixel.
  //
  GLVRAMTex = MakeTexture(TU_VRAM, HGL_R16UI, 512, VRAMWords / 512, HGL_RED_INTEGER);
- GLBgTex = MakeTexture(TU_BG, HGL_RGBA16UI, FBW, FBH, HGL_RGBA_INTEGER);
+ GLBgTex = MakeTexture(TU_BG, HGL_RGBA16UI, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER);
  GLCLUTTex = MakeTexture(TU_CLUT, HGL_R16UI, 16, CLUTRowsMax, HGL_RED_INTEGER);
  CLUTRows = 0;
  CurCLUTRow = -1;
- GLTex = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW, FBH, HGL_RGBA_INTEGER);
+ GLTex = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER);
 
  glGenFramebuffers(1, &GLFBO);
  glBindFramebuffer(HGL_FRAMEBUFFER, GLFBO);
@@ -1575,7 +1595,7 @@ static bool RT_InitGL(void)
  }
 
  // Row 0 of the texture is line 0 of the VDP1 framebuffer; there's no vertical flip anywhere.
- glViewport(0, 0, FBW, FBH);
+ glViewport(0, 0, FBW * Scale, FBH * Scale);
  //
  // Shaders
  //
@@ -1616,6 +1636,7 @@ static bool RT_InitGL(void)
   glUniform1i(glGetUniformLocation(GLProg, "uVRAM"), TU_VRAM);
   glUniform1i(glGetUniformLocation(GLProg, "uBg"), TU_BG);
   glUniform1i(glGetUniformLocation(GLProg, "uCLUT"), TU_CLUT);
+  glUniform1i(glGetUniformLocation(GLProg, "uScale"), Scale);
   GLSerialBaseLoc = glGetUniformLocation(GLProg, "uSerialBase");
  }
  //
@@ -1762,7 +1783,7 @@ static struct
 {
  bool full_valid;		// The copy covers the primitive, and reflects everything but the lines in InstBuf.
  int32 x0, y0, x1, y1;		// Area of the primitive, clamped to the framebuffer.
- uint32 rows[2048 / 32];	// Rows used by the lines in InstBuf.
+ uint32 rows[16384 / 32];	// Rows used by the lines in InstBuf.
 } RMW;
 
 static void RT_Flush(void);
@@ -1771,8 +1792,8 @@ static void RT_CopyBg(int32 x0, int32 y0, int32 x1, int32 y1)
 {
  x0 = std::max<int32>(x0, 0);
  y0 = std::max<int32>(y0, 0);
- x1 = std::min<int32>(x1, FBW - 1);
- y1 = std::min<int32>(y1, FBH - 1);
+ x1 = std::min<int32>(x1, FBW * Scale - 1);
+ y1 = std::min<int32>(y1, FBH * Scale - 1);
 
  if(x0 <= x1 && y0 <= y1)
  {
@@ -1784,14 +1805,15 @@ static void RT_CopyBg(int32 x0, int32 y0, int32 x1, int32 y1)
 // Call before adding each line of a primitive that reads the framebuffer.
 static void RT_RMWLine(const line_vertex& p0, const line_vertex& p1)
 {
- const int32 ax = sign_x_to_s32(11, p0.x);
- const int32 ay = sign_x_to_s32(11, p0.y);
- const int32 bx = sign_x_to_s32(11, p1.x);
- const int32 by = sign_x_to_s32(11, p1.y);
+ const bool wide = (Scale > 1);
+ const int32 ax = wide ? p0.x : sign_x_to_s32(11, p0.x);
+ const int32 ay = wide ? p0.y : sign_x_to_s32(11, p0.y);
+ const int32 bx = wide ? p1.x : sign_x_to_s32(11, p1.x);
+ const int32 by = wide ? p1.y : sign_x_to_s32(11, p1.y);
 
  if(ay == by)
  {
-  const unsigned row = ay & 0x7FF;
+  const unsigned row = ay & 0x3FFF;
 
   if(!RMW.full_valid || (RMW.rows[row >> 5] & (1U << (row & 0x1F))))
   {
@@ -1818,14 +1840,52 @@ static void RT_RMWLine(const line_vertex& p0, const line_vertex& p1)
 static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bool aa, const bool textured, const uint32 tex_base, const bool force)
 {
  const uint16 mode = pr.mode;
+ const bool wide = (Scale > 1);
+ const int32 S = Scale;
+ // Clipping bounds in framebuffer pixels.
+ const int32 c_scx = (pr.scx & 0x3FF) * S + (S - 1);
+ const int32 c_scy = (pr.scy & 0x3FF) * S + (S - 1);
+ const int32 c_ux0 = (pr.ux0 & 0x3FF) * S;
+ const int32 c_uy0 = (pr.uy0 & 0x3FF) * S;
+ const int32 c_ux1 = (pr.ux1 & 0x3FF) * S + (S - 1);
+ const int32 c_uy1 = (pr.uy1 & 0x3FF) * S + (S - 1);
  bool clipped = false;
 
- p0.x &= 0x1FFF;
- p0.y &= 0x1FFF;
- p1.x &= 0x1FFF;
- p1.y &= 0x1FFF;
+ if(wide)
+ {
+  // Same tests as below, without the 13-bit arithmetic.
+  if(!(mode & 0x800))
+  {
+   bool swapped;
 
- if(!(mode & 0x800))	// Pre-clipping not disabled
+   if((mode & 0x600) == 0x400)
+   {
+    clipped |= (p0.x > c_ux1 && p1.x > c_ux1) || (p0.x < c_ux0 && p1.x < c_ux0);
+    clipped |= (p0.y > c_uy1 && p1.y > c_uy1) || (p0.y < c_uy0 && p1.y < c_uy0);
+    swapped = (p0.y == p1.y) && (p0.x < c_ux0 || p0.x > c_ux1);
+   }
+   else
+   {
+    clipped |= (p0.x > c_scx && p1.x > c_scx) || (p0.x < 0 && p1.x < 0);
+    clipped |= (p0.y > c_scy && p1.y > c_scy) || (p0.y < 0 && p1.y < 0);
+    swapped = (p0.y == p1.y) && (p0.x < 0 || p0.x > c_scx);
+   }
+
+   if(clipped)
+    p1 = p0;
+   else if(swapped)
+    std::swap(p0, p1);
+  }
+ }
+ else
+ {
+  p0.x &= 0x1FFF;
+  p0.y &= 0x1FFF;
+  p1.x &= 0x1FFF;
+  p1.y &= 0x1FFF;
+ }
+
+ if(!wide && !(mode & 0x800))	// Pre-clipping not disabled
  {
   bool swapped = false;
 
@@ -1854,11 +1914,11 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
   return true;
  //
  //
- const int32 dx = sign_x_to_s32(13, p1.x - p0.x);
- const int32 dy = sign_x_to_s32(13, p1.y - p0.y);
+ const int32 dx = wide ? (p1.x - p0.x) : sign_x_to_s32(13, p1.x - p0.x);
+ const int32 dy = wide ? (p1.y - p0.y) : sign_x_to_s32(13, p1.y - p0.y);
  const int32 max_adx_ady = std::max<int32>(abs(dx), abs(dy));
- const int32 x0 = sign_x_to_s32(11, p0.x);
- const int32 y0 = sign_x_to_s32(11, p0.y);
+ const int32 x0 = wide ? p0.x : sign_x_to_s32(11, p0.x);
+ const int32 y0 = wide ? p0.y : sign_x_to_s32(11, p0.y);
  int16 rec[IN__COUNT];
 
  rec[IN_X0] = x0;
@@ -1877,14 +1937,14 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
  rec[IN_NSTOP] = 0x7FFF;
  rec[IN_FLAGS] = (aa ? INF_AA : 0) | (textured ? INF_TEXTURED : 0);
  rec[IN_CAT] = pr.cat;
- rec[IN_SCX] = pr.scx & 0x3FF;
- rec[IN_SCY] = pr.scy & 0x3FF;
+ rec[IN_SCX] = c_scx;
+ rec[IN_SCY] = c_scy;
  rec[IN_TEXLO] = tex_base & 0x1FF;
  rec[IN_TEXHI] = (tex_base >> 9) & 0x1FF;
- rec[IN_UX0] = pr.ux0 & 0x3FF;
- rec[IN_UY0] = pr.uy0 & 0x3FF;
- rec[IN_UX1] = pr.ux1 & 0x3FF;
- rec[IN_UY1] = pr.uy1 & 0x3FF;
+ rec[IN_UX0] = c_ux0;
+ rec[IN_UY0] = c_uy0;
+ rec[IN_UX1] = c_ux1;
+ rec[IN_UY1] = c_uy1;
 
  if(textured)
  {
@@ -1951,6 +2011,82 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
 }
 
 //
+// Scale experiment: vertices in framebuffer pixels.  A pixel of the original becomes a block of Scale x Scale pixels, so
+// something that covered columns x0 through x1 has to cover Scale * x0 through Scale * x1 + (Scale - 1).  That's done
+// for primitives that are rectangles with horizontal and vertical sides(or else 2D games would have gaps between
+// their tiles); the vertices of anything else are just moved to the middle of their blocks, so that primitives that
+// share vertices keep sharing them.
+//
+static void ScaleVerts(const unsigned type, const unsigned n, int32 (*v)[2])
+{
+ const int32 S = Scale;
+
+ if(type <= 0x4 && n == 4)
+ {
+  const bool ra = (v[0][1] == v[1][1] && v[2][1] == v[3][1] && v[0][0] == v[3][0] && v[1][0] == v[2][0]);
+  const bool rb = (v[0][0] == v[1][0] && v[2][0] == v[3][0] && v[0][1] == v[3][1] && v[1][1] == v[2][1]);
+
+  if(ra || rb)
+  {
+   // Which vertices are on the far side, per axis.
+   unsigned side_x = ra ? 0x6 : 0xC;	// Bit per vertex
+   unsigned side_y = ra ? 0xC : 0x6;
+
+   if(ra ? (v[0][0] > v[1][0]) : (v[0][0] > v[2][0]))
+    side_x ^= 0xF;
+
+   if(ra ? (v[0][1] > v[2][1]) : (v[0][1] > v[1][1]))
+    side_y ^= 0xF;
+
+   for(unsigned i = 0; i < 4; i++)
+   {
+    v[i][0] = v[i][0] * S + (((side_x >> i) & 1) ? (S - 1) : 0);
+    v[i][1] = v[i][1] * S + (((side_y >> i) & 1) ? (S - 1) : 0);
+   }
+   return;
+  }
+ }
+
+ for(unsigned i = 0; i < n; i++)
+ {
+  v[i][0] = v[i][0] * S + (S >> 1);
+  v[i][1] = v[i][1] * S + (S >> 1);
+ }
+}
+
+// EdgeStepper::Setup() without the 13-bit arithmetic(which Step() doesn't depend on, as long as nothing overflows).
+static void WideEdgeSetup(EdgeStepper& e, const bool gourauden, const line_vertex& p0, const line_vertex& p1, const int32 dmax)
+{
+ const int32 dx = p1.x - p0.x;
+ const int32 dy = p1.y - p0.y;
+ const int32 abs_dx = abs(dx);
+ const int32 abs_dy = abs(dy);
+ const int32 max_adxdy = std::max<int32>(abs_dx, abs_dy);
+
+ e.x = p0.x;
+ e.x_inc = (dx >= 0) ? 1 : -1;
+ e.x_error_inc =  (2 * abs_dx);
+ e.x_error_adj = -(2 * max_adxdy);
+ e.x_error = (max_adxdy - (2 * max_adxdy)) - 1;
+ e.x_error_cmp = (dy < 0) ? -1 : 0;
+
+ e.y = p0.y;
+ e.y_inc = (dy >= 0) ? 1 : -1;
+ e.y_error_inc =  (2 * abs_dy);
+ e.y_error_adj = -(2 * max_adxdy);
+ e.y_error = (max_adxdy - (2 * max_adxdy)) - 1;
+ e.y_error_cmp = (dx < 0) ? -1 : 0;
+
+ e.d_error = dmax - (2 * dmax) - 1;
+ e.d_error_inc =  (2 * max_adxdy);
+ e.d_error_adj = -(2 * dmax);
+ e.d_error_cmp = (((abs_dy > abs_dx) ? dy : dx) < 0) ? -1 : 0;
+
+ if(gourauden)
+  e.g.Setup(max_adxdy + 1, p0.g, p1.g);
+}
+
+//
 // Sprites and polygons; the equivalent of SpriteBase() + SpriteResumeBase(), and CMD_PolygonG_T() + PolygonResumeBase().
 //
 static void RT_ApplyVRAM(const uint16* p);
@@ -1972,7 +2108,66 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
  EdgeStepper e1 = ps.e1;
  VileTex big_t = ps.big_t;
  const uint32 tex_base = ps.tex_base;
- const int32 dmax = ps.iter;
+ const int32 dmax1 = ps.iter;
+ int32 dmax = ps.iter;
+ const bool wide = (Scale > 1);
+
+ if(wide)
+ {
+  int32 v[4][2];
+  line_vertex p[4];
+
+  ComputeVerts(cmd, (int16)r[PR_LX], (int16)r[PR_LY], v);
+  ScaleVerts(cmd[0] & 0x7, 4, v);
+
+  for(unsigned i = 0; i < 4; i++)
+  {
+   p[i].x = v[i][0];
+   p[i].y = v[i][1];
+   p[i].g = 0;
+   p[i].t = 0;
+  }
+
+  if(gourauden)
+  {
+   // The Gouraud table as the VDP1 latched it isn't recorded, but what the edges start and end with is close enough.
+   EdgeStepper t0 = ps.e0;
+   EdgeStepper t1 = ps.e1;
+
+   p[0].g = t0.g.Current();
+   p[1].g = t1.g.Current();
+
+   for(int32 i = 0; i < dmax1; i++)
+   {
+    t0.Step<true>();
+    t1.Step<true>();
+   }
+
+   p[3].g = t0.g.Current();
+   p[2].g = t1.g.Current();
+  }
+
+  dmax =                       abs(p[3].x - p[0].x);
+  dmax = std::max<int32>(dmax, abs(p[3].y - p[0].y));
+  dmax = std::max<int32>(dmax, abs(p[2].x - p[1].x));
+  dmax = std::max<int32>(dmax, abs(p[2].y - p[1].y));
+
+  WideEdgeSetup(e0, gourauden, p[0], p[3], dmax);
+  WideEdgeSetup(e1, gourauden, p[1], p[2], dmax);
+
+  if(textured)
+  {
+   const unsigned cm = (pr.mode >> 3) & 0x7;
+   const uint32 h = cmd[0x5] & 0xFF;
+   const bool v_inv = (cmd[0] >> 5) & 0x1;
+   int32 tv[2];
+
+   tv[0 ^ v_inv] = 0;
+   tv[1 ^ v_inv] = h ? (h - 1) : 0;
+
+   big_t.Setup(dmax + 1, tv[0], tv[1], w >> spr_w_shift_tab[cm]);
+  }
+ }
 
  lp[0].t = lp[1].t = 0;
  lp[0].g = lp[1].g = 0;
@@ -1990,7 +2185,10 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
   uint32 line_tex_base = 0;
 
   // VRAM and register writes made when this line was the next to be drawn.
-  while(MDFN_UNLIKELY(vp < ve && (vp[0] == OP_VRAM_AT || vp[0] == OP_EOS_AT) && (int16)vp[1] >= iter))
+  // (The line numbers are those of the software renderer.)
+  const int32 iter1 = (wide && dmax) ? (int32)((int64)iter * dmax1 / dmax) : iter;
+
+  while(MDFN_UNLIKELY(vp < ve && (vp[0] == OP_VRAM_AT || vp[0] == OP_EOS_AT) && (int16)vp[1] >= iter1))
   {
    if(vp[0] == OP_EOS_AT)
    {
@@ -2057,6 +2255,15 @@ static void RT_AddLines(const RPrim& pr, const uint16* r)
   lp[1].y = sign_x_to_s32(13, cmd[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + ly;
   lp[0].t = lp[1].t = 0;
   lp[0].g = lp[1].g = 0;
+
+  if(Scale > 1)
+  {
+   for(unsigned i = 0; i < 2; i++)
+   {
+    lp[i].x = lp[i].x * (int32)Scale + (int32)(Scale >> 1);
+    lp[i].y = lp[i].y * (int32)Scale + (int32)(Scale >> 1);
+   }
+  }
 
   if(pr.mode & 0x4)
   {
@@ -2128,10 +2335,10 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
   // See RT_RMWLine().
   RT_Flush();
   RMW.full_valid = false;
-  RMW.x0 = x0 - 1;
-  RMW.y0 = y0 - 1;
-  RMW.x1 = x1 + 1;
-  RMW.y1 = y1 + 1;
+  RMW.x0 = (x0 - 1) * (int32)Scale;
+  RMW.y0 = (y0 - 1) * (int32)Scale;
+  RMW.x1 = (x1 + 2) * (int32)Scale - 1;
+  RMW.y1 = (y1 + 2) * (int32)Scale - 1;
  }
 
  if(type >= 0x5)
@@ -2346,6 +2553,75 @@ static void RT_Compare(const uint16* ref, const uint16* init, const unsigned pri
 }
 
 //
+// Scale experiment: end of a pass.  If asked to, writes the framebuffer words to a file: "HWRS", scale(32 bits), the GPU
+// framebuffer(512 * scale by 256 * scale words), and the software renderer's framebuffer(512 by 256 words).
+//
+static std::vector<uint16> WideBuf;
+static unsigned WideDumpCount;
+
+static void RT_WideEnd(const uint16* ref, const unsigned prims, const unsigned fallbacks, const bool dump)
+{
+ uint64 pass;
+
+ MThreading::Mutex_Lock(QMutex);
+ pass = Stats.passes++;
+ Stats.prims += prims;
+ Stats.lines += PassLines;
+ Stats.fallbacks += fallbacks;
+
+ for(unsigned i = 0; i < 0x100; i++)
+  Stats.cat_prims[i] += PassCatPrims[i];
+ MThreading::Mutex_Unlock(QMutex);
+
+ if(dump && !DumpDir.empty())
+ {
+  try
+  {
+   const size_t count = FBWords * Scale * Scale;
+   const uint32 scale = Scale;
+   char fn[64];
+
+   WideBuf.resize(count * 4);
+   glReadPixels(0, 0, FBW * Scale, FBH * Scale, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, WideBuf.data());
+
+   // Line numbers first(debugging aid, as with the comparison dumps), since the words are compacted in place.
+   {
+    std::vector<uint16> ser(count);
+
+    for(size_t i = 0; i < count; i++)
+     ser[i] = WideBuf[(i << 2) + 2];
+
+    trio_snprintf(fn, sizeof(fn), "/wide-%04u.serial", WideDumpCount);
+    FileStream sfp(DumpDir + fn, FileStream::MODE_WRITE);
+    sfp.write(ser.data(), count * sizeof(uint16));
+    sfp.close();
+
+    trio_snprintf(fn, sizeof(fn), "/wide-%04u.inst", WideDumpCount);
+    FileStream ifp(DumpDir + fn, FileStream::MODE_WRITE);
+    ifp.write(DumpInstBuf.data(), DumpInstBuf.size() * sizeof(int16));
+    ifp.close();
+   }
+
+   for(size_t i = 0; i < count; i++)
+    WideBuf[i] = WideBuf[i << 2];
+
+   trio_snprintf(fn, sizeof(fn), "/wide-%04u-pass%08llu.bin", WideDumpCount++, (unsigned long long)pass);
+
+   FileStream fp(DumpDir + fn, FileStream::MODE_WRITE);
+
+   fp.write("HWRS", 4);
+   fp.write(&scale, 4);
+   fp.write(WideBuf.data(), count * sizeof(uint16));
+   fp.write(ref, FBWords * sizeof(uint16));
+   fp.close();
+  }
+  catch(...)
+  {
+  }
+ }
+}
+
+//
 // p: address(low 16 bits, high bits), count(low 16 bits, high bits), data.  Anything drawn so far must have been flushed.
 //
 static void RT_ApplyVRAM(const uint16* p)
@@ -2389,6 +2665,28 @@ static void RT_RenderPass(const PassBuf& b)
 	RT_Flush();
 	glActiveTexture(HGL_TEXTURE0 + TU_SCRATCH);
 	glBindTexture(HGL_TEXTURE_2D, GLTex);
+	if(Scale > 1)
+	{
+	 const size_t S = Scale;
+	 const size_t w = p[2], h = p[3];
+
+	 WideBuf.resize(w * S * h * S * 4);
+
+	 for(size_t y = 0; y < h * S; y++)
+	 {
+	  for(size_t x = 0; x < w * S; x++)
+	  {
+	   uint16* const d = &WideBuf[(y * w * S + x) << 2];
+
+	   d[0] = p[4 + (y / S) * w + (x / S)];
+	   d[1] = 0;
+	   d[2] = 0xFFFF;
+	   d[3] = 0;
+	  }
+	 }
+	 glTexSubImage2D(HGL_TEXTURE_2D, 0, p[0] * S, p[1] * S, w * S, h * S, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, WideBuf.data());
+	}
+	else
 	{
 	 const size_t count = (size_t)p[2] * p[3];
 
@@ -2399,8 +2697,8 @@ static void RT_RenderPass(const PassBuf& b)
 	  TexelBuf[(i << 2) + 2] = 0xFFFF;
 	  TexelBuf[(i << 2) + 3] = 0;
 	 }
+	 glTexSubImage2D(HGL_TEXTURE_2D, 0, p[0], p[1], p[2], p[3], HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
 	}
-	glTexSubImage2D(HGL_TEXTURE_2D, 0, p[0], p[1], p[2], p[3], HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
 	p += 4 + (size_t)p[2] * p[3];
 	break;
 
@@ -2429,9 +2727,13 @@ static void RT_RenderPass(const PassBuf& b)
 	p += 5 + (size_t)(p[3] | ((uint32)p[4] << 16));
 	break;
 
+   case OP_DUMPREQ:
    case OP_END:
 	RT_Flush();
-	RT_Compare(p + 2, init, p[0], p[1]);
+	if(Scale > 1)
+	 RT_WideEnd(p + 2, p[0], p[1], p[-1] == OP_DUMPREQ);
+	else
+	 RT_Compare(p + 2, init, p[0], p[1]);
 	p += 2 + FBWords;
 	break;
   }
@@ -2528,6 +2830,16 @@ void HWR_Init(const unsigned renderer)
   if(const char* fm = getenv("MDFN_SS_VDP1_HWR_FORCEMODES"))
    ForceModes = atoi(fm);
 
+  Scale = 1;
+  HWR_DumpRequest = 0;
+  if(const char* sc = getenv("MDFN_SS_VDP1_HWR_SCALE"))
+  {
+   const int v = atoi(sc);
+
+   if(v >= 2 && v <= 8)
+    Scale = v;
+  }
+
   if(!(GLCtx = MDFND_OSGL_Create(3, 3)))
    throw MDFN_Error(0, _("could not create an OpenGL 3.3 core profile context"));
 
@@ -2544,6 +2856,8 @@ void HWR_Init(const unsigned renderer)
 
   MDFN_printf(_("VDP1 hardware renderer: OpenGL (%s)\n"), RTInfo);
   MDFN_printf(_(" Comparison against the software renderer only; displayed output is unaffected.\n"));
+  if(Scale > 1)
+   MDFN_printf(_(" MDFN_SS_VDP1_HWR_SCALE is set: drawing at %ux, without comparison(experimental).\n"), Scale);
   if(ForceModes)
    MDFN_printf(_(" MDFN_SS_VDP1_HWR_FORCEMODES is set: drawing commands are being altered for testing; the game will not look right.\n"));
 

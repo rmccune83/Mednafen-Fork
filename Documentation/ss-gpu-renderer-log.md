@@ -16,7 +16,7 @@ Standing requirements:
 |---|---|---|
 | M0 | Investigation and design | Done |
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
-| M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in three games. Other platforms and GPUs not tried; speed not measured. |
+| M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Other platforms and GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | Not started |
 | M4 | Nx output through VDP2 | Not started |
 | M5 | Selection and fallback hardening | Not started |
@@ -288,3 +288,68 @@ Identity checks, repeated on the final code with the M1 procedure (states and fr
 2. Measure speed, and reduce the cost of framebuffer-reading primitives (group lines that cannot overlap).
 3. Run on a second GPU and build on a second platform.
 4. Get a game that uses half-transparency or shadow in normal play.
+
+---
+
+## M2 follow-up: more games at 1x, and the scaled-coordinate experiment
+
+Not a milestone of its own; it answers items 1 and 4 of the M2 "Next" list.
+
+### More games at 1x
+
+Sonic R (USA) and Burning Rangers (USA) were added because they use half-transparency in normal play. Both were driven into 3D gameplay with injected input and compared at 1x on the build that contains the experiment below.
+
+| Run | Passes compared | GPU primitives | Software copies | Mismatched pixels |
+|---|---|---|---|---|
+| Sonic R, title into a race, 14,000 frames | 4,199 | 1,956,150 | 0 | 0 |
+| Burning Rangers, into the training room, 16,000 frames | 8,399 | 3,541,273 | 433 | 0 |
+
+Primitives that read the framebuffer, without any forcing: 345 normal sprites in Sonic R; 2,858 scaled sprites and 2,795 Gouraud polygons in Burning Rangers. Mesh was used by both. The statistics do not say which of these were half-transparency, shadow or MSB-on, so shadow is still not known to be covered by a real game.
+
+These two games need the North America/Europe BIOS. In `firmware/`, the file Mednafen accepts as `mpr-17933.bin` is "Sega Saturn BIOS (EUR).bin"; "Sega Saturn BIOS v1.00 (US).bin" has the hash of the Japanese v1.00 image.
+
+### The experiment
+
+`MDFN_SS_VDP1_HWR_SCALE=N` (2 to 8) makes the GPU framebuffer N times larger each way and draws every primitive by applying the VDP1 rules to vertex coordinates multiplied by N. Unset, the scale is 1 and the code paths of M2 are the ones taken. With it set there is no comparison; the display is still the software renderer's.
+
+What changes at scale N:
+
+- Sprites and polygons: vertices are scaled, the edge steppers and the vertical texture stepper are set up again from the scaled vertices (`WideEdgeSetup`, without the 13-bit arithmetic), and the sweep then produces about N times as many lines, each about N times as long. The line instances and the shaders are the same as at 1x.
+- Vertex placement (`ScaleVerts`): a primitive that is a rectangle with horizontal and vertical sides covers N*x0 through N*x1 + N-1, so 2D tiles still meet. Anything else has its vertices moved to N*v + N/2, so primitives that share vertices keep sharing them. A rectangle always covers at least as much as the other rule would give, so mixing the two cannot open a gap.
+- Clip rectangles are scaled the same way as rectangles. Mesh is applied per original pixel, not per framebuffer pixel.
+- Gouraud: the latched table is not recorded, so the end points of each edge are taken from the software renderer's edge steppers (value at the first and at the last line).
+- Uploads from the software framebuffer (pass start, software copies) are enlarged with nearest neighbour.
+- VRAM writes and FBCR changes made during a sprite are applied at the scaled line that corresponds to the software renderer's line number.
+
+`HWR_DumpRequest` (set from a debugger) makes the next pass write the scaled framebuffer words, the software framebuffer, the line instances and the line number of each pixel to the dump directory. The images below were made from those, coloured outside the emulator with a copy of VDP2 colour RAM (sprite layer only, no VDP2 layers, priorities or colour calculation).
+
+### What it looks like at 4x
+
+- Burning Rangers and Sonic R: polygon and distorted-sprite edges are smooth, textures are sampled more finely (nearest neighbour, so texels show as blocks of varying shape), Gouraud shading has more steps. Half-transparent panels in Burning Rangers come out the same as at 1x. Nothing was seen that is plainly wrong in the three frames looked at per game.
+- Leynos 2 (2D): sprites look the same as the software output enlarged, with no gaps.
+- Lines and polylines are one framebuffer pixel thick, so a quarter as thick as at 1x. Leynos 2's radar frame shows this. They would need to be drawn N lines thick.
+- Sonic R has rows of single-pixel holes between some neighbouring ground polygons: about 7 isolated holes in one frame, a dotted seam of about 40 in another. In the one case examined, the lines on the two sides belonged to different primitives whose edges were not the same segment. Whether these are edges that only overlapped by luck at 1x, or an error in the scaled setup, has not been established. Burning Rangers showed none.
+
+### Cost at 4x
+
+Under gdb on the same Intel UHD (the 1x and 4x runs do not cover the same frames, so the line counts are only roughly comparable):
+
+| Run | Lines per pass (1x) | Lines per pass (4x) | Passes dropped at 4x |
+|---|---|---|---|
+| Sonic R | about 3,600 | about 11,700 | 188 of 3,599 |
+| Burning Rangers | about 5,600 | about 16,500 | 492 of 3,597 |
+| Leynos 2 | not measured on this build | about 7,300 | 1,961 of 11,998 |
+
+A dropped pass means the render thread had not finished the two before it. So this GPU does not quite keep up at 4x, and that is with each thin quad being 7 pixels wide and the framebuffer never being read back. Nothing has been done to make it faster. Frame rate was not measured.
+
+### Not verified
+
+- Correctness at N > 1 has only been judged by eye on a few frames. Only N = 4 was run.
+- High-speed shrink, end codes, user clip and framebuffer-reading distorted primitives at N > 1 were not looked at specifically.
+- The cause of the Sonic R holes.
+
+### Next
+
+1. Find the cause of the Sonic R holes.
+2. Decide whether this is the basis of M4. For: it reuses the verified rules and looked right in three games. Against: thin lines, the cost, and the holes if they turn out to be inherent.
+3. If yes: thick lines, then M3 (keeping a scaled framebuffer across passes instead of reloading it from the software one) and the path to the display.
