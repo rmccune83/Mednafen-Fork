@@ -1167,6 +1167,9 @@ static INLINE void WriteReg(const unsigned which, const uint16 value)
   case 0x1:	// FBCR
 	FBCR = value & 0x1F;
 	FBManualPending |= value & 0x2;
+
+	if(MDFN_UNLIKELY(HWR_Active))
+	 HWR_FBCRWrite();
 	break;
 
   case 0x2:	// PTMR
@@ -1271,6 +1274,9 @@ MDFN_FASTCALL void Write8_DB(uint32 A, uint16 DB)
   VRAMUsageWrite(A >> 1);
   SS_DBGTI(SS_DBG_VDP1_VRAMW, "[VDP1] Write to VRAM: 0x%02x->VRAM[0x%05x]", (DB >> (((A & 1) ^ 1) << 3)) & 0xFF, A);
   ne16_wbo_be<uint8>(VRAM, A, DB >> (((A & 1) ^ 1) << 3) );
+
+  if(MDFN_UNLIKELY(HWR_Active))
+   HWR_VRAMWrite(A >> 1);
   return;
  }
 
@@ -1303,6 +1309,9 @@ MDFN_FASTCALL void Write16_DB(uint32 A, uint16 DB)
   VRAMUsageWrite(A >> 1);
   SS_DBGTI(SS_DBG_VDP1_VRAMW, "[VDP1] Write to VRAM: 0x%04x->VRAM[0x%05x]", DB, A);
   VRAM[A >> 1] = DB;
+
+  if(MDFN_UNLIKELY(HWR_Active))
+   HWR_VRAMWrite(A >> 1);
   return;
  }
 

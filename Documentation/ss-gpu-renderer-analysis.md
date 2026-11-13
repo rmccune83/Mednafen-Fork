@@ -211,7 +211,7 @@ B also covers C's use case. A single "upload this native rectangle from `FB[]`" 
 ## 7. Implementation roadmap
 
 1. **M1, proof of concept (section 9).** Capture and replay flat and Gouraud polygons at 1x, offscreen, with a diff. Introduces `ss.vdp1.renderer` with `software` as default.
-2. **M2, full 16bpp primitive set at 1x.**
+2. **M2, full 16bpp primitive set at 1x.** Done, by a different method from the one listed here; see section 12.
    - Sprites, with textures decoded at capture into raw words plus transparent and end-code masks.
    - Texture cache keyed on a VRAM-range hash and the mode bits.
    - Lines, clipping, mesh, and the write modes.
@@ -310,3 +310,28 @@ Run with `-ss.vdp1.renderer opengl`. The console prints the GL renderer string a
 - Games other than the one tested, and scenes that need controller input.
 - Driver behaviour with a second SDL window and context, particularly on macOS.
 - The fallback when context creation fails.
+
+## 12. M2 implementation status
+
+M2 is implemented and tested on Windows with three games. The GPU framebuffer matched the software framebuffer exactly in every compared pass (zero mismatched pixels in 50,397 passes and 8.5 million primitives across the three normal runs), and savestates and displayed frames are still identical to the unmodified tree. Details and numbers are in `Documentation/ss-gpu-renderer-log.md`.
+
+### How it differs from the plan in section 7
+
+- **No triangles.** Each VDP1 line is one GPU instance, and the fragment shader reproduces the VDP1's line stepping, anti-alias pixel, texel selection and Gouraud steppers with integer closed forms. The triangle approach of M1 could not match.
+- **No texture cache.** VRAM is mirrored in a GPU texture and the shader decodes texels itself. Cache keys, invalidation and VRAM-range hashing are not needed.
+- **No blend encoding.** The proposal in section 5 (5/5/5 in RGB8 with the MSB as alpha) is not used. The framebuffer stays a raw 16-bit word, and the modes that read the destination read a copy of the framebuffer in the shader. This is exact, including pixels the VDP1 draws more than once within a primitive, which section 5 listed as a divergence by design.
+- **Exit criterion.** Section 7 asked for per-mode diff thresholds. The result is zero in every mode exercised, so no thresholds were set.
+
+### What this means for later milestones
+
+- **M4 (Nx output).** The same rule can be run on coordinates multiplied by N. Whether that looks right and how fast it is have not been tried. The alternative is a separate, geometric Nx renderer verified against this one at 1x.
+- **Cost.** A primitive costs one instance per line, and a non-horizontal line of a framebuffer-reading primitive costs a framebuffer copy and a draw call. Speed has not been measured.
+- **Driver risk.** One Intel driver ordered writes to two render targets inconsistently. The renderer uses a single target for that reason. Other drivers have not been tried.
+
+### Hooks in the VDP1 core
+
+Three calls were added to `src/ss/vdp1.cpp` in M2, each behind `if(MDFN_UNLIKELY(HWR_Active))`: after the two VRAM write paths and after the `FBCR` register write.
+
+### Testing aids
+
+`MDFN_SS_VDP1_HWR_DUMP` (debug dumps of mismatching passes) and `MDFN_SS_VDP1_HWR_FORCEMODES` (forces write modes onto a game's commands; alters emulated state, for testing only).

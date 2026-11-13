@@ -2442,7 +2442,7 @@ static const MDFNSetting_EnumList HH_List[] =
 static const MDFNSetting_EnumList VDP1Renderer_List[] =
 {
  { "software", VDP1::RENDERER_SOFTWARE, gettext_noop("Software"), gettext_noop("The reference renderer.  Always used for everything the emulated system can observe, regardless of this setting.") },
- { "opengl", VDP1::RENDERER_OPENGL, gettext_noop("OpenGL (experimental)"), gettext_noop("Requires OpenGL 3.3.  Currently a proof of concept: polygons are additionally rendered on the GPU and compared against the software renderer's output, with statistics printed to the console; what is displayed is not affected.  Falls back to software if OpenGL initialization fails.") },
+ { "opengl", VDP1::RENDERER_OPENGL, gettext_noop("OpenGL (experimental)"), gettext_noop("Requires OpenGL 3.3.  Currently for verification only: drawing commands are additionally rendered on the GPU and compared against the software renderer's output, with statistics printed to the console; what is displayed is not affected.  Falls back to software if OpenGL initialization fails.") },
 
  { NULL, 0 },
 };

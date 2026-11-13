@@ -65,6 +65,12 @@ void HWR_PassEnd(const bool aborted);
 // The CPU has written to the draw framebuffer.
 void HWR_FBWrite(void);
 
+// The CPU has written to the FBCR register.
+void HWR_FBCRWrite(void);
+
+// The CPU has written to VRAM; word_addr is the index into VRAM[].
+void HWR_VRAMWrite(const uint32 word_addr);
+
 }
 
 }

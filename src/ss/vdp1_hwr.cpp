@@ -19,26 +19,40 @@
 */
 
 //
-// Milestone 1: proof of concept.
+// Milestone 2: the full 16bpp primitive set at 1x.
 //
 // The software renderer in vdp1*.cpp keeps running unmodified and remains the only thing the emulated system,
 // VDP2, save states, and the display ever see.  This file taps the command stream at command boundaries, and
-// replays it on a separate thread into a 512x256 16-bit integer OpenGL framebuffer:
+// replays it on a separate thread into a 512x256 16-bit integer OpenGL framebuffer.
 //
-//	* Non-textured polygons(command 0x4) in replace mode, flat or Gouraud-shaded, are rasterized by the GPU.
+// The VDP1 doesn't draw triangles: a quad is a series of lines swept between two edges, each line a Bresenham
+// walk with an extra "anti-aliasing" pixel at every step along the minor axis, and each line of a sprite reads one
+// row of the texture.  The GPU path does the same:
 //
-//	* Everything else is "drawn" by copying the bounding box of the command out of the software framebuffer
-//	  after the software renderer has finished with it.
+//	* The emulation thread records each drawing command along with the state it depends on(clipping, local
+//	  coordinates, Gouraud table), and keeps the render thread's copy of VRAM up to date.
+//
+//	* The render thread runs the edge steppers(the same code the software renderer uses) to get the end points
+//	  of every line of the primitive, and sends each line to the GPU as one instance.
+//
+//	* The GPU draws a thin quad around each line, and the fragment shader decides with integer arithmetic if a
+//	  pixel is one the VDP1 would plot for that line, which texel and Gouraud value it gets, and how it is written
+//	  (clipping, mesh, end codes, transparency, and the color calculation modes).  Texels are read from a texture
+//	  holding all of VRAM, so there is no texture cache.
+//
+// Commands the GPU path doesn't handle(8bpp and double-interlace framebuffer modes, coordinates that wrap, system
+// clipping larger than the framebuffer) are "drawn" by copying the bounding box of the command out of the software
+// framebuffer after the software renderer has finished with it.
 //
 // At the end of each drawing pass the GPU framebuffer is read back and compared against the software
 // framebuffer, and statistics are printed periodically.  Nothing is ever written back into the emulator.
 //
-// Known limitations of the proof of concept:
+// Known limitations:
 //
 //	* Passes that are aborted mid-primitive, or during which the CPU wrote to the framebuffer, aren't compared.
 //
-//	* Quads are drawn as two triangles plus an outline, not swept line-by-line like the real thing, so some
-//	  differences along edges(and with non-convex quads) are expected.
+//	* VRAM writes made while a sprite is being drawn take effect between lines; the VDP1 reads texels as it draws,
+//	  so a write can take effect in the middle of a line.
 //
 
 #include "ss.h"
@@ -65,31 +79,71 @@ bool HWR_Active = false;
 enum : int { FBW = 512 };
 enum : int { FBH = 256 };
 enum : size_t { FBWords = FBW * FBH };
+enum : size_t { VRAMWords = 0x40000 };
 
 // Give up on capturing a pass if it gets absurdly large(runaway command table, etc.).
 enum : size_t { PassWordsLimit = 48 * 1024 * 1024 };
+
+// Limits on what the GPU path takes; anything else is copied from the software framebuffer.
+enum : int32 { CoordMin = -1024 };
+enum : int32 { CoordMax = 1023 };
+enum : int32 { ExtentMax = 1365 };	// Longer lines overflow the VDP1's 13-bit error accumulators.
 
 enum : uint16
 {
  // x, y, w, h, followed by w * h framebuffer words.
  OP_UPLOAD = 1,
 
- // PR__COUNT words; see the PR_* enum below.
- OP_POLYGON,
+ // address(low 16 bits, high bits), count(low 16 bits, high bits), followed by count VRAM words.
+ OP_VRAM,
 
- // polygon count, fallback count, followed by FBWords framebuffer words to compare against.
+ // PR__COUNT words; see the PR_* enum below.
+ OP_PRIM,
+
+ // Like OP_VRAM, but preceded by one more word: the line of the preceding sprite(counting down, as PrimData.iter does)
+ // that was next to be drawn when VRAM was written.  Only directly follows OP_PRIM or another OP_VRAM_AT.
+ OP_VRAM_AT,
+
+ // Line of the preceding sprite that was next to be drawn(as with OP_VRAM_AT), new state of FBCR's even/odd coordinate
+ // select bit.  Only directly follows OP_PRIM, OP_VRAM_AT, or another OP_EOS_AT.
+ OP_EOS_AT,
+
+ // GPU primitive count, fallback count, followed by FBWords framebuffer words to compare against.
  OP_END
 };
 
+//
+// What the software renderer worked out when it set the command up, copied as is.  The vertices and the Gouraud table
+// could be read again, but the game may have changed the table in the meantime; and there's no point in redoing
+// the calculations anyway.
+//
+struct PrimSetup
+{
+ EdgeStepper e0, e1;
+ VileTex big_t;
+ int32 iter;
+ uint32 tex_base;
+};
+
+enum : size_t { PrimSetupWords = (sizeof(PrimSetup) + 1) / 2 };
+
 enum
 {
- PR_GOURAUD = 0,
- PR_COLOR,
- PR_X0, PR_Y0, PR_X1, PR_Y1, PR_X2, PR_Y2, PR_X3, PR_Y3,
- PR_G0, PR_G1, PR_G2, PR_G3,
- PR_SX, PR_SY, PR_SW, PR_SH,	// Scissor rectangle; SW == 0 means the polygon is entirely clipped.
+ PR_CMD = 0,		// The 16 words of the command.
+ PR_G0 = 16,		// Gouraud table, 4 words.
+ PR_LX = 20, PR_LY,	// Local coordinates.
+ PR_SCX, PR_SCY,	// System clip, as stored(13 bits).
+ PR_UX0, PR_UY0, PR_UX1, PR_UY1,	// User clip, as stored(13 bits).
+ PR_FLAGS,
+ PR_CLUT,		// Color lookup table as latched by the VDP1, 16 words(sprites in color mode 1 only).
+ PR_SETUP = PR_CLUT + 16,	// PrimSetup(sprites and polygons only).
  //
- PR__COUNT
+ PR__COUNT = PR_SETUP + PrimSetupWords
+};
+
+enum : uint16
+{
+ PRF_EOS = 0x1		// FBCR even/odd coordinate select, for high-speed shrink.
 };
 
 typedef std::vector<uint16> PassBuf;
@@ -100,13 +154,17 @@ typedef std::vector<uint16> PassBuf;
 static PassBuf* CurPass = nullptr;
 static bool PassValid = false;
 static bool PassDirty = false;
-static uint32 PassPolys, PassFallbacks;
+static uint32 PassPrims, PassFallbacks;
+static uint32 VRAMDirtyMin, VRAMDirtyMax;	// Word addresses; min > max when nothing is dirty.
+static int32 VRAMDirtyIter;			// Drawing progress of the sprite being drawn when the dirty range was started.
+static uint32 FallbackReasons[4];		// Framebuffer mode, system clip, coordinates, extent.
 
 static struct
 {
  bool valid;
  bool gpu;
- uint16 rec[PR__COUNT];
+ bool textured;	// A sprite the GPU path took; VRAM writes while it's being drawn need to be placed.
+ bool eos;	// State of FBCR's even/odd coordinate select bit as the render thread knows it for this sprite.
 } Pending;
 
 static uint32 PassesSkipped;
@@ -127,11 +185,26 @@ static PassBuf* FreeList[4];
 static unsigned FreeCount;
 static bool RTExit;
 
+//
+// Every pixel the GPU draws is tagged with the category of the primitive that drew it, so mismatches can be
+// attributed.  0 means the pixel was last written by a copy from the software framebuffer.
+//
+enum : unsigned
+{
+ CAT_TYPE_MASK = 0x07,	// Command type, 0...7
+ CAT_GOURAUD   = 0x08,
+ CAT_RMW       = 0x10,	// Reads the framebuffer: half-transparency, shadow, MSB on
+ CAT_MESH      = 0x20,
+ CAT_UCLIP     = 0x40,
+ CAT_GPU       = 0x80	// Always set for GPU-drawn pixels.
+};
+
 static struct
 {
  uint64 passes;		// Passes compared.
  uint64 dropped;	// Passes dropped because the render thread was behind.
- uint64 polys;		// Polygons drawn by the GPU.
+ uint64 prims;		// Primitives drawn by the GPU.
+ uint64 lines;		// Lines(instances) sent to the GPU.
  uint64 fallbacks;	// Commands copied from the software framebuffer.
  uint64 pix_mismatch;	// Pixels that differ at all.
  uint64 pix_near;	// ...of which each color component is within +-1.
@@ -139,6 +212,8 @@ static struct
  uint64 pix_extra;	// ...of which the software pixel still has the value from the start of the pass(GPU drew too much).
  uint64 pix_interior;	// ...of which all four neighbors are mismatched too(not a one-pixel-wide edge difference).
  uint32 worst_pass;	// Largest number of mismatched pixels in a single pass.
+ uint64 cat_prims[0x100];	// Primitives, by category.
+ uint64 cat_mismatch[0x100];	// Mismatched pixels, by category of the primitive that last drew the pixel on the GPU.
 } Stats;
 
 //
@@ -147,10 +222,195 @@ static struct
 //
 static std::string DumpDir;
 static unsigned DumpCount;
+static uint8 CatDumps[0x100];	// Number of dumps made because of mismatches in each category.
 enum : unsigned { DumpLimit = 48 };
+
+//
+// Testing aid, and the one exception to this file never altering emulated state: if the environment variable
+// MDFN_SS_VDP1_HWR_FORCEMODES is set to a non-zero number, the color calculation bits(and MSB on) of the drawing commands
+// in VRAM are overwritten at the start of each drawing pass, so that all the ways of writing a pixel get exercised
+// with whatever a game happens to draw.  The game will look wrong, and its save states are not to be trusted.
+//
+static unsigned ForceModes;
+static uint32 ForceModesCounter;
+
+static void ApplyForceModes(void)
+{
+ static const uint16 modes[8] = { 0x0001, 0x0003, 0x8000, 0x0002, 0x0005, 0x0007, 0x0000, 0x0004 };
+ uint32 addr = 0;
+ int32 ret_addr = -1;
+
+ ForceModesCounter++;
+
+ for(unsigned n = 0; n < 4096; n++)
+ {
+  uint16* const c = &VRAM[addr];
+
+  if(c[0] & 0x8000)
+   break;
+
+  if(!(c[0] & 0x4000))
+  {
+   if((c[0] & 0xF) >= 0xC)
+    break;
+
+   if(!(c[0] & 0x8))
+   {
+    // ForceModes == 1: a different mode for each command, changing every pass.  Otherwise: mode number ForceModes - 2.
+    const uint16 m = modes[(ForceModes == 1) ? ((n + ForceModesCounter) & 0x7) : ((ForceModes - 2) & 0x7)];
+
+    c[2] = (c[2] & ~0x8007) | m;
+   }
+  }
+
+  addr = (addr + 0x10) & 0x3FFFF;
+  switch((c[0] >> 12) & 0x3)
+  {
+   case 0:
+	break;
+
+   case 1:
+	addr = (c[1] << 2) &~ 0xF;
+	break;
+
+   case 2:
+	if(ret_addr < 0)
+	 ret_addr = addr;
+
+	addr = (c[1] << 2) &~ 0xF;
+	break;
+
+   case 3:
+	if(ret_addr >= 0)
+	{
+	 addr = ret_addr;
+	 ret_addr = -1;
+	}
+	break;
+  }
+ }
+}
 
 static std::atomic<int> RTInitStatus;
 static char RTInfo[256];
+
+//
+// Vertices of a drawing command, with local coordinates applied; shared by both threads.
+// Returns the number of vertices that are used.
+//
+static unsigned ComputeVerts(const uint16* cmd, const int32 lx, const int32 ly, int32 (*v)[2])
+{
+ unsigned n = 4;
+
+ switch(cmd[0] & 0x7)
+ {
+  case 0x0:	// Normal sprite
+	{
+	 const uint32 w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+	 const uint32 h = cmd[0x5] & 0xFF;
+
+	 v[0][0] = sign_x_to_s32(13, cmd[0x6]) + lx;
+	 v[0][1] = sign_x_to_s32(13, cmd[0x7]) + ly;
+
+	 v[1][0] = v[0][0] + (std::max<uint32>(w, 1) - 1);
+	 v[1][1] = v[0][1];
+
+	 v[2][0] = v[1][0];
+	 v[2][1] = v[0][1] + (std::max<uint32>(h, 1) - 1);
+
+	 v[3][0] = v[0][0];
+	 v[3][1] = v[2][1];
+	}
+	break;
+
+  case 0x1:	// Scaled sprite
+	{
+	 const unsigned zp = (cmd[0] >> 8) & 0xF;
+	 const int32 zp_x = sign_x_to_s32(13, cmd[0x6]);
+	 const int32 zp_y = sign_x_to_s32(13, cmd[0x7]);
+	 const int32 disp_w = sign_x_to_s32(13, cmd[0x8]);
+	 const int32 disp_h = sign_x_to_s32(13, cmd[0x9]);
+	 const int32 alt_x = sign_x_to_s32(13, cmd[0xA]);
+	 const int32 alt_y = sign_x_to_s32(13, cmd[0xB]);
+
+	 for(unsigned i = 0; i < 4; i++)
+	 {
+	  v[i][0] = zp_x;
+	  v[i][1] = zp_y;
+	 }
+
+	 switch(zp >> 2)
+	 {
+	  case 0x0:
+		v[2][1] = alt_y;
+		v[3][1] = alt_y;
+		break;
+
+	  case 0x1:
+		v[2][1] += disp_h;
+		v[3][1] += disp_h;
+		break;
+
+	  case 0x2:
+		v[0][1] -= disp_h >> 1;
+		v[1][1] -= disp_h >> 1;
+		v[2][1] += (disp_h + 1) >> 1;
+		v[3][1] += (disp_h + 1) >> 1;
+		break;
+
+	  case 0x3:
+		v[0][1] -= disp_h;
+		v[1][1] -= disp_h;
+		break;
+	 }
+
+	 switch(zp & 0x3)
+	 {
+	  case 0x0:
+		v[1][0] = alt_x;
+		v[2][0] = alt_x;
+		break;
+
+	  case 0x1:
+		v[1][0] += disp_w;
+		v[2][0] += disp_w;
+		break;
+
+	  case 0x2:
+		v[0][0] -= disp_w >> 1;
+		v[1][0] += (disp_w + 1) >> 1;
+		v[2][0] += (disp_w + 1) >> 1;
+		v[3][0] -= disp_w >> 1;
+		break;
+
+	  case 0x3:
+		v[0][0] -= disp_w;
+		v[3][0] -= disp_w;
+		break;
+	 }
+
+	 for(unsigned i = 0; i < 4; i++)
+	 {
+	  v[i][0] += lx;
+	  v[i][1] += ly;
+	 }
+	}
+	break;
+
+  case 0x6:	// Line
+	n = 2;
+	// Fall through
+  default:	// Distorted sprite, polygon, polyline
+	for(unsigned i = 0; i < 4; i++)
+	{
+	 v[i][0] = sign_x_to_s32(13, cmd[0x6 + (i << 1)]) + lx;
+	 v[i][1] = sign_x_to_s32(13, cmd[0x7 + (i << 1)]) + ly;
+	}
+	break;
+ }
+
+ return n;
+}
 
 //
 //
@@ -185,26 +445,39 @@ static void RecycleBuf(PassBuf* buf)
  delete buf;
 }
 
-static bool AppendUpload(const int32 x, const int32 y, const int32 w, const int32 h)
+// Grows the current pass by n words, returning the offset of the new words, or (size_t)-1 on failure.
+static size_t AppendWords(const size_t n)
 {
  PassBuf& b = *CurPass;
  const size_t o = b.size();
 
- if((o + 5 + (size_t)w * h) > PassWordsLimit)
+ if((o + n) > PassWordsLimit)
  {
   PassValid = false;
-  return false;
+  return (size_t)-1;
  }
 
  try
  {
-  b.resize(o + 5 + (size_t)w * h);
+  b.resize(o + n);
  }
  catch(...)
  {
   PassValid = false;
-  return false;
+  return (size_t)-1;
  }
+
+ return o;
+}
+
+static bool AppendUpload(const int32 x, const int32 y, const int32 w, const int32 h)
+{
+ const size_t o = AppendWords(5 + (size_t)w * h);
+
+ if(o == (size_t)-1)
+  return false;
+
+ PassBuf& b = *CurPass;
 
  b[o + 0] = OP_UPLOAD;
  b[o + 1] = x;
@@ -218,6 +491,42 @@ static bool AppendUpload(const int32 x, const int32 y, const int32 w, const int3
  return true;
 }
 
+static bool AppendVRAM(const uint32 addr, const uint32 count, const bool at = false, const int32 iter = 0)
+{
+ size_t o = AppendWords(5 + at + (size_t)count);
+
+ if(o == (size_t)-1)
+  return false;
+
+ PassBuf& b = *CurPass;
+
+ if(at)
+ {
+  b[o + 0] = OP_VRAM_AT;
+  b[o + 1] = (uint16)(int16)iter;
+  o++;
+ }
+ else
+  b[o + 0] = OP_VRAM;
+ b[o + 1] = addr & 0xFFFF;
+ b[o + 2] = addr >> 16;
+ b[o + 3] = count & 0xFFFF;
+ b[o + 4] = count >> 16;
+ memcpy(&b[o + 5], &VRAM[addr], count * sizeof(uint16));
+
+ return true;
+}
+
+static INLINE void FlushVRAMDirty(const bool at = false)
+{
+ if(MDFN_UNLIKELY(VRAMDirtyMin <= VRAMDirtyMax))
+ {
+  AppendVRAM(VRAMDirtyMin, VRAMDirtyMax + 1 - VRAMDirtyMin, at, VRAMDirtyIter);
+  VRAMDirtyMin = ~0U;
+  VRAMDirtyMax = 0;
+ }
+}
+
 static INLINE bool FBModeSupported(void)
 {
  return !(TVMR & TVMR_8BPP) && !(FBCR & FBCR_DIE);
@@ -229,84 +538,20 @@ static INLINE bool FBModeSupported(void)
 //
 static bool GetCmdBBox(const uint16* cmd, int32* const bx0, int32* const by0, int32* const bx1, int32* const by1)
 {
- int32 xs[4], ys[4];
- unsigned n = 0;
-
- switch(cmd[0] & 0xF)
- {
-  default:
-	return false;
-
-  case 0x0:	// Normal sprite
-	{
-	 const int32 w = ((cmd[0x5] >> 8) & 0x3F) << 3;
-	 const int32 h = cmd[0x5] & 0xFF;
-
-	 xs[0] = sign_x_to_s32(13, cmd[0x6]);
-	 ys[0] = sign_x_to_s32(13, cmd[0x7]);
-	 xs[1] = xs[0] + std::max<int32>(w, 1) - 1;
-	 ys[1] = ys[0] + std::max<int32>(h, 1) - 1;
-	 n = 2;
-	}
-	break;
-
-  case 0x1:	// Scaled sprite
-	{
-	 const unsigned zp = (cmd[0] >> 8) & 0xF;
-	 const int32 zp_x = sign_x_to_s32(13, cmd[0x6]);
-	 const int32 zp_y = sign_x_to_s32(13, cmd[0x7]);
-	 const int32 adw = abs(sign_x_to_s32(13, cmd[0x8]));
-	 const int32 adh = abs(sign_x_to_s32(13, cmd[0x9]));
-
-	 xs[0] = zp_x - adw;
-	 xs[1] = zp_x + adw;
-	 xs[2] = (zp & 0x3) ? zp_x : sign_x_to_s32(13, cmd[0xA]);
-
-	 ys[0] = zp_y - adh;
-	 ys[1] = zp_y + adh;
-	 ys[2] = (zp >> 2) ? zp_y : sign_x_to_s32(13, cmd[0xB]);
-	 n = 3;
-	}
-	break;
-
-  case 0x2:	// Distorted sprite
-  case 0x3:
-  case 0x4:	// Polygon
-  case 0x5:	// Polyline
-  case 0x7:
-	for(unsigned i = 0; i < 4; i++)
-	{
-	 xs[i] = sign_x_to_s32(13, cmd[0x6 + (i << 1)]);
-	 ys[i] = sign_x_to_s32(13, cmd[0x7 + (i << 1)]);
-	}
-	n = 4;
-	break;
-
-  case 0x6:	// Line
-	for(unsigned i = 0; i < 2; i++)
-	{
-	 xs[i] = sign_x_to_s32(13, cmd[0x6 + (i << 1)]);
-	 ys[i] = sign_x_to_s32(13, cmd[0x7 + (i << 1)]);
-	}
-	n = 2;
-	break;
- }
-
+ int32 v[4][2];
+ const unsigned n = ComputeVerts(cmd, LocalX, LocalY, v);
  int32 x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
 
  for(unsigned i = 0; i < n; i++)
  {
-  const int32 x = xs[i] + LocalX;
-  const int32 y = ys[i] + LocalY;
-
   // The software renderer's coordinates wrap; don't try to reason about it, just let the caller use something bigger.
-  if(x < -1024 || x > 1023 || y < -1024 || y > 1023)
+  if(v[i][0] < CoordMin || v[i][0] > CoordMax || v[i][1] < CoordMin || v[i][1] > CoordMax)
    return false;
 
-  x0 = std::min<int32>(x0, x);
-  y0 = std::min<int32>(y0, y);
-  x1 = std::max<int32>(x1, x);
-  y1 = std::max<int32>(y1, y);
+  x0 = std::min<int32>(x0, v[i][0]);
+  y0 = std::min<int32>(y0, v[i][1]);
+  x1 = std::max<int32>(x1, v[i][0]);
+  y1 = std::max<int32>(y1, v[i][1]);
  }
 
  // + 1 for anti-aliasing pixels.
@@ -353,98 +598,125 @@ static void AppendFallback(const uint16* cmd)
 }
 
 //
-// Decides if a polygon command is something the GPU path handles, and if so, latches everything needed to draw it.
+// Decides if a drawing command is something the GPU path handles, and if so, records it.
+// Returns true if the command is taken care of(which includes it not drawing anything at all).
 //
-static void SetupPolygon(const uint16* cmd)
+static bool SetupPrim(const uint16* cmd)
 {
  const uint16 mode = cmd[0x2];
 
- if(mode & 0x8000)		// MSB on
-  return;
-
- if((mode & 0x7) != 0x0 && (mode & 0x7) != 0x4)	// Only replace, and replace with Gouraud.
-  return;
-
- if(mode & 0x100)		// Mesh
-  return;
-
- if((mode & 0x600) == 0x600)	// User clip, outside mode
-  return;
-
  if(!FBModeSupported())
-  return;
- //
- //
- int32 cx0 = 0;
- int32 cy0 = 0;
- int32 cx1 = SysClipX & 0x3FF;
- int32 cy1 = SysClipY & 0x3FF;
-
- if(cx1 >= FBW || cy1 >= FBH)
-  return;
-
- if(mode & 0x400)	// User clip, inside mode
  {
-  cx0 = std::max<int32>(cx0, UserClipX0 & 0x3FF);
-  cy0 = std::max<int32>(cy0, UserClipY0 & 0x3FF);
-  cx1 = std::min<int32>(cx1, UserClipX1 & 0x3FF);
-  cy1 = std::min<int32>(cy1, UserClipY1 & 0x3FF);
+  FallbackReasons[0]++;
+  return false;
+ }
+
+ if((SysClipX & 0x3FF) >= FBW || (SysClipY & 0x3FF) >= FBH)
+ {
+  FallbackReasons[1]++;
+  return false;
  }
  //
- // Whether a non-textured primitive is drawn at all depends on a dummy texel fetch; replicate what RESUME_Polygon() does,
- // taking care to not disturb the end code counter(which is save-stated).
  //
- if(((mode >> 3) & 0x7) < 0x6)
+ {
+  int32 v[4][2];
+  const unsigned n = ComputeVerts(cmd, LocalX, LocalY, v);
+  int32 x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
+
+  for(unsigned i = 0; i < n; i++)
+  {
+   if(v[i][0] < CoordMin || v[i][0] > CoordMax || v[i][1] < CoordMin || v[i][1] > CoordMax)
+   {
+    FallbackReasons[2]++;
+    return false;
+   }
+
+   x0 = std::min<int32>(x0, v[i][0]);
+   y0 = std::min<int32>(y0, v[i][1]);
+   x1 = std::max<int32>(x1, v[i][0]);
+   y1 = std::max<int32>(y1, v[i][1]);
+  }
+
+  if((x1 - x0) > ExtentMax || (y1 - y0) > ExtentMax)
+  {
+   FallbackReasons[3]++;
+   return false;
+  }
+ }
+ //
+ // Whether a non-textured primitive is drawn at all depends on a dummy texel fetch; replicate what RESUME_Polygon()
+ // and RESUME_Line() do, taking care to not disturb the end code counter(which is save-stated).
+ //
+ if((cmd[0] & 0x4) && ((mode >> 3) & 0x7) < 0x6)
  {
   const int32 ec_save = LineData.ec_count;
   const bool opaque = ((int32)TexFetchTab[(mode >> 3) & 0x1F](0xFFFFFFFF) >= 0);
   LineData.ec_count = ec_save;
 
   if(!opaque)
-   return;
+   return true;
  }
  //
  //
- uint16* const r = Pending.rec;
+ FlushVRAMDirty();
 
- for(unsigned i = 0; i < 4; i++)
- {
-  const int32 x = sign_x_to_s32(13, cmd[0x6 + (i << 1)]) + LocalX;
-  const int32 y = sign_x_to_s32(13, cmd[0x7 + (i << 1)]) + LocalY;
+ const size_t o = AppendWords(1 + PR__COUNT);
 
-  if(x < -1024 || x > 1023 || y < -1024 || y > 1023)
-   return;
+ if(o == (size_t)-1)
+  return true;
 
-  r[PR_X0 + (i << 1)] = (uint16)(int16)x;
-  r[PR_Y0 + (i << 1)] = (uint16)(int16)y;
- }
+ uint16* const r = &(*CurPass)[o + 1];
 
- r[PR_GOURAUD] = (bool)(mode & 0x4);
- r[PR_COLOR] = cmd[0x3];
-
+ r[-1] = OP_PRIM;
+ memcpy(&r[PR_CMD], cmd, 16 * sizeof(uint16));
  {
   const uint16* gtb = &VRAM[cmd[0xE] << 2];
 
   for(unsigned i = 0; i < 4; i++)
-   r[PR_G0 + i] = (mode & 0x4) ? (gtb[i] & 0x7FFF) : 0;
+   r[PR_G0 + i] = gtb[i];
  }
+ r[PR_LX] = (uint16)(int16)LocalX;
+ r[PR_LY] = (uint16)(int16)LocalY;
+ r[PR_SCX] = SysClipX;
+ r[PR_SCY] = SysClipY;
+ r[PR_UX0] = UserClipX0;
+ r[PR_UY0] = UserClipY0;
+ r[PR_UX1] = UserClipX1;
+ r[PR_UY1] = UserClipY1;
+ r[PR_FLAGS] = (FBCR & FBCR_EOS) ? PRF_EOS : 0;
 
- if(cx0 <= cx1 && cy0 <= cy1)
+ if(!(cmd[0] & 0x4) && ((mode >> 3) & 0x7) == 1)
+  memcpy(&r[PR_CLUT], LineData.CLUT, 16 * sizeof(uint16));
+ else
+  memset(&r[PR_CLUT], 0, 16 * sizeof(uint16));
+
+ if((cmd[0] & 0x7) <= 0x4)
  {
-  r[PR_SX] = cx0;
-  r[PR_SY] = cy0;
-  r[PR_SW] = cx1 + 1 - cx0;
-  r[PR_SH] = cy1 + 1 - cy0;
+  PrimSetup ps;
+
+  ps.e0 = PrimData.e[0];
+  ps.e1 = PrimData.e[1];
+  ps.big_t = PrimData.big_t;
+  ps.iter = PrimData.iter;
+  ps.tex_base = PrimData.tex_base;
+
+  r[PR_SETUP + PrimSetupWords - 1] = 0;
+  memcpy(&r[PR_SETUP], &ps, sizeof(ps));
  }
  else
-  r[PR_SX] = r[PR_SY] = r[PR_SW] = r[PR_SH] = 0;
+  memset(&r[PR_SETUP], 0, PrimSetupWords * sizeof(uint16));
 
- Pending.gpu = true;
+ return true;
 }
+
+static const char* const CatTypeNames[8] =
+{
+ "normal sprite", "scaled sprite", "distorted sprite", "distorted sprite", "polygon", "polyline", "line", "polyline"
+};
 
 static void PrintStats(void)
 {
- decltype(Stats) s;
+ static decltype(Stats) s;	// Too big for the stack to be comfortable; only the emulation thread calls this.
 
  MThreading::Mutex_Lock(QMutex);
  s = Stats;
@@ -452,12 +724,28 @@ static void PrintStats(void)
 
  const double total_pix = (double)s.passes * FBWords;
 
- MDFN_printf("[VDP1-HWR] passes compared=%llu skipped=%u dropped=%llu, GPU polygons=%llu, software copies=%llu, mismatched pixels=%llu (%.5f%%; %llu within +-1; %llu GPU missing, %llu GPU extra, %llu interior; worst pass=%u)\n",
+ MDFN_printf("[VDP1-HWR] passes compared=%llu skipped=%u dropped=%llu, GPU primitives=%llu (%llu lines), software copies=%llu, mismatched pixels=%llu (%.5f%%; %llu within +-1; %llu GPU missing, %llu GPU extra, %llu interior; worst pass=%u)\n",
 	(unsigned long long)s.passes, (unsigned)PassesSkipped, (unsigned long long)s.dropped,
-	(unsigned long long)s.polys, (unsigned long long)s.fallbacks,
+	(unsigned long long)s.prims, (unsigned long long)s.lines, (unsigned long long)s.fallbacks,
 	(unsigned long long)s.pix_mismatch, (total_pix > 0) ? (100.0 * s.pix_mismatch / total_pix) : 0.0,
 	(unsigned long long)s.pix_near, (unsigned long long)s.pix_missing, (unsigned long long)s.pix_extra,
 	(unsigned long long)s.pix_interior, (unsigned)s.worst_pass);
+
+ if(FallbackReasons[0] | FallbackReasons[1] | FallbackReasons[2] | FallbackReasons[3])
+  MDFN_printf("[VDP1-HWR]  software copies by reason(all passes): framebuffer mode=%u, system clip=%u, coordinates out of range=%u, too large=%u\n", FallbackReasons[0], FallbackReasons[1], FallbackReasons[2], FallbackReasons[3]);
+
+ for(unsigned i = 0; i < 0x100; i++)
+ {
+  if(!s.cat_prims[i] && !s.cat_mismatch[i])
+   continue;
+
+  if(!(i & CAT_GPU))
+   MDFN_printf("[VDP1-HWR]  not drawn by the GPU: mismatched pixels=%llu\n", (unsigned long long)s.cat_mismatch[i]);
+  else
+   MDFN_printf("[VDP1-HWR]  %s%s%s%s%s: primitives=%llu, mismatched pixels=%llu\n", CatTypeNames[i & CAT_TYPE_MASK],
+	(i & CAT_GOURAUD) ? ", Gouraud" : "", (i & CAT_RMW) ? ", reads framebuffer" : "", (i & CAT_MESH) ? ", mesh" : "", (i & CAT_UCLIP) ? ", user clip" : "",
+	(unsigned long long)s.cat_prims[i], (unsigned long long)s.cat_mismatch[i]);
+ }
 }
 
 void HWR_Invalidate(void)
@@ -470,7 +758,7 @@ void HWR_PassBegin(void)
 {
  PassValid = false;
  PassDirty = false;
- PassPolys = 0;
+ PassPrims = 0;
  PassFallbacks = 0;
  Pending.valid = false;
 
@@ -482,11 +770,20 @@ void HWR_PassBegin(void)
 
  CurPass->clear();
  PassValid = true;
+
+ if(MDFN_UNLIKELY(ForceModes))
+  ApplyForceModes();
  //
  // Start out with the GPU framebuffer identical to the software one, so that erases, CPU writes between passes,
- // save state loads, etc. don't need to be tracked separately.
+ // save state loads, etc. don't need to be tracked separately.  The same goes for VRAM.
  //
  AppendUpload(0, 0, FBW, FBH);
+
+ if(PassValid)
+  AppendVRAM(0, VRAMWords);
+
+ VRAMDirtyMin = ~0U;
+ VRAMDirtyMax = 0;
 }
 
 void HWR_CmdBegin(const uint16* cmd_data)
@@ -495,10 +792,10 @@ void HWR_CmdBegin(const uint16* cmd_data)
   return;
 
  Pending.valid = true;
- Pending.gpu = false;
-
- if((cmd_data[0] & 0xF) == 0x4)
-  SetupPolygon(cmd_data);
+ Pending.textured = false;
+ Pending.gpu = SetupPrim(cmd_data);
+ Pending.textured = Pending.gpu && !(cmd_data[0] & 0x4);
+ Pending.eos = (bool)(FBCR & FBCR_EOS);
 }
 
 void HWR_CmdEnd(const uint16* cmd_data)
@@ -506,28 +803,13 @@ void HWR_CmdEnd(const uint16* cmd_data)
  if(!PassValid)
   return;
 
- if(Pending.valid && Pending.gpu && FBModeSupported())
+ if(Pending.valid && Pending.gpu)
  {
-  if(Pending.rec[PR_SW])
-  {
-   PassBuf& b = *CurPass;
+  // VRAM writes made while a sprite was being drawn belong to it.
+  if(Pending.textured)
+   FlushVRAMDirty(true);
 
-   if((b.size() + 1 + PR__COUNT) > PassWordsLimit)
-    PassValid = false;
-   else
-   {
-    try
-    {
-     b.push_back(OP_POLYGON);
-     b.insert(b.end(), Pending.rec, Pending.rec + PR__COUNT);
-    }
-    catch(...)
-    {
-     PassValid = false;
-    }
-   }
-  }
-  PassPolys++;
+  PassPrims++;
  }
  else
  {
@@ -541,6 +823,53 @@ void HWR_CmdEnd(const uint16* cmd_data)
 void HWR_FBWrite(void)
 {
  PassDirty = true;
+}
+
+void HWR_FBCRWrite(void)
+{
+ //
+ // High-speed shrink looks at the even/odd select bit when each line is set up.
+ //
+ if(PassValid && Pending.valid && Pending.textured && Pending.eos != (bool)(FBCR & FBCR_EOS))
+ {
+  Pending.eos = (bool)(FBCR & FBCR_EOS);
+
+  FlushVRAMDirty(true);	// Keep things in order.
+
+  const size_t o = AppendWords(3);
+
+  if(o != (size_t)-1)
+  {
+   PassBuf& b = *CurPass;
+
+   b[o + 0] = OP_EOS_AT;
+   b[o + 1] = (uint16)(int16)PrimData.iter;
+   b[o + 2] = Pending.eos;
+  }
+ }
+}
+
+void HWR_VRAMWrite(const uint32 word_addr)
+{
+ if(PassValid)
+ {
+  //
+  // The VDP1 reads texels as it draws, so a write made while a sprite is being drawn affects only the lines that
+  // come after.  The CPU only runs between calls to the drawing code, and PrimData.iter tells how far that has got.
+  //
+  if(Pending.valid && Pending.textured)
+  {
+   const int32 iter = PrimData.iter;
+
+   if(VRAMDirtyMin <= VRAMDirtyMax && iter != VRAMDirtyIter)
+    FlushVRAMDirty(true);
+
+   VRAMDirtyIter = iter;
+  }
+
+  VRAMDirtyMin = std::min<uint32>(VRAMDirtyMin, word_addr);
+  VRAMDirtyMax = std::max<uint32>(VRAMDirtyMax, word_addr);
+ }
 }
 
 void HWR_PassEnd(const bool aborted)
@@ -572,7 +901,7 @@ void HWR_PassEnd(const bool aborted)
  }
 
  b[o + 0] = OP_END;
- b[o + 1] = std::min<uint32>(0xFFFF, PassPolys);
+ b[o + 1] = std::min<uint32>(0xFFFF, PassPrims);
  b[o + 2] = std::min<uint32>(0xFFFF, PassFallbacks);
  memcpy(&b[o + 3], FBDrawWhichPtr, FBWords * sizeof(uint16));
  //
@@ -618,16 +947,19 @@ void HWR_PassEnd(const bool aborted)
  X(uint32, GetError, (void))	\
  X(const uint8*, GetString, (uint32))	\
  X(void, Viewport, (int32, int32, int32, int32))	\
- X(void, Scissor, (int32, int32, int32, int32))	\
  X(void, Enable, (uint32))	\
  X(void, Disable, (uint32))	\
  X(void, PixelStorei, (uint32, int32))	\
  X(void, ReadPixels, (int32, int32, int32, int32, uint32, uint32, void*))	\
+ X(void, ReadBuffer, (uint32))	\
+ X(void, DrawBuffers, (int32, const uint32*))	\
+ X(void, ActiveTexture, (uint32))	\
  X(void, GenTextures, (int32, uint32*))	\
  X(void, BindTexture, (uint32, uint32))	\
  X(void, DeleteTextures, (int32, const uint32*))	\
  X(void, TexImage2D, (uint32, int32, int32, int32, int32, int32, uint32, uint32, const void*))	\
  X(void, TexSubImage2D, (uint32, int32, int32, int32, int32, int32, uint32, uint32, const void*))	\
+ X(void, CopyTexSubImage2D, (uint32, int32, int32, int32, int32, int32, int32, int32))	\
  X(void, TexParameteri, (uint32, uint32, int32))	\
  X(void, GenFramebuffers, (int32, uint32*))	\
  X(void, BindFramebuffer, (uint32, uint32))	\
@@ -642,12 +974,13 @@ void HWR_PassEnd(const bool aborted)
  X(void, DeleteShader, (uint32))	\
  X(uint32, CreateProgram, (void))	\
  X(void, AttachShader, (uint32, uint32))	\
- X(void, BindAttribLocation, (uint32, uint32, const char*))	\
  X(void, LinkProgram, (uint32))	\
  X(void, GetProgramiv, (uint32, uint32, int32*))	\
  X(void, GetProgramInfoLog, (uint32, int32, int32*, char*))	\
  X(void, UseProgram, (uint32))	\
  X(void, DeleteProgram, (uint32))	\
+ X(int32, GetUniformLocation, (uint32, const char*))	\
+ X(void, Uniform1i, (int32, int32))	\
  X(void, GenVertexArrays, (int32, uint32*))	\
  X(void, BindVertexArray, (uint32))	\
  X(void, DeleteVertexArrays, (int32, const uint32*))	\
@@ -656,8 +989,9 @@ void HWR_PassEnd(const bool aborted)
  X(void, DeleteBuffers, (int32, const uint32*))	\
  X(void, BufferData, (uint32, ptrdiff_t, const void*, uint32))	\
  X(void, EnableVertexAttribArray, (uint32))	\
- X(void, VertexAttribPointer, (uint32, int32, uint32, uint8, int32, const void*))	\
- X(void, DrawArrays, (uint32, int32, int32))
+ X(void, VertexAttribIPointer, (uint32, int32, uint32, int32, const void*))	\
+ X(void, VertexAttribDivisor, (uint32, uint32))	\
+ X(void, DrawArraysInstanced, (uint32, int32, int32, int32))
 
 #define HWR_GLDECL(ret, name, args) static ret (HWR_GLAPI *gl##name) args = nullptr;
 HWR_GLFUNCS(HWR_GLDECL)
@@ -665,16 +999,14 @@ HWR_GLFUNCS(HWR_GLDECL)
 
 enum : uint32
 {
- HGL_LINES = 0x0001,
- HGL_TRIANGLES = 0x0004,
+ HGL_TRIANGLE_STRIP = 0x0005,
  HGL_DITHER = 0x0BD0,
  HGL_BLEND = 0x0BE2,
- HGL_SCISSOR_TEST = 0x0C11,
  HGL_UNPACK_ALIGNMENT = 0x0CF5,
  HGL_PACK_ALIGNMENT = 0x0D05,
  HGL_TEXTURE_2D = 0x0DE1,
+ HGL_SHORT = 0x1402,
  HGL_UNSIGNED_SHORT = 0x1403,
- HGL_FLOAT = 0x1406,
  HGL_RENDERER = 0x1F01,
  HGL_VERSION = 0x1F02,
  HGL_NEAREST = 0x2600,
@@ -685,6 +1017,7 @@ enum : uint32
  HGL_CLAMP_TO_EDGE = 0x812F,
  HGL_TEXTURE_MAX_LEVEL = 0x813D,
  HGL_R16UI = 0x8234,
+ HGL_TEXTURE0 = 0x84C0,
  HGL_ARRAY_BUFFER = 0x8892,
  HGL_STREAM_DRAW = 0x88E0,
  HGL_FRAGMENT_SHADER = 0x8B30,
@@ -694,102 +1027,459 @@ enum : uint32
  HGL_FRAMEBUFFER_COMPLETE = 0x8CD5,
  HGL_COLOR_ATTACHMENT0 = 0x8CE0,
  HGL_FRAMEBUFFER = 0x8D40,
- HGL_RED_INTEGER = 0x8D94
+ HGL_RGBA16UI = 0x8D76,
+ HGL_RED_INTEGER = 0x8D94,
+ HGL_RGBA_INTEGER = 0x8D99
 };
 
-static const char* const VertexShaderSrc =
-"#version 330 core\n"
-"in vec2 aPos;\n"
-"in vec4 aA;\n"
-"in vec4 aB;\n"
-"in vec4 aG;\n"
-"in vec2 aC;\n"
-"flat out vec4 vA;\n"
-"flat out vec4 vB;\n"
-"flat out vec4 vG;\n"
-"flat out vec2 vC;\n"
-"void main()\n"
-"{\n"
-" vA = aA;\n"
-" vB = aB;\n"
-" vG = aG;\n"
-" vC = aC;\n"
-" gl_Position = vec4(aPos.x / 256.0 - 1.0, aPos.y / 128.0 - 1.0, 0.0, 1.0);\n"
-"}\n";
+// Texture units.
+enum : unsigned
+{
+ TU_VRAM = 0,	// All of VRAM, 512 words per row.
+ TU_BG,		// Copy of the framebuffer for primitives that read it.
+ TU_CLUT,	// Color lookup tables of the sprites being drawn, one per row.
+ TU_SCRATCH	// Whatever is being uploaded to.
+};
 
 //
-// vA: vertex 0 and 1 positions, vB: vertex 2 and 3 positions, vG: Gouraud table words, vC: (color, Gouraud enable)
+// One instance per line; 6 attributes of 4 signed 16-bit integers each.
 //
-// Gouraud shading on the VDP1 is interpolated along the two edges 0->3 and 1->2, and then along the line between them,
-// which is bilinear interpolation over the quad; so recover the quad-space coordinates of the pixel being shaded with an
-// inverse bilinear mapping instead of relying on per-triangle interpolation.
-//
-static const char* const FragmentShaderSrc =
-"#version 330 core\n"
-"flat in vec4 vA;\n"
-"flat in vec4 vB;\n"
-"flat in vec4 vG;\n"
-"flat in vec2 vC;\n"
-"out uint oPix;\n"
-"float cr(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }\n"
-"vec2 invbil(vec2 p, vec2 a, vec2 b, vec2 c, vec2 d)\n"
-"{\n"
-" vec2 e = b - a;\n"
-" vec2 f = d - a;\n"
-" vec2 g = a - b + c - d;\n"
-" vec2 h = p - a;\n"
-" float k2 = cr(g, f);\n"
-" float k1 = cr(e, f) + cr(h, g);\n"
-" float k0 = cr(h, e);\n"
-" float u = 0.0;\n"
-" float v = 0.0;\n"
-" if(abs(k2) < 0.001)\n"
-" {\n"
-"  if(abs(k1) > 0.000001)\n"
-"   v = -k0 / k1;\n"
-" }\n"
-" else\n"
-" {\n"
-"  float w = sqrt(max(k1 * k1 - 4.0 * k0 * k2, 0.0));\n"
-"  float v1 = (-k1 - w) / (2.0 * k2);\n"
-"  float v2 = (-k1 + w) / (2.0 * k2);\n"
-"  v = (v1 >= -0.01 && v1 <= 1.01) ? v1 : v2;\n"
-" }\n"
-" vec2 den = e + g * v;\n"
-" vec2 num = h - f * v;\n"
-" if(abs(den.x) > abs(den.y))\n"
-"  u = num.x / den.x;\n"
-" else if(abs(den.y) > 0.000001)\n"
-"  u = num.y / den.y;\n"
-" return clamp(vec2(u, v), 0.0, 1.0);\n"
-"}\n"
-"vec3 unp(float w)\n"
-"{\n"
-" int i = int(w + 0.5);\n"
-" return vec3(float(i & 31), float((i >> 5) & 31), float((i >> 10) & 31));\n"
-"}\n"
-"void main()\n"
-"{\n"
-" int pix = int(vC.x + 0.5);\n"
-" if(vC.y > 0.5)\n"
-" {\n"
-"  vec2 uv = invbil(gl_FragCoord.xy - vec2(0.5), vA.xy, vA.zw, vB.xy, vB.zw);\n"
-"  vec3 g = mix(mix(unp(vG.x), unp(vG.y), uv.x), mix(unp(vG.w), unp(vG.z), uv.x), uv.y);\n"
-"  ivec3 gi = ivec3(floor(g + vec3(0.5)));\n"
-"  ivec3 c = ivec3(pix & 31, (pix >> 5) & 31, (pix >> 10) & 31);\n"
-"  c = clamp(c + gi - ivec3(16), ivec3(0), ivec3(31));\n"
-"  pix = (pix & 0x8000) | c.x | (c.y << 5) | (c.z << 10);\n"
-" }\n"
-" oPix = uint(pix);\n"
-"}\n";
+enum
+{
+ IN_X0 = 0, IN_Y0, IN_X1, IN_Y1,			// End points, after the VDP1's pre-clipping.
+ IN_G0, IN_G1, IN_MODE, IN_COLOR,			// Gouraud values at the end points, command mode and color words(color mode 1: row in the lookup table texture).
+ IN_TSTART, IN_TINC, IN_TE0, IN_TEINC,			// Texture coordinate stepper.
+ IN_TEADJ, IN_NSTOP, IN_FLAGS, IN_CAT,			// ...; number of texture steps at which the second end code is hit.
+ IN_SCX, IN_SCY, IN_TEXLO, IN_TEXHI,			// System clip; address of the texture row in VRAM, split into 9-bit halves.
+ IN_UX0, IN_UY0, IN_UX1, IN_UY1,			// User clip
+ //
+ IN__COUNT
+};
 
-enum : unsigned { VertsPerPoly = 6 + 8 };
-enum : unsigned { FloatsPerVert = 16 };
+enum : int16
+{
+ INF_AA       = 0x1,	// Anti-aliasing pixels(sprites and polygons, not lines).
+ INF_TEXTURED = 0x2
+};
 
-static uint32 GLTex, GLFBO, GLProg, GLVAO, GLVBO;
-static std::vector<float> VertBuf;
-static std::vector<uint16> ScissorBuf;	// 4 entries per polygon in VertBuf
+static const char* const VertexShaderSrc = R"(#version 330 core
+layout(location = 0) in ivec4 aP;
+layout(location = 1) in ivec4 aG;
+layout(location = 2) in ivec4 aT;
+layout(location = 3) in ivec4 aT2;
+layout(location = 4) in ivec4 aC;
+layout(location = 5) in ivec4 aU;
+uniform int uSerialBase;
+flat out int vSerial;
+flat out ivec4 vP;	// x0, y0, flags, category
+flat out ivec4 vL;	// x-major, major length, minor length, error offset
+flat out ivec4 vL2;	// major increment, minor increment, anti-aliasing pixel type, texture row address
+flat out ivec4 vT;	// texture coordinate start, increment, initial error, error increment
+flat out ivec4 vM;	// mode, color, texture error adjustment, end code stop
+flat out ivec4 vC;	// system clip x, y, initial Gouraud value, unused
+flat out ivec4 vU;	// user clip
+flat out ivec3 vGs;	// Gouraud, per component: direction
+flat out ivec3 vGi;	// ...whole steps per pixel(signed)
+flat out ivec3 vGinc;	// ...error increment
+flat out ivec3 vGadj;	// ...error adjustment
+flat out ivec3 vGe0;	// ...initial error
+void main()
+{
+ int dx = aP.z - aP.x;
+ int dy = aP.w - aP.y;
+ int adx = abs(dx);
+ int ady = abs(dy);
+ bool xmaj = !(ady > adx);
+ int ada = xmaj ? adx : ady;
+ int adb = xmaj ? ady : adx;
+ int da = xmaj ? dx : dy;
+ int db = xmaj ? dy : dx;
+ int ainc = (da >= 0) ? 1 : -1;
+ int binc = (db >= 0) ? 1 : -1;
+ bool aa = (aT2.z & 1) != 0;
+ int aoff = -ada - 1;
+ int aat = 0;
+
+ if(!aa && da < 0)
+  aoff = -ada;
+
+ // The extra pixel fills the corner of each step; which corner depends on the direction of the line.
+ if(aa)
+ {
+  if(xmaj)
+   aat = (ainc != binc) ? 2 : 1;
+  else
+   aat = (ainc == binc) ? 2 : 1;
+ }
+
+ vSerial = uSerialBase + gl_InstanceID;
+ vP = ivec4(aP.x, aP.y, aT2.z, aT2.w);
+ vL = ivec4(xmaj ? 1 : 0, ada, adb, aoff);
+ vL2 = ivec4(ainc, binc, aat, (aC.z & 511) | ((aC.w & 511) << 9));
+ vT = aT;
+ vM = ivec4(aG.z & 0xFFFF, aG.w & 0xFFFF, aT2.x, aT2.y);
+ vU = aU;
+ //
+ // Gouraud stepper setup; see GourauderTheTerrible::Setup().
+ //
+ {
+  int len = ada + 1;
+  int gs = aG.x & 0x7FFF;
+  int ge = aG.y & 0x7FFF;
+  int gb = gs;
+
+  for(int c = 0; c < 3; c++)
+  {
+   int sv = (gs >> (c * 5)) & 31;
+   int ev = (ge >> (c * 5)) & 31;
+   int dg = ev - sv;
+   int adg = abs(dg);
+   int sg = (dg >= 0) ? 1 : -1;
+   int neg = (dg < 0) ? 1 : 0;
+   int mul = 1 << (c * 5);
+   int inc, adj, err;
+   int ints = 0;
+
+   if(len <= adg)
+   {
+    inc = (adg + 1) * 2;
+    adj = len * 2;
+    err = adg + 1 - (len * 2 + neg);
+
+    if(err >= 0)
+    {
+     int q = err / adj + 1;
+
+     gb += sg * q * mul;
+     err -= q * adj;
+    }
+    ints = inc / adj;
+    inc -= ints * adj;
+   }
+   else
+   {
+    inc = adg * 2;
+    adj = (len - 1) * 2;
+    err = len - (len * 2 - neg);
+
+    if(err >= 0)
+    {
+     gb += sg * mul;
+     err -= adj;
+    }
+
+    if(inc >= adj)
+    {
+     ints = 1;
+     inc -= adj;
+    }
+   }
+
+   vGs[c] = sg;
+   vGi[c] = sg * ints;
+   vGinc[c] = inc;
+   vGadj[c] = adj;
+   vGe0[c] = -err - 1;
+  }
+
+  vC = ivec4(aC.x, aC.y, gb, 0);
+ }
+ //
+ // A thin quad around the line; the fragment shader decides which of the pixels in it are really part of the line.
+ // The padding is lopsided so that the diagonal of the quad doesn't pass exactly through pixel centers(a quad that is
+ // exactly one pixel was seen to produce no fragment at all).
+ //
+ {
+  float i = float(gl_VertexID & 1);
+  float j = float(gl_VertexID >> 1);
+  float ext = (adb == 0) ? 0.25 : 1.0;
+  float hw0 = (adb == 0) ? 0.75 : 3.0;
+  float hw1 = (adb == 0) ? 0.875 : 3.125;
+  float a0 = float(xmaj ? aP.x : aP.y);
+  float a1 = float(xmaj ? aP.z : aP.w);
+  float b0 = float(xmaj ? aP.y : aP.x);
+  float ae = mix(min(a0, a1) - ext, max(a0, a1) + 1.125 + ext, i);
+  float slope = (ada == 0) ? 0.0 : (float(db) / float(da));
+  float be = b0 + 0.5 + (ae - (a0 + 0.5)) * slope + mix(-hw0, hw1, j);
+  vec2 pos = xmaj ? vec2(ae, be) : vec2(be, ae);
+
+  gl_Position = vec4(pos.x / 256.0 - 1.0, pos.y / 128.0 - 1.0, 0.0, 1.0);
+ }
+}
+)";
+
+static const char* const FragmentShaderSrc = R"(#version 330 core
+uniform usampler2D uVRAM;
+uniform usampler2D uBg;
+uniform usampler2D uCLUT;
+flat in ivec4 vP;
+flat in ivec4 vL;
+flat in ivec4 vL2;
+flat in ivec4 vT;
+flat in ivec4 vM;
+flat in ivec4 vC;
+flat in ivec4 vU;
+flat in ivec3 vGs;
+flat in ivec3 vGi;
+flat in ivec3 vGinc;
+flat in ivec3 vGadj;
+flat in ivec3 vGe0;
+flat in int vSerial;
+// Framebuffer word, category of the primitive, and number of the line within the pass(for debugging).  These go into
+// one render target on purpose: with separate targets, an Intel driver was seen to end up with the value of one line
+// in one target and of another line in the other target, where two consecutive lines drew the same pixel.
+layout(location = 0) out uvec4 oOut;
+
+int vram(int a)
+{
+ a &= 0x3FFFF;
+ return int(texelFetch(uVRAM, ivec2(a & 511, a >> 9), 0).r);
+}
+
+// Number of steps along the minor axis taken by the time pixel k(1-based) of the line is plotted; see DrawLine().
+int msteps(int k)
+{
+ if(vL.y == 0)
+  return 0;
+
+ int e = vL.w + (k - 1) * 2 * vL.z;
+
+ return (e < 0) ? 0 : (e / max(2 * vL.y, 1) + 1);
+}
+
+int gapply(int pix, int g)
+{
+ int r = clamp((pix & 31) + (g & 31) - 16, 0, 31);
+ int gr = clamp(((pix >> 5) & 31) + ((g >> 5) & 31) - 16, 0, 31);
+ int b = clamp(((pix >> 10) & 31) + ((g >> 10) & 31) - 16, 0, 31);
+
+ return (pix & 0x8000) | r | (gr << 5) | (b << 10);
+}
+
+void main()
+{
+ ivec2 f = ivec2(gl_FragCoord.xy);
+ bool xmaj = (vL.x != 0);
+ int a = xmaj ? f.x : f.y;
+ int b = xmaj ? f.y : f.x;
+ int a0 = xmaj ? vP.x : vP.y;
+ int b0 = xmaj ? vP.y : vP.x;
+ int km = (a - a0) * vL2.x + 1;
+ int k = 0;
+ //
+ // Which pixel of the line is this, if any?
+ //
+ if(km >= 1 && km <= (vL.y + 1) && b == (b0 + vL2.y * msteps(km)))
+  k = km;
+ else if(vL2.z == 1)
+ {
+  if(km >= 2 && km <= (vL.y + 1))
+  {
+   int s1 = msteps(km - 1);
+
+   if(msteps(km) > s1 && b == (b0 + vL2.y * s1))
+    k = km;
+  }
+ }
+ else if(vL2.z == 2)
+ {
+  int kk = km + 1;
+
+  if(kk >= 2 && kk <= (vL.y + 1))
+  {
+   int s2 = msteps(kk);
+
+   if(s2 > msteps(kk - 1) && b == (b0 + vL2.y * s2))
+    k = kk;
+  }
+ }
+
+ if(k == 0)
+  discard;
+ //
+ // Clipping and mesh
+ //
+ int mode = vM.x;
+ {
+  bool in_s = (f.x <= vC.x && f.y <= vC.y);
+  bool in_u = (f.x >= vU.x && f.x <= vU.z && f.y >= vU.y && f.y <= vU.w);
+
+  if((mode & 0x400) != 0)
+  {
+   if((mode & 0x200) == 0)
+   {
+    if(!(in_s && in_u))
+     discard;
+   }
+   else if(!in_s || in_u)
+    discard;
+  }
+  else if(!in_s)
+   discard;
+ }
+
+ if((mode & 0x100) != 0 && ((f.x ^ f.y) & 1) != 0)
+  discard;
+ //
+ // Texel; see TexFetch().
+ //
+ int pix = vM.y;
+
+ if((vP.z & 2) != 0)
+ {
+  int n = 0;
+  {
+   int e = vT.z + (k - 1) * vT.w;
+
+   if(vM.z > 0 && e >= 0)
+    n = e / max(vM.z, 1) + 1;
+  }
+
+  if(n >= vM.w)	// Line ended at the second end code.
+   discard;
+
+  int t = vT.x + vT.y * n;
+  int base = vL2.w;
+  int color = vM.y;
+  int cm = (mode >> 3) & 7;
+  bool ecd = (mode & 0x80) != 0;
+  bool spd = (mode & 0x40) != 0;
+  int rtd;
+
+  if(cm <= 1)
+  {
+   rtd = (vram(base + (t >> 2)) >> (((t & 3) ^ 3) << 2)) & 0xF;
+
+   if(!ecd && rtd == 0xF)
+    discard;
+
+   if(!spd && rtd == 0)
+    discard;
+
+   if(cm == 0)
+    pix = rtd | (color & 0xFFF0);
+   else
+    pix = int(texelFetch(uCLUT, ivec2(rtd, color), 0).r);
+  }
+  else if(cm <= 4)
+  {
+   rtd = (vram(base + (t >> 1)) >> (((t & 1) ^ 1) << 3)) & 0xFF;
+
+   if(!ecd && rtd == 0xFF)
+    discard;
+
+   if(!spd && rtd == 0)
+    discard;
+
+   if(cm == 2)
+    pix = (rtd & 0x3F) | (color & 0xFFC0);
+   else if(cm == 3)
+    pix = (rtd & 0x7F) | (color & 0xFF80);
+   else
+    pix = rtd | (color & 0xFF00);
+  }
+  else
+  {
+   rtd = (cm >= 6) ? vram(0) : vram(base + t);
+
+   if(!ecd && (rtd & 0xC000) == 0x4000)
+    discard;
+
+   if(!spd && rtd < 0x4000)
+    discard;
+
+   pix = rtd;
+  }
+ }
+ //
+ // Gouraud value at this pixel; see GourauderTheTerrible::Step().
+ //
+ bool gouraud = ((mode & 0x8004) == 0x4);
+ int g = vC.z;
+
+ if(gouraud)
+ {
+  int m = k - 1;
+
+  for(int c = 0; c < 3; c++)
+  {
+   int cnt = m * vGi[c];
+   int num = m * vGinc[c] - vGe0[c];
+
+   if(vGadj[c] > 0 && num > 0)
+    cnt += vGs[c] * ((num - 1) / max(vGadj[c], 1) + 1);
+
+   g += cnt * (1 << (c * 5));
+  }
+ }
+ //
+ // Color calculation; see PlotPixel().
+ //
+ if((mode & 0x8000) != 0)
+  pix = int(texelFetch(uBg, f, 0).r) | 0x8000;
+ else
+ {
+  bool half_bg = (mode & 0x1) != 0;
+  bool half_fg = (mode & 0x2) != 0;
+
+  if(half_bg)
+  {
+   int bg = int(texelFetch(uBg, f, 0).r);
+
+   if((bg & 0x8000) != 0)
+   {
+    if(half_fg)
+    {
+     if(gouraud)
+      pix = gapply(pix, g);
+
+     pix = ((pix + bg) - ((pix ^ bg) & 0x8421)) >> 1;
+    }
+    else
+     pix = gouraud ? 0 : (((bg & 0x7BDE) >> 1) | (bg & 0x8000));
+   }
+   else
+   {
+    if(half_fg)
+    {
+     if(gouraud)
+      pix = gapply(pix, g);
+    }
+    else
+     pix = gouraud ? 0 : bg;
+   }
+  }
+  else
+  {
+   if(gouraud)
+    pix = gapply(pix, g);
+
+   if(half_fg)
+    pix = ((pix & 0x7BDE) >> 1) | (pix & 0x8000);
+  }
+ }
+
+ oOut = uvec4(uint(pix & 0xFFFF), uint(vP.w), uint(vSerial & 0xFFFF), 0u);
+}
+)";
+
+static uint32 GLTex, GLBgTex, GLVRAMTex, GLCLUTTex, GLFBO, GLProg, GLVAO, GLVBO;
+
+enum : unsigned { CLUTRowsMax = 1024 };
+static uint16 CLUTBuf[CLUTRowsMax * 16];	// Lookup tables used by the instances in InstBuf.
+static unsigned CLUTRows;
+static uint16 CurCLUT[16];			// Lookup table of the sprite being added.
+static int CurCLUTRow;				// Its row in CLUTBuf, or -1 if it's not in there(yet, or anymore).
+static int32 GLSerialBaseLoc;
+static uint16 SerialBuf[FBWords];	// Debugging aid: which line of the pass drew each pixel last(low 16 bits of its number).
+static std::vector<int16> InstBuf;
+static std::vector<int16> DumpInstBuf;	// All of a pass' instances, kept only when dumping is enabled.
 static uint16 ReadbackBuf[FBWords];
+static uint8 CatBuf[FBWords];
+static uint16 TexelBuf[FBWords * 4];	// Framebuffer texels on their way to or from the GPU: word, category, line number, unused.
+static uint16 RVRAM[VRAMWords];		// The render thread's copy of VRAM.
+static uint64 PassLines;
+static uint32 PassCatPrims[0x100];
 
 static uint32 CompileShader(const uint32 type, const char* src)
 {
@@ -814,6 +1504,23 @@ static uint32 CompileShader(const uint32 type, const char* src)
  }
 
  return sh;
+}
+
+static uint32 MakeTexture(const unsigned unit, const uint32 iformat, const int32 w, const int32 h, const uint32 format)
+{
+ uint32 tex = 0;
+
+ glActiveTexture(HGL_TEXTURE0 + unit);
+ glGenTextures(1, &tex);
+ glBindTexture(HGL_TEXTURE_2D, tex);
+ glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MAX_LEVEL, 0);
+ glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MIN_FILTER, HGL_NEAREST);
+ glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MAG_FILTER, HGL_NEAREST);
+ glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_WRAP_S, HGL_CLAMP_TO_EDGE);
+ glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_WRAP_T, HGL_CLAMP_TO_EDGE);
+ glTexImage2D(HGL_TEXTURE_2D, 0, iformat, w, h, 0, format, HGL_UNSIGNED_SHORT, nullptr);
+
+ return tex;
 }
 
 static bool RT_InitGL(void)
@@ -841,16 +1548,14 @@ static bool RT_InitGL(void)
  glPixelStorei(HGL_UNPACK_ALIGNMENT, 1);
  glPixelStorei(HGL_PACK_ALIGNMENT, 1);
  //
- // Framebuffer: raw VDP1 framebuffer words, not colors.
+ // Framebuffer: raw VDP1 framebuffer words, not colors, plus the category of the primitive that drew each pixel.
  //
- glGenTextures(1, &GLTex);
- glBindTexture(HGL_TEXTURE_2D, GLTex);
- glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MAX_LEVEL, 0);
- glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MIN_FILTER, HGL_NEAREST);
- glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_MAG_FILTER, HGL_NEAREST);
- glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_WRAP_S, HGL_CLAMP_TO_EDGE);
- glTexParameteri(HGL_TEXTURE_2D, HGL_TEXTURE_WRAP_T, HGL_CLAMP_TO_EDGE);
- glTexImage2D(HGL_TEXTURE_2D, 0, HGL_R16UI, FBW, FBH, 0, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT, nullptr);
+ GLVRAMTex = MakeTexture(TU_VRAM, HGL_R16UI, 512, VRAMWords / 512, HGL_RED_INTEGER);
+ GLBgTex = MakeTexture(TU_BG, HGL_RGBA16UI, FBW, FBH, HGL_RGBA_INTEGER);
+ GLCLUTTex = MakeTexture(TU_CLUT, HGL_R16UI, 16, CLUTRowsMax, HGL_RED_INTEGER);
+ CLUTRows = 0;
+ CurCLUTRow = -1;
+ GLTex = MakeTexture(TU_SCRATCH, HGL_RGBA16UI, FBW, FBH, HGL_RGBA_INTEGER);
 
  glGenFramebuffers(1, &GLFBO);
  glBindFramebuffer(HGL_FRAMEBUFFER, GLFBO);
@@ -860,6 +1565,13 @@ static bool RT_InitGL(void)
  {
   trio_snprintf(RTInfo, sizeof(RTInfo), "framebuffer object is incomplete");
   return false;
+ }
+
+ {
+  static const uint32 bufs[1] = { HGL_COLOR_ATTACHMENT0 };
+
+  glDrawBuffers(1, bufs);
+  glReadBuffer(HGL_COLOR_ATTACHMENT0);
  }
 
  // Row 0 of the texture is line 0 of the VDP1 framebuffer; there's no vertical flip anywhere.
@@ -886,11 +1598,6 @@ static bool RT_InitGL(void)
   GLProg = glCreateProgram();
   glAttachShader(GLProg, vs);
   glAttachShader(GLProg, fs);
-  glBindAttribLocation(GLProg, 0, "aPos");
-  glBindAttribLocation(GLProg, 1, "aA");
-  glBindAttribLocation(GLProg, 2, "aB");
-  glBindAttribLocation(GLProg, 3, "aG");
-  glBindAttribLocation(GLProg, 4, "aC");
   glLinkProgram(GLProg);
   glGetProgramiv(GLProg, HGL_LINK_STATUS, &status);
   glDeleteShader(vs);
@@ -906,28 +1613,28 @@ static bool RT_InitGL(void)
   }
 
   glUseProgram(GLProg);
+  glUniform1i(glGetUniformLocation(GLProg, "uVRAM"), TU_VRAM);
+  glUniform1i(glGetUniformLocation(GLProg, "uBg"), TU_BG);
+  glUniform1i(glGetUniformLocation(GLProg, "uCLUT"), TU_CLUT);
+  GLSerialBaseLoc = glGetUniformLocation(GLProg, "uSerialBase");
  }
  //
  // Vertex state
  //
  {
-  const int32 stride = FloatsPerVert * sizeof(float);
+  const int32 stride = IN__COUNT * sizeof(int16);
 
   glGenVertexArrays(1, &GLVAO);
   glBindVertexArray(GLVAO);
   glGenBuffers(1, &GLVBO);
   glBindBuffer(HGL_ARRAY_BUFFER, GLVBO);
 
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 2, HGL_FLOAT, 0, stride, (const void*)(0 * sizeof(float)));
-  glEnableVertexAttribArray(1);
-  glVertexAttribPointer(1, 4, HGL_FLOAT, 0, stride, (const void*)(2 * sizeof(float)));
-  glEnableVertexAttribArray(2);
-  glVertexAttribPointer(2, 4, HGL_FLOAT, 0, stride, (const void*)(6 * sizeof(float)));
-  glEnableVertexAttribArray(3);
-  glVertexAttribPointer(3, 4, HGL_FLOAT, 0, stride, (const void*)(10 * sizeof(float)));
-  glEnableVertexAttribArray(4);
-  glVertexAttribPointer(4, 2, HGL_FLOAT, 0, stride, (const void*)(14 * sizeof(float)));
+  for(unsigned i = 0; i < (IN__COUNT / 4); i++)
+  {
+   glEnableVertexAttribArray(i);
+   glVertexAttribIPointer(i, 4, HGL_SHORT, stride, (const void*)(size_t)(i * 4 * sizeof(int16)));
+   glVertexAttribDivisor(i, 1);
+  }
  }
 
  if(glGetError())
@@ -960,79 +1667,480 @@ static void RT_KillGL(void)
  if(glDeleteFramebuffers && GLFBO)
   glDeleteFramebuffers(1, &GLFBO);
 
- if(glDeleteTextures && GLTex)
-  glDeleteTextures(1, &GLTex);
+ if(glDeleteTextures)
+ {
+  if(GLTex)
+   glDeleteTextures(1, &GLTex);
 
- GLProg = GLVBO = GLVAO = GLFBO = GLTex = 0;
+  if(GLBgTex)
+   glDeleteTextures(1, &GLBgTex);
+
+  if(GLCLUTTex)
+   glDeleteTextures(1, &GLCLUTTex);
+
+  if(GLVRAMTex)
+   glDeleteTextures(1, &GLVRAMTex);
+ }
+
+ GLProg = GLVBO = GLVAO = GLFBO = GLTex = GLBgTex = GLVRAMTex = GLCLUTTex = 0;
 
  MDFND_OSGL_MakeCurrent(GLCtx, false);
 }
 
-static void RT_AddPoly(const uint16* r)
-{
- float pos[4][2];
- float common[14];
-
- for(unsigned i = 0; i < 4; i++)
- {
-  pos[i][0] = (int16)r[PR_X0 + (i << 1)];
-  pos[i][1] = (int16)r[PR_Y0 + (i << 1)];
- }
-
- for(unsigned i = 0; i < 4; i++)
- {
-  common[0 + (i << 1)] = pos[i][0];
-  common[1 + (i << 1)] = pos[i][1];
-  common[8 + i] = r[PR_G0 + i];
- }
- common[12] = r[PR_COLOR];
- common[13] = r[PR_GOURAUD];
- //
- // Two triangles for the interior, and then the outline as lines, since the VDP1 draws all pixels along
- // a primitive's edges.
- //
- static const uint8 order[VertsPerPoly] = { 0, 1, 2,  0, 2, 3,   0, 1,  1, 2,  2, 3,  3, 0 };
- const size_t o = VertBuf.size();
-
- VertBuf.resize(o + VertsPerPoly * FloatsPerVert);
-
- for(unsigned i = 0; i < VertsPerPoly; i++)
- {
-  float* const d = &VertBuf[o + i * FloatsPerVert];
-
-  // Pixel centers.
-  d[0] = pos[order[i]][0] + 0.5f;
-  d[1] = pos[order[i]][1] + 0.5f;
-  memcpy(d + 2, common, sizeof(common));
- }
-
- ScissorBuf.insert(ScissorBuf.end(), r + PR_SX, r + PR_SX + 4);
-}
-
 static void RT_Flush(void)
 {
- const size_t count = ScissorBuf.size() / 4;
+ const size_t count = InstBuf.size() / IN__COUNT;
 
  if(!count)
   return;
 
- glBufferData(HGL_ARRAY_BUFFER, VertBuf.size() * sizeof(float), VertBuf.data(), HGL_STREAM_DRAW);
- glEnable(HGL_SCISSOR_TEST);
-
- // Draw order must be preserved between polygons, so no batching of the triangles separately from the lines.
- for(size_t i = 0; i < count; i++)
+ if(CLUTRows)
  {
-  const uint16* const s = &ScissorBuf[i * 4];
+  glActiveTexture(HGL_TEXTURE0 + TU_CLUT);
+  glTexSubImage2D(HGL_TEXTURE_2D, 0, 0, 0, 16, CLUTRows, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT, CLUTBuf);
+  CLUTRows = 0;
+ }
+ CurCLUTRow = -1;
 
-  glScissor(s[0], s[1], s[2], s[3]);
-  glDrawArrays(HGL_TRIANGLES, i * VertsPerPoly, 6);
-  glDrawArrays(HGL_LINES, i * VertsPerPoly + 6, 8);
+ glBufferData(HGL_ARRAY_BUFFER, InstBuf.size() * sizeof(int16), InstBuf.data(), HGL_STREAM_DRAW);
+ glUniform1i(GLSerialBaseLoc, (int32)PassLines);
+ glDrawArraysInstanced(HGL_TRIANGLE_STRIP, 0, 4, count);
+
+ if(MDFN_UNLIKELY(!DumpDir.empty()))
+  DumpInstBuf.insert(DumpInstBuf.end(), InstBuf.begin(), InstBuf.end());
+
+ PassLines += count;
+ InstBuf.clear();
+}
+
+//
+// What the lines of a primitive have in common.
+//
+struct RPrim
+{
+ uint16 mode;
+ uint16 color;
+ int32 scx, scy;				// As stored, 13 bits.
+ int32 ux0, uy0, ux1, uy1;			// As stored, 13 bits.
+ bool eos;
+ uint8 cat;
+};
+
+static INLINE bool RT_TexelIsEndCode(const unsigned cm, const uint32 base, const uint32 t)
+{
+ switch(cm)
+ {
+  case 0:
+  case 1:
+	return ((RVRAM[(base + (t >> 2)) & 0x3FFFF] >> (((t & 0x3) ^ 0x3) << 2)) & 0xF) == 0xF;
+
+  case 2:
+  case 3:
+  case 4:
+	return ((RVRAM[(base + (t >> 1)) & 0x3FFFF] >> (((t & 0x1) ^ 0x1) << 3)) & 0xFF) == 0xFF;
+
+  case 5:
+	return (RVRAM[(base + t) & 0x3FFFF] & 0xC000) == 0x4000;
+
+  default:
+	return (RVRAM[0] & 0xC000) == 0x4000;
+ }
+}
+
+//
+// Primitives that read the framebuffer(half-transparency, shadow, MSB on) are given a copy of it to read from.  The VDP1
+// draws some pixels more than once within a primitive, and each time it reads what it wrote before, so the copy has to
+// be current whenever a line may touch a pixel that an earlier line of the same primitive touched.  A line never
+// touches the same pixel twice, and horizontal lines on different rows can't touch the same pixel, so:
+//
+//	* Horizontal lines are drawn together, with one copy of the area of the whole primitive, for as long as each
+//	  is on a row of its own.
+//
+//	* Any other line is drawn by itself, with a copy of just the area around it.
+//
+static struct
+{
+ bool full_valid;		// The copy covers the primitive, and reflects everything but the lines in InstBuf.
+ int32 x0, y0, x1, y1;		// Area of the primitive, clamped to the framebuffer.
+ uint32 rows[2048 / 32];	// Rows used by the lines in InstBuf.
+} RMW;
+
+static void RT_Flush(void);
+
+static void RT_CopyBg(int32 x0, int32 y0, int32 x1, int32 y1)
+{
+ x0 = std::max<int32>(x0, 0);
+ y0 = std::max<int32>(y0, 0);
+ x1 = std::min<int32>(x1, FBW - 1);
+ y1 = std::min<int32>(y1, FBH - 1);
+
+ if(x0 <= x1 && y0 <= y1)
+ {
+  glActiveTexture(HGL_TEXTURE0 + TU_BG);
+  glCopyTexSubImage2D(HGL_TEXTURE_2D, 0, x0, y0, x0, y0, x1 + 1 - x0, y1 + 1 - y0);
+ }
+}
+
+// Call before adding each line of a primitive that reads the framebuffer.
+static void RT_RMWLine(const line_vertex& p0, const line_vertex& p1)
+{
+ const int32 ax = sign_x_to_s32(11, p0.x);
+ const int32 ay = sign_x_to_s32(11, p0.y);
+ const int32 bx = sign_x_to_s32(11, p1.x);
+ const int32 by = sign_x_to_s32(11, p1.y);
+
+ if(ay == by)
+ {
+  const unsigned row = ay & 0x7FF;
+
+  if(!RMW.full_valid || (RMW.rows[row >> 5] & (1U << (row & 0x1F))))
+  {
+   RT_Flush();
+   RT_CopyBg(RMW.x0, RMW.y0, RMW.x1, RMW.y1);
+   RMW.full_valid = true;
+   memset(RMW.rows, 0, sizeof(RMW.rows));
+  }
+
+  RMW.rows[row >> 5] |= 1U << (row & 0x1F);
+ }
+ else
+ {
+  RT_Flush();
+  RT_CopyBg(std::min<int32>(ax, bx) - 1, std::min<int32>(ay, by) - 1, std::max<int32>(ax, bx) + 1, std::max<int32>(ay, by) + 1);
+  RMW.full_valid = false;	// Whatever comes next has to flush this line, and make a new copy.
+ }
+}
+
+//
+// Adds one line; the equivalent of SetupDrawLine().  Returns true if the VDP1's pre-clipping reduced the line to a point,
+// in which case nothing was added unless 'force' is true.
+//
+static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bool aa, const bool textured, const uint32 tex_base, const bool force)
+{
+ const uint16 mode = pr.mode;
+ bool clipped = false;
+
+ p0.x &= 0x1FFF;
+ p0.y &= 0x1FFF;
+ p1.x &= 0x1FFF;
+ p1.y &= 0x1FFF;
+
+ if(!(mode & 0x800))	// Pre-clipping not disabled
+ {
+  bool swapped = false;
+
+  if((mode & 0x600) == 0x400)
+  {
+   clipped |= (bool)((((pr.ux1 - p0.x) & (pr.ux1 - p1.x)) | ((p0.x - pr.ux0) & (p1.x - pr.ux0))) & 0x1000);
+   clipped |= (bool)((((pr.uy1 - p0.y) & (pr.uy1 - p1.y)) | ((p0.y - pr.uy0) & (p1.y - pr.uy0))) & 0x1000);
+
+   swapped = (p0.y == p1.y) & ((p0.x < pr.ux0) | (p0.x > pr.ux1));
+  }
+  else
+  {
+   clipped |= (bool)((((pr.scx - p0.x) & (pr.scx - p1.x)) | (p0.x & p1.x)) & 0x1000);
+   clipped |= (bool)((((pr.scy - p0.y) & (pr.scy - p1.y)) | (p0.y & p1.y)) & 0x1000);
+
+   swapped = (p0.y == p1.y) & (p0.x > pr.scx);
+  }
+
+  if(clipped)
+   p1 = p0;
+  else if(swapped)
+   std::swap(p0, p1);
  }
 
- glDisable(HGL_SCISSOR_TEST);
+ if(clipped && !force)
+  return true;
+ //
+ //
+ const int32 dx = sign_x_to_s32(13, p1.x - p0.x);
+ const int32 dy = sign_x_to_s32(13, p1.y - p0.y);
+ const int32 max_adx_ady = std::max<int32>(abs(dx), abs(dy));
+ const int32 x0 = sign_x_to_s32(11, p0.x);
+ const int32 y0 = sign_x_to_s32(11, p0.y);
+ int16 rec[IN__COUNT];
 
- VertBuf.clear();
- ScissorBuf.clear();
+ rec[IN_X0] = x0;
+ rec[IN_Y0] = y0;
+ rec[IN_X1] = x0 + dx;
+ rec[IN_Y1] = y0 + dy;
+ rec[IN_G0] = (int16)p0.g;
+ rec[IN_G1] = (int16)p1.g;
+ rec[IN_MODE] = (int16)mode;
+ rec[IN_COLOR] = (int16)pr.color;
+ rec[IN_TSTART] = 0;
+ rec[IN_TINC] = 0;
+ rec[IN_TE0] = -1;
+ rec[IN_TEINC] = 0;
+ rec[IN_TEADJ] = 0;
+ rec[IN_NSTOP] = 0x7FFF;
+ rec[IN_FLAGS] = (aa ? INF_AA : 0) | (textured ? INF_TEXTURED : 0);
+ rec[IN_CAT] = pr.cat;
+ rec[IN_SCX] = pr.scx & 0x3FF;
+ rec[IN_SCY] = pr.scy & 0x3FF;
+ rec[IN_TEXLO] = tex_base & 0x1FF;
+ rec[IN_TEXHI] = (tex_base >> 9) & 0x1FF;
+ rec[IN_UX0] = pr.ux0 & 0x3FF;
+ rec[IN_UY0] = pr.uy0 & 0x3FF;
+ rec[IN_UX1] = pr.ux1 & 0x3FF;
+ rec[IN_UY1] = pr.uy1 & 0x3FF;
+
+ if(textured)
+ {
+  const unsigned cm = (mode >> 3) & 0x7;
+  const bool hss = (max_adx_ady < abs(p1.t - p0.t)) && (mode & 0x1000);
+  VileTex t;
+
+  if(hss)
+   t.Setup(max_adx_ady + 1, p0.t >> 1, p1.t >> 1, 2, pr.eos);
+  else
+   t.Setup(max_adx_ady + 1, p0.t, p1.t);
+
+  if(cm == 1)
+  {
+   if(CurCLUTRow < 0)
+   {
+    if(CLUTRows == CLUTRowsMax)
+     RT_Flush();
+
+    memcpy(&CLUTBuf[CLUTRows * 16], CurCLUT, sizeof(CurCLUT));
+    CurCLUTRow = CLUTRows++;
+   }
+   rec[IN_COLOR] = CurCLUTRow;
+  }
+
+  rec[IN_TSTART] = t.t;
+  rec[IN_TINC] = t.tinc;
+  rec[IN_TE0] = t.error;
+  rec[IN_TEINC] = t.error_inc;
+  rec[IN_TEADJ] = t.error_adj;
+  //
+  // The line ends when the second end code is fetched, counting the texels that are skipped over when shrinking.
+  //
+  if(!(mode & 0x80) && !hss)
+  {
+   int ec_count = 2;
+
+   if(RT_TexelIsEndCode(cm, tex_base, t.t))
+    ec_count--;
+
+   if(t.error_adj > 0)
+   {
+    const int32 e_last = t.error + max_adx_ady * t.error_inc;
+    const int32 n_total = (e_last >= 0) ? (e_last / t.error_adj + 1) : 0;
+
+    for(int32 n = 1; n <= n_total; n++)
+    {
+     if(RT_TexelIsEndCode(cm, tex_base, t.t + n * t.tinc))
+     {
+      if(--ec_count <= 0)
+      {
+       rec[IN_NSTOP] = std::min<int32>(n, 0x7FFF);
+       break;
+      }
+     }
+    }
+   }
+  }
+ }
+
+ InstBuf.insert(InstBuf.end(), rec, rec + IN__COUNT);
+
+ return clipped;
+}
+
+//
+// Sprites and polygons; the equivalent of SpriteBase() + SpriteResumeBase(), and CMD_PolygonG_T() + PolygonResumeBase().
+//
+static void RT_ApplyVRAM(const uint16* p);
+
+static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint16* const ve)
+{
+ const uint16* const cmd = &r[PR_CMD];
+ const bool textured = !(cmd[0] & 0x4);
+ const bool gourauden = (bool)(pr.mode & 0x4);
+ const uint32 w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+ line_vertex lp[2];
+ PrimSetup ps;
+
+ memcpy(&ps, &r[PR_SETUP], sizeof(ps));
+ //
+ // Don't merge e0 and e1 into a single array; see the comment about gcc bug #113255 in vdp1_sprite.cpp.
+ //
+ EdgeStepper e0 = ps.e0;
+ EdgeStepper e1 = ps.e1;
+ VileTex big_t = ps.big_t;
+ const uint32 tex_base = ps.tex_base;
+ const int32 dmax = ps.iter;
+
+ lp[0].t = lp[1].t = 0;
+ lp[0].g = lp[1].g = 0;
+
+ if(textured)
+ {
+  const bool h_inv = (cmd[0] >> 4) & 0x1;
+
+  lp[0 ^ h_inv].t = 0;
+  lp[1 ^ h_inv].t = w ? (w - 1) : 0;
+ }
+
+ for(int32 iter = dmax; iter >= 0; iter--)
+ {
+  uint32 line_tex_base = 0;
+
+  // VRAM and register writes made when this line was the next to be drawn.
+  while(MDFN_UNLIKELY(vp < ve && (vp[0] == OP_VRAM_AT || vp[0] == OP_EOS_AT) && (int16)vp[1] >= iter))
+  {
+   if(vp[0] == OP_EOS_AT)
+   {
+    pr.eos = (bool)vp[2];
+    vp += 3;
+   }
+   else
+   {
+    RT_Flush();
+    RT_ApplyVRAM(vp + 2);
+    vp += 6 + (size_t)(vp[4] | ((uint32)vp[5] << 16));
+   }
+  }
+
+  lp[0].x = e0.x;
+  lp[0].y = e0.y;
+  lp[1].x = e1.x;
+  lp[1].y = e1.y;
+
+  if(gourauden)
+  {
+   lp[0].g = e0.g.Current();
+   lp[1].g = e1.g.Current();
+  }
+
+  if(textured)
+   line_tex_base = tex_base + big_t.PreStep();
+
+  if(pr.cat & CAT_RMW)
+   RT_RMWLine(lp[0], lp[1]);
+
+  RT_AddLine(pr, lp[0], lp[1], true, textured, line_tex_base, !iter);
+
+  if(gourauden)
+  {
+   e0.Step<true>();
+   e1.Step<true>();
+  }
+  else
+  {
+   e0.Step<false>();
+   e1.Step<false>();
+  }
+ }
+}
+
+//
+// Lines and polylines; the equivalent of RESUME_Line().
+//
+static void RT_AddLines(const RPrim& pr, const uint16* r)
+{
+ const uint16* const cmd = &r[PR_CMD];
+ const uint32 num_lines = (cmd[0] & 0x1) ? 4 : 1;
+ const int32 lx = (int16)r[PR_LX];
+ const int32 ly = (int16)r[PR_LY];
+
+ for(uint32 iter = 0; iter < num_lines; iter++)
+ {
+  line_vertex lp[2];
+
+  lp[0].x = sign_x_to_s32(13, cmd[0x6 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + lx;
+  lp[0].y = sign_x_to_s32(13, cmd[0x7 + (((iter << 1) + 0) & 0x7)] & 0x1FFF) + ly;
+  lp[1].x = sign_x_to_s32(13, cmd[0x6 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + lx;
+  lp[1].y = sign_x_to_s32(13, cmd[0x7 + (((iter << 1) + 2) & 0x7)] & 0x1FFF) + ly;
+  lp[0].t = lp[1].t = 0;
+  lp[0].g = lp[1].g = 0;
+
+  if(pr.mode & 0x4)
+  {
+   lp[0].g = r[PR_G0 + ((iter + 0) & 0x3)];
+   lp[1].g = r[PR_G0 + ((iter + 1) & 0x3)];
+  }
+
+  if(pr.cat & CAT_RMW)
+   RT_RMWLine(lp[0], lp[1]);
+
+  RT_AddLine(pr, lp[0], lp[1], false, false, 0, true);
+ }
+}
+
+static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const ve)
+{
+ const uint16* const cmd = &r[PR_CMD];
+ const unsigned type = cmd[0] & 0x7;
+ RPrim pr;
+
+ pr.mode = cmd[0x2];
+ pr.color = cmd[0x3];
+ pr.scx = r[PR_SCX];
+ pr.scy = r[PR_SCY];
+ pr.ux0 = r[PR_UX0];
+ pr.uy0 = r[PR_UY0];
+ pr.ux1 = r[PR_UX1];
+ pr.uy1 = r[PR_UY1];
+ pr.eos = (bool)(r[PR_FLAGS] & PRF_EOS);
+
+ const bool msb_on = (bool)(pr.mode & 0x8000);
+ const bool rmw = msb_on || (pr.mode & 0x1);
+
+ pr.cat = CAT_GPU | type;
+
+ if((pr.mode & 0x8004) == 0x4)
+  pr.cat |= CAT_GOURAUD;
+
+ if(rmw)
+  pr.cat |= CAT_RMW;
+
+ if(pr.mode & 0x100)
+  pr.cat |= CAT_MESH;
+
+ if(pr.mode & 0x400)
+  pr.cat |= CAT_UCLIP;
+
+ PassCatPrims[pr.cat]++;
+
+ if(type < 0x4 && ((pr.mode >> 3) & 0x7) == 1 && memcmp(CurCLUT, &r[PR_CLUT], sizeof(CurCLUT)))
+ {
+  memcpy(CurCLUT, &r[PR_CLUT], sizeof(CurCLUT));
+  CurCLUTRow = -1;
+ }
+ if(rmw)
+ {
+  int32 v[4][2];
+  const unsigned n = ComputeVerts(cmd, (int16)r[PR_LX], (int16)r[PR_LY], v);
+  int32 x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
+
+  for(unsigned i = 0; i < n; i++)
+  {
+   x0 = std::min<int32>(x0, v[i][0]);
+   y0 = std::min<int32>(y0, v[i][1]);
+   x1 = std::max<int32>(x1, v[i][0]);
+   y1 = std::max<int32>(y1, v[i][1]);
+  }
+
+  // See RT_RMWLine().
+  RT_Flush();
+  RMW.full_valid = false;
+  RMW.x0 = x0 - 1;
+  RMW.y0 = y0 - 1;
+  RMW.x1 = x1 + 1;
+  RMW.y1 = y1 + 1;
+ }
+
+ if(type >= 0x5)
+  RT_AddLines(pr, r);
+ else
+  RT_AddQuad(pr, r, vp, ve);
+
+ if(rmw)
+  RT_Flush();
 }
 
 static INLINE void RT_DumpPix(uint8* d, const uint16 w)
@@ -1061,7 +2169,7 @@ static INLINE bool RT_IsNear(const uint16 a, const uint16 b)
 // pixels marked(yellow: within +-1, red: GPU drew nothing, blue: GPU drew too much, magenta: both drew, differently).
 // Framebuffer words are shown as if they were all RGB, which is wrong for palette pixels, but good enough to see shapes.
 //
-static void RT_Dump(const uint16* ref, const uint16* init, const uint64 pass, const unsigned polys, const uint32 mismatch)
+static void RT_Dump(const uint16* ref, const uint16* init, const uint64 pass, const unsigned prims, const uint32 mismatch)
 {
  try
  {
@@ -1095,7 +2203,7 @@ static void RT_Dump(const uint16* ref, const uint16* init, const uint64 pass, co
    }
   }
 
-  trio_snprintf(fn, sizeof(fn), "/hwr-%08llu-p%u-m%u.ppm", (unsigned long long)pass, polys, (unsigned)mismatch);
+  trio_snprintf(fn, sizeof(fn), "/hwr-%08llu-p%u-m%u.ppm", (unsigned long long)pass, prims, (unsigned)mismatch);
   trio_snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", (int)FBW, (int)FBH * 3);
 
   FileStream fp(DumpDir + fn, FileStream::MODE_WRITE);
@@ -1103,6 +2211,41 @@ static void RT_Dump(const uint16* ref, const uint16* init, const uint64 pass, co
   fp.write(hdr, strlen(hdr));
   fp.write(img, sizeof(img));
   fp.close();
+  //
+  // The instances that were drawn, for working out which line is responsible for a difference.
+  //
+  trio_snprintf(fn, sizeof(fn), "/hwr-%08llu.inst", (unsigned long long)pass);
+
+  FileStream ifp(DumpDir + fn, FileStream::MODE_WRITE);
+
+  ifp.write(DumpInstBuf.data(), DumpInstBuf.size() * sizeof(int16));
+  ifp.close();
+  //
+  // ...and which of them drew each pixel last(0xFFFF where a copy from the software framebuffer did).
+  //
+  trio_snprintf(fn, sizeof(fn), "/hwr-%08llu.serial", (unsigned long long)pass);
+
+  FileStream sfp(DumpDir + fn, FileStream::MODE_WRITE);
+
+  sfp.write(SerialBuf, sizeof(SerialBuf));
+  sfp.close();
+  //
+  // Raw framebuffer words(software, then GPU), and the render thread's copy of VRAM as it is at the end of the pass.
+  //
+  trio_snprintf(fn, sizeof(fn), "/hwr-%08llu.raw", (unsigned long long)pass);
+
+  FileStream rfp(DumpDir + fn, FileStream::MODE_WRITE);
+
+  rfp.write(ref, FBWords * sizeof(uint16));
+  rfp.write(ReadbackBuf, sizeof(ReadbackBuf));
+  rfp.close();
+
+  trio_snprintf(fn, sizeof(fn), "/hwr-%08llu.vram", (unsigned long long)pass);
+
+  FileStream vfp(DumpDir + fn, FileStream::MODE_WRITE);
+
+  vfp.write(RVRAM, sizeof(RVRAM));
+  vfp.close();
  }
  catch(...)
  {
@@ -1111,15 +2254,25 @@ static void RT_Dump(const uint16* ref, const uint16* init, const uint64 pass, co
  }
 }
 
-static void RT_Compare(const uint16* ref, const uint16* init, const unsigned polys, const unsigned fallbacks)
+static void RT_Compare(const uint16* ref, const uint16* init, const unsigned prims, const unsigned fallbacks)
 {
+ static uint32 cat_mismatch[0x100];
  uint32 mismatch = 0;
  uint32 close_count = 0;
  uint32 missing = 0;
  uint32 extra = 0;
  uint32 interior = 0;
 
- glReadPixels(0, 0, FBW, FBH, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT, ReadbackBuf);
+ glReadPixels(0, 0, FBW, FBH, HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
+
+ for(size_t i = 0; i < FBWords; i++)
+ {
+  ReadbackBuf[i] = TexelBuf[(i << 2) + 0];
+  CatBuf[i] = TexelBuf[(i << 2) + 1];
+  SerialBuf[i] = TexelBuf[(i << 2) + 2];
+ }
+
+ memset(cat_mismatch, 0, sizeof(cat_mismatch));
 
  for(size_t i = 0; i < FBWords; i++)
  {
@@ -1133,6 +2286,7 @@ static void RT_Compare(const uint16* ref, const uint16* init, const unsigned pol
 
    mismatch++;
    close_count += RT_IsNear(a, b);
+   cat_mismatch[CatBuf[i]]++;
 
    if(init)
    {
@@ -1151,7 +2305,8 @@ static void RT_Compare(const uint16* ref, const uint16* init, const unsigned pol
 
  MThreading::Mutex_Lock(QMutex);
  pass = Stats.passes++;
- Stats.polys += polys;
+ Stats.prims += prims;
+ Stats.lines += PassLines;
  Stats.fallbacks += fallbacks;
  Stats.pix_mismatch += mismatch;
  Stats.pix_near += close_count;
@@ -1160,13 +2315,52 @@ static void RT_Compare(const uint16* ref, const uint16* init, const unsigned pol
  Stats.pix_interior += interior;
  new_worst = (mismatch > Stats.worst_pass);
  Stats.worst_pass = std::max<uint32>(Stats.worst_pass, mismatch);
+
+ for(unsigned i = 0; i < 0x100; i++)
+ {
+  Stats.cat_prims[i] += PassCatPrims[i];
+  Stats.cat_mismatch[i] += cat_mismatch[i];
+ }
  MThreading::Mutex_Unlock(QMutex);
 
- // Every new worst pass, and a sample of the others.
- if(MDFN_UNLIKELY(!DumpDir.empty()) && mismatch && DumpCount < DumpLimit && (new_worst || !(pass % 500)))
+ // Every new worst pass, the first few passes with mismatches in each category, and a sample of the others.
+ bool cat_dump = false;
+
+ if(MDFN_UNLIKELY(!DumpDir.empty()) && mismatch)
+ {
+  for(unsigned i = 0; i < 0x100; i++)
+  {
+   if(cat_mismatch[i] && CatDumps[i] < 3)
+   {
+    CatDumps[i]++;
+    cat_dump = true;
+   }
+  }
+ }
+
+ if(MDFN_UNLIKELY(!DumpDir.empty()) && mismatch && DumpCount < DumpLimit && (new_worst || cat_dump || !(pass % 500)))
  {
   DumpCount++;
-  RT_Dump(ref, init, pass, polys, mismatch);
+  RT_Dump(ref, init, pass, prims, mismatch);
+ }
+}
+
+//
+// p: address(low 16 bits, high bits), count(low 16 bits, high bits), data.  Anything drawn so far must have been flushed.
+//
+static void RT_ApplyVRAM(const uint16* p)
+{
+ const uint32 addr = p[0] | ((uint32)p[1] << 16);
+ const uint32 count = p[2] | ((uint32)p[3] << 16);
+
+ if(count && addr < VRAMWords && count <= (VRAMWords - addr))
+ {
+  const uint32 row0 = addr >> 9;
+  const uint32 row1 = (addr + count - 1) >> 9;
+
+  memcpy(&RVRAM[addr], p + 4, count * sizeof(uint16));
+  glActiveTexture(HGL_TEXTURE0 + TU_VRAM);
+  glTexSubImage2D(HGL_TEXTURE_2D, 0, 0, row0, 512, row1 + 1 - row0, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT, &RVRAM[row0 << 9]);
  }
 }
 
@@ -1176,6 +2370,11 @@ static void RT_RenderPass(const PassBuf& b)
  const uint16* const e = p + b.size();
  // Every pass starts with an upload of the whole framebuffer; it's used to classify mismatches.
  const uint16* const init = (b.size() >= (5 + FBWords) && p[0] == OP_UPLOAD && p[3] == FBW && p[4] == FBH) ? (p + 5) : nullptr;
+
+ PassLines = 0;
+ memset(PassCatPrims, 0, sizeof(PassCatPrims));
+ InstBuf.clear();
+ DumpInstBuf.clear();
 
  while(p < e)
  {
@@ -1188,13 +2387,46 @@ static void RT_RenderPass(const PassBuf& b)
 
    case OP_UPLOAD:
 	RT_Flush();
-	glTexSubImage2D(HGL_TEXTURE_2D, 0, p[0], p[1], p[2], p[3], HGL_RED_INTEGER, HGL_UNSIGNED_SHORT, p + 4);
+	glActiveTexture(HGL_TEXTURE0 + TU_SCRATCH);
+	glBindTexture(HGL_TEXTURE_2D, GLTex);
+	{
+	 const size_t count = (size_t)p[2] * p[3];
+
+	 for(size_t i = 0; i < count; i++)
+	 {
+	  TexelBuf[(i << 2) + 0] = p[4 + i];
+	  TexelBuf[(i << 2) + 1] = 0;		// Not drawn by the GPU.
+	  TexelBuf[(i << 2) + 2] = 0xFFFF;
+	  TexelBuf[(i << 2) + 3] = 0;
+	 }
+	}
+	glTexSubImage2D(HGL_TEXTURE_2D, 0, p[0], p[1], p[2], p[3], HGL_RGBA_INTEGER, HGL_UNSIGNED_SHORT, TexelBuf);
 	p += 4 + (size_t)p[2] * p[3];
 	break;
 
-   case OP_POLYGON:
-	RT_AddPoly(p);
-	p += PR__COUNT;
+   case OP_VRAM:
+	RT_Flush();
+	RT_ApplyVRAM(p);
+	p += 4 + (size_t)(p[2] | ((uint32)p[3] << 16));
+	break;
+
+   case OP_PRIM:
+	{
+	 const uint16* vp = p + PR__COUNT;
+
+	 RT_AddPrim(p, vp, e);
+	 p = vp;
+	}
+	break;
+
+   case OP_EOS_AT:	// Too late to matter to the primitive.
+	p += 2;
+	break;
+
+   case OP_VRAM_AT:	// Whatever the primitive didn't get to(written after its last line, or it was clipped away).
+	RT_Flush();
+	RT_ApplyVRAM(p + 1);
+	p += 5 + (size_t)(p[3] | ((uint32)p[4] << 16));
 	break;
 
    case OP_END:
@@ -1205,8 +2437,7 @@ static void RT_RenderPass(const PassBuf& b)
   }
  }
 
- VertBuf.clear();
- ScissorBuf.clear();
+ InstBuf.clear();
 }
 
 static int RThreadEntry(void* data)
@@ -1247,9 +2478,8 @@ static int RThreadEntry(void* data)
    }
    catch(...)
    {
-    // Out of memory growing the vertex buffer; just lose the pass.
-    VertBuf.clear();
-    ScissorBuf.clear();
+    // Out of memory growing the instance buffer; just lose the pass.
+    InstBuf.clear();
    }
    RecycleBuf(buf);
   }
@@ -1280,6 +2510,8 @@ void HWR_Init(const unsigned renderer)
   FreeCount = 0;
   RTExit = false;
   memset(&Stats, 0, sizeof(Stats));
+  memset(FallbackReasons, 0, sizeof(FallbackReasons));
+  memset(CatDumps, 0, sizeof(CatDumps));
   PassesSkipped = 0;
   PassesSinceReport = 0;
   PassValid = false;
@@ -1290,6 +2522,11 @@ void HWR_Init(const unsigned renderer)
   DumpDir.clear();
   if(const char* dd = getenv("MDFN_SS_VDP1_HWR_DUMP"))
    DumpDir = dd;
+
+  ForceModes = 0;
+  ForceModesCounter = 0;
+  if(const char* fm = getenv("MDFN_SS_VDP1_HWR_FORCEMODES"))
+   ForceModes = atoi(fm);
 
   if(!(GLCtx = MDFND_OSGL_Create(3, 3)))
    throw MDFN_Error(0, _("could not create an OpenGL 3.3 core profile context"));
@@ -1306,7 +2543,10 @@ void HWR_Init(const unsigned renderer)
    throw MDFN_Error(0, "%s", RTInfo);
 
   MDFN_printf(_("VDP1 hardware renderer: OpenGL (%s)\n"), RTInfo);
-  MDFN_printf(_(" Proof of concept: comparison against the software renderer only; displayed output is unaffected.\n"));
+  MDFN_printf(_(" Comparison against the software renderer only; displayed output is unaffected.\n"));
+  if(ForceModes)
+   MDFN_printf(_(" MDFN_SS_VDP1_HWR_FORCEMODES is set: drawing commands are being altered for testing; the game will not look right.\n"));
+
   HWR_Active = true;
  }
  catch(std::exception& e)

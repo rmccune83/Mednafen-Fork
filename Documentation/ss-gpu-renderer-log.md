@@ -16,7 +16,7 @@ Standing requirements:
 |---|---|---|
 | M0 | Investigation and design | Done |
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
-| M2 | Full 16bpp primitive set at 1x | Not started |
+| M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in three games. Other platforms and GPUs not tried; speed not measured. |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | Not started |
 | M4 | Nx output through VDP2 | Not started |
 | M5 | Selection and fallback hardening | Not started |
@@ -182,3 +182,109 @@ Decision for M2 (item 4 below): triangles plus outline are not enough for an exa
 3. ~~Software-mode and cross-mode savestate identity checks.~~ Done: all pass.
 4. ~~Decide whether M2 keeps triangles plus outline.~~ Done: it needs a closer coverage rule and exact Gouraud (see Results).
 5. Carried to M2: a second game, scenes that need controller input, and a build on another platform.
+
+---
+
+## M2: full 16bpp primitive set at 1x
+
+**Date:** 2026-11-13
+**Status:** done on Windows (MSYS2 MINGW64, Intel UHD Graphics, OpenGL 3.3). The GPU output matches the software framebuffer exactly in every compared pass of three games, including runs with all write modes forced. Savestates and displayed frames are still identical to the unmodified tree. Not built on any other platform and not run on any other GPU or driver. Speed has not been measured.
+
+### Approach
+
+M1 drew polygons as two triangles plus an outline, and M1's conclusion was that this cannot match the VDP1. M2 draws the way the VDP1 does.
+
+- **One GPU instance per VDP1 line.** A sprite or polygon is a sweep of lines between two edges. The render thread steps the two edges with the software renderer's own `EdgeStepper` and `VileTex` code and sends each line as one instance.
+- **The fragment shader decides coverage with integer arithmetic.** Each line is drawn as a thin quad around it. For each pixel in the quad the shader works out whether the VDP1 would plot it for this line, as a main pixel or as the extra anti-alias pixel, using closed forms of the Bresenham error accumulators.
+- **Texel and Gouraud values are closed forms too.** The shader computes how many texture steps and Gouraud steps the VDP1 has taken by that pixel, so the values are the VDP1's and not an interpolation.
+- **No texture cache.** All of VDP1 VRAM is mirrored in a 512x512 integer texture. The shader reads texels from it with the VDP1's own addressing and decodes all eight colour modes. This replaces the texture cache planned for M2 in the roadmap.
+- **Everything else is in the shader:** system clip, user clip (inside and outside), mesh, transparent-pixel and end-code handling, half-luminance, half-transparency, shadow, MSB-on, and the Gouraud-plus-shadow case.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/vdp1_hwr.cpp` | Rewritten for M2: command capture, VRAM mirror, line generation, instanced drawing, the two shaders, per-category statistics, debug dumps, and the forced-modes test switch. |
+| `src/ss/vdp1_hwr.h` | New hooks `HWR_VRAMWrite` and `HWR_FBCRWrite`. |
+| `src/ss/vdp1.cpp` | Three new hook calls, each behind `if(MDFN_UNLIKELY(HWR_Active))`: after the two VRAM write paths (`Write8_DB`, `Write16_DB`) and after the `FBCR` register write. No existing statement altered. |
+| `src/ss/ss.cpp` | Description text of the `opengl` choice of `ss.vdp1.renderer`. |
+
+### How it works
+
+- **Emulation thread.** At the start of each pass it sends the whole draw framebuffer and the whole of VRAM. For each drawing command it records the 16 command words, clip and local-coordinate state, the Gouraud table, the latched colour lookup table, and a copy of the software renderer's own setup state (`PrimData`: both edge steppers, the texture row stepper, the line count and the texture base).
+- **VRAM writes during a pass** are sent as ranges. A write made while a sprite is being drawn is tagged with how many lines the software renderer had left (`PrimData.iter`), and the render thread applies it between the same two lines.
+- **Render thread.** It expands each command into line instances (24 signed 16-bit values each) and draws them in order with one instanced draw call per batch. For each line it also scans the texture row for end codes, because the VDP1 stops a line at the second one.
+- **Primitives that read the framebuffer** get a copy of it to read from. Horizontal lines on different rows share one copy. Any other line gets its own copy and its own draw call, because the VDP1 can draw a pixel more than once within a primitive and each write reads the one before.
+- **One render target.** Each pixel is an RGBA16UI texel: the framebuffer word, the category of the primitive that drew it, and the number of the line that drew it.
+- **Fallback.** A command is copied from the software framebuffer when the framebuffer is 8bpp or double-interlace, when the system clip is larger than 512x256, when a vertex is outside -1024..1023, or when the primitive is wider or taller than 1365 pixels.
+
+### Findings
+
+- **The VDP1 line rule has an exact closed form.** The number of minor-axis steps taken by pixel `k` of a line is `max(0, floor((offset + (k-1) * 2 * minor) / (2 * major)) + 1)`, with an offset that depends on direction and on whether the line has anti-alias pixels. The texture and Gouraud steppers have the same shape. A direct port of the line loop and the closed forms agreed on every line of the passes checked.
+- **The anti-alias pixel fills one of two corners of each step.** Which one depends on the signs of the line's two increments. It takes the texel and Gouraud value of the step it belongs to.
+- **Two render targets were ordered inconsistently by the Intel driver.** With the framebuffer word in one target and the category in another, a pixel drawn by two consecutive lines ended up with the first line's word and the second line's category. About 1,900 pixels per 40 s were wrong in the BIOS intro. Padding the quads, guarding divisions and adding varyings made no difference. Packing everything into a single target fixed it. A third target also made it go away, which is not a fix.
+- **Setup state must be copied, not recomputed.** The VDP1 latches the Gouraud table and the colour lookup table when a command is set up, and the CPU can run between that moment and the first line. One game fades its palette exactly there. Reading the tables again gave six pixels wrong by one colour step in 582,251 primitives. Copying `PrimData` and `LineData.CLUT` removed them.
+- **Games write VRAM while the VDP1 is drawing from it.** One game streams a full-screen picture into VRAM while the sprite that shows it is being drawn. Sampling VRAM only at command start gave 563 wrong pixels in one pass. Placing the writes between lines removed them.
+- **The VDP1's pre-clipping changes nothing visible in the supported coordinate range.** It only collapses lines that are entirely beyond one clip edge. Its other effect, drawing a horizontal line from the other end, does matter for texel selection and is reproduced.
+- **Overdraw within a primitive matters only in the framebuffer-reading modes.** With one framebuffer copy per primitive, forced half-transparency and shadow gave 170,927 mismatched pixels in 11,389 passes, all in rotated sprites and polygons. Axis-aligned sprites were exact. With a copy per non-horizontal line everything was exact.
+- **The Saturn BIOS intro is the same in every game** and accounts for 46,253 polygons, 24,580 Gouraud-shaded distorted sprites and 1,232 normal sprites in each run. The polygon numbers in M1's first results were the BIOS, not the game.
+- **Unattended runs do not get far.** Two of the three games stop at a "which RAM do you want to save to" screen. Removing the backup cartridge (`-ss.cart none`) does not skip it.
+- **Button presses can be injected from gdb,** but only by rewriting the pad buffer at every `SMPC_UpdateInput` call during the press. A single write at the start of `MDFNI_Emulate` is overwritten before the game reads it.
+- **Environment variables set in Git Bash did not reach Mednafen through `bash -l` of MSYS2.** The test scripts source a file instead.
+
+### Known limitations
+
+- **Speed.** One draw call and one framebuffer copy per non-horizontal line of a framebuffer-reading primitive is slow. With modes forced on about half of all commands, the render thread dropped 4,818 of 12,597 passes in one game. In the normal runs no framebuffer-reading primitives occurred at all, and at most 6 passes were dropped.
+- **VRAM writes during a sprite take effect between lines.** The VDP1 reads texels as it draws, so a write can take effect in the middle of a line. No mismatch from this was seen.
+- **A line that leaves the clip area is cut short by the VDP1.** An anti-alias pixel outside the clip area while the line itself runs along the inside edge would end the line early in the software renderer and not on the GPU. No mismatch from this was seen.
+- **Lines and polylines read the Gouraud table when the command begins;** the software renderer reads it again for each of the four lines.
+- **Not covered by the GPU path:** 8bpp and double-interlace framebuffers, coordinates that wrap, system clip larger than the framebuffer. These are copied from the software framebuffer (about 5,000 commands per run in two games, 1,048 in the third).
+- Passes aborted mid-primitive or with CPU framebuffer writes are still skipped, not compared.
+
+### Not yet verified
+
+- Any GPU or driver other than Intel UHD Graphics with driver 31.0.101.4502, and any platform other than MSYS2 MINGW64.
+- Frame rate with the GPU renderer on, and how it scales.
+- Single-line commands (command 6). None of the three games issued one. Polylines were exercised.
+- Which user-clip mode the games used. The statistics count "user clip" without separating inside from outside.
+- Colour modes 2 to 7 by name. The statistics do not record the colour mode, so I cannot say which ones the games used.
+- Half-transparency, shadow and MSB-on as a game uses them. They were exercised only with the forced-modes switch, on geometry from the three games.
+
+### Results
+
+All runs: `-ss.vdp1.renderer opengl -video.frameskip 0 -sound.volume 0`, final code, button presses injected from gdb.
+
+| Run | Passes compared | Dropped | GPU primitives | Lines | Software copies | Mismatched pixels |
+|---|---|---|---|---|---|---|
+| Zen Nihon Pro Wres, into a match, 20,000 frames | 19,199 | 0 | 5,741,390 | 42,566,831 | 1,048 | 0 |
+| Assault Suit Leynos 2, into the first mission, 22,000 frames | 20,999 | 0 | 2,154,459 | 55,840,746 | 5,205 | 0 |
+| Choro Q Park, title and race demo, 20,000 frames | 10,199 | 0 | 582,251 | 7,816,841 | 4,896 | 0 |
+| Leynos 2 with modes forced, 16,000 frames | 7,779 | 4,818 | 1,482,402 | 7,851,169 | 3,889 | 0 |
+| Choro Q Park with modes forced, 14,000 frames | 7,167 | 31 | 237,400 | 3,496,362 | 2,448 | 0 |
+| Zen Nihon Pro Wres with modes forced, 12,000 frames | 8,934 | 2,463 | 1,322,863 | 10,365,366 | 1,048 | 0 |
+
+Categories seen with zero mismatches: normal, scaled and distorted sprites, polygons and polylines, each plain and with Gouraud, mesh, user clip, and (forced) framebuffer-reading modes, in most combinations. High-speed shrink occurred in Choro Q Park.
+
+Other runs: Leynos 2 for 30,000 frames (29,399 passes, 2,534,925 primitives, 86,435,742 lines, 0 mismatches) and Choro Q Park into its name-entry screen for 30,000 frames (26,399 passes, 973,557 primitives, 0 mismatches), both on an earlier build, before the forced-modes switch and the per-line framebuffer copies were added.
+
+Identity checks, repeated on the final code with the M1 procedure (states and frames at frames 3,000, 6,500 and 9,000 of Zen Nihon Pro Wres):
+
+| Check | Result |
+|---|---|
+| Savestates, unmodified tree against modified tree with `software` | Identical at all three frames |
+| Savestates, `software` against `opengl` | Identical at all three frames |
+| Displayed frames, unmodified against modified, and `software` against `opengl` | Identical at all three frames |
+| Cross-mode savestate loads, both directions | State and frame identical to the straight-through run at frames 6,500 and 9,000 |
+
+### Testing aids added
+
+- `MDFN_SS_VDP1_HWR_DUMP=<directory>`: for passes with mismatches, writes the comparison image, the line instances, the line number that drew each pixel, the raw framebuffer words of both renderers, and the VRAM mirror.
+- `MDFN_SS_VDP1_HWR_FORCEMODES=1`: overwrites the colour-calculation and MSB-on bits of every drawing command in VRAM at the start of each pass, cycling through eight modes. This is the one place where the GPU renderer code alters emulated state. The game looks wrong and its savestates must not be kept. Unset, nothing is altered, and the identity checks above were run with it unset.
+- Statistics by category of primitive, and counts of software copies by reason.
+
+### Next
+
+1. Decide how M3 and M4 use this. The line-sweep method is exact at 1x. For Nx output the natural extension is to run the same rule on coordinates multiplied by N, which gives N times as many lines per primitive and N squared times as many fragments. That has not been tried.
+2. Measure speed, and reduce the cost of framebuffer-reading primitives (group lines that cannot overlap).
+3. Run on a second GPU and build on a second platform.
+4. Get a game that uses half-transparency or shadow in normal play.
