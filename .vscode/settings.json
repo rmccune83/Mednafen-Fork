@@ -1,3 +1,4 @@
 {
-    "cmake.sourceDirectory": "C:/code/Mednafen-Fork/src/mpcdec"
+    "cmake.sourceDirectory": "C:/code/Mednafen-Fork/src/mpcdec",
+    "C_Cpp.default.compilerPath": "C:/msys64/mingw64/bin/gcc.exe"
 }

@@ -35,7 +35,8 @@ class Deinterlacer
   DEINT_BOB,
   DEINT_WEAVE,
   DEINT_BLEND,
-  DEINT_BLEND_RG
+  DEINT_BLEND_RG,
+  DEINT_ADAPTIVE
  };
 
  static Deinterlacer* Create(unsigned type);

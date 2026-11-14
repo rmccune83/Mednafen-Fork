@@ -211,6 +211,8 @@ static struct
  uint64 dropped;	// Passes dropped because the render thread was behind.
  uint64 prims;		// Primitives drawn by the GPU.
  uint64 lines;		// Lines(instances) sent to the GPU.
+ uint64 tri_prims;	// Primitives drawn as triangles(scale above 1).
+ uint64 tri_rejects[6];	// Sprites and polygons drawn line by line instead: reads the framebuffer, VRAM written during, texture mode, end codes, no area, not convex.
  uint64 fallbacks;	// Commands copied from the software framebuffer.
  uint64 pix_mismatch;	// Pixels that differ at all.
  uint64 pix_near;	// ...of which each color component is within +-1.
@@ -306,6 +308,9 @@ static void ApplyForceModes(void)
 //
 static unsigned Scale = 1;
 static bool FillGaps = false;
+
+// At scale above 1, opaque sprites and polygons are drawn as triangles instead of line by line; see TriVertexShaderSrc.
+static bool Triangles = false;
 volatile int HWR_DumpRequest = 0;
 
 //
@@ -794,6 +799,10 @@ static void PrintStats(void)
 
  if(s.passes)
   MDFN_printf("[VDP1-HWR]  render thread, average per pass: uploads %.2f ms, drawing %.2f ms, waiting for the GPU %.2f ms\n", s.t_upload / 1000.0 / s.passes, s.t_draw / 1000.0 / s.passes, s.t_finish / 1000.0 / s.passes);
+
+ if(Scale > 1)
+  MDFN_printf("[VDP1-HWR]  primitives drawn as triangles: %llu of %llu; sprites and polygons drawn line by line because they read the framebuffer=%llu, VRAM was written while drawing=%llu, texture mode=%llu, end codes=%llu, no area=%llu, not convex=%llu\n", (unsigned long long)s.tri_prims, (unsigned long long)s.prims,
+	(unsigned long long)s.tri_rejects[0], (unsigned long long)s.tri_rejects[1], (unsigned long long)s.tri_rejects[2], (unsigned long long)s.tri_rejects[3], (unsigned long long)s.tri_rejects[4], (unsigned long long)s.tri_rejects[5]);
 
  if(FallbackReasons[0] | FallbackReasons[1] | FallbackReasons[2] | FallbackReasons[3])
   MDFN_printf("[VDP1-HWR]  software copies by reason(all passes): framebuffer mode=%u, system clip=%u, coordinates out of range=%u, too large=%u\n", FallbackReasons[0], FallbackReasons[1], FallbackReasons[2], FallbackReasons[3]);
@@ -1287,6 +1296,7 @@ HWR_GLFUNCS(HWR_GLDECL)
 
 enum : uint32
 {
+ HGL_TRIANGLES = 0x0004,
  HGL_TRIANGLE_STRIP = 0x0005,
  HGL_DITHER = 0x0BD0,
  HGL_BLEND = 0x0BE2,
@@ -1767,6 +1777,416 @@ void main()
 }
 )";
 
+//
+// At scale above 1(and "ss.vdp1.triangles"), opaque sprites and polygons are drawn as one instance each, of two
+// triangles that cover the primitive with room to spare; the fragment shader decides exactly which pixels are part of
+// it, and what the VDP1 would put there.  Everything is worked out at the original size, from the original vertices
+// (at the centers of their pixels), for the center of each enlarged pixel:
+//
+//	* Coverage: the quadrilateral, made larger by half an original pixel in each direction(every point within half a
+//	  pixel of it, horizontally and vertically).  That's what the VDP1's lines cover, with the pixels they pass
+//	  through and the extra pixel at each step; a rectangle covers exactly the blocks its original pixels became, and
+//	  primitives that meet at the original size meet when enlarged(not only those that share vertices).
+//
+//	* Texture and Gouraud shading: the VDP1 draws a quadrilateral as lines from one edge(A to D) to the other(B to C),
+//	  stepping through texture rows from line to line and through texels along each line, so the texture coordinates
+//	  are bilinear in the quadrilateral's two parameters.  The two parameters are recovered, and VileTex's and
+//	  GourauderTheTerrible's stepping rules(enlarging and shrinking) are applied at that fractional position.  At the
+//	  centers of the original pixels this gives the texels the VDP1 uses; an unscaled sprite comes out exactly as its
+//	  enlarged original.
+//
+// Everything else(primitives that read the framebuffer, quadrilaterals that aren't convex or have no area, texture
+// rows with more than one end code, VRAM written while the primitive is being drawn, color modes 6 and 7) is drawn line
+// by line, in order.
+//
+enum
+{
+ TI_X0 = 0, TI_Y0, TI_X1, TI_Y1,	// Vertices A and B(original size, local coordinates applied).
+ TI_X2, TI_Y2, TI_X3, TI_Y3,		// ...C and D.
+ TI_G0, TI_G1, TI_G2, TI_G3,		// Gouraud values at A, B, C and D.
+ TI_MODE, TI_COLOR, TI_CAT, TI_PRIM,	// Command mode and color words, category, primitive number.
+ TI_TEXLO, TI_TEXHI, TI_TW, TI_TH,	// Texture address in VRAM split into 9-bit halves; width and height in texels.
+ TI_UX0, TI_UY0, TI_UX1, TI_UY1,	// User clip(framebuffer pixels)
+ TI_SCX, TI_SCY, TI_FLAGS, TI_DMAX,	// System clip(framebuffer pixels); flags(TIF_*); steps along the edges.
+ //
+ TI__COUNT
+};
+
+enum : int16
+{
+ TIF_TEXTURED = 0x2,
+ TIF_HINV = 0x4,
+ TIF_VINV = 0x8,
+ TIF_HSS = 0x10,	// High-speed shrink
+ TIF_EOS = 0x20		// Even/odd coordinate select(FBCR) as it was for the primitive
+};
+
+static const char* const TriVertexShaderSrc = R"(#version 330 core
+layout(location = 0) in ivec4 aV0;
+layout(location = 1) in ivec4 aV1;
+layout(location = 2) in ivec4 aG;
+layout(location = 3) in ivec4 aM;
+layout(location = 4) in ivec4 aT;
+layout(location = 5) in ivec4 aU;
+layout(location = 6) in ivec4 aS;
+uniform int uScale;
+flat out vec4 vV0;	// vertices A, B
+flat out vec4 vV1;	// C, D
+flat out vec4 vQ0;	// bilinear mapping: A, B - A
+flat out vec4 vQ1;	// D - A, A - B + C - D
+flat out ivec4 vG;	// Gouraud values at the vertices
+flat out ivec4 vM;	// mode, color, category, primitive
+flat out ivec4 vT;	// texture address, width, height, flags
+flat out ivec4 vU;	// user clip
+flat out ivec4 vS;	// system clip x, y, edge steps, orientation(1 or -1)
+const int Corner[6] = int[6](0, 1, 2, 0, 2, 3);
+void main()
+{
+ ivec2 v[4] = ivec2[4](aV0.xy, aV0.zw, aV1.xy, aV1.zw);
+ int area2 = 0;
+
+ for(int k = 0; k < 4; k++)
+ {
+  ivec2 a = v[k];
+  ivec2 b = v[(k + 1) & 3];
+
+  area2 += a.x * b.y - b.x * a.y;
+ }
+
+ int orient = (area2 >= 0) ? 1 : -1;
+ //
+ // Move the corner out so that both of its edges are well beyond the half pixel of coverage(the quadrilateral is
+ // convex; vertices that coincide with this one are skipped over).
+ //
+ int i = Corner[gl_VertexID];
+ int ip = (i + 3) & 3;
+ int inx = (i + 1) & 3;
+
+ if(v[ip] == v[i])
+  ip = (ip + 3) & 3;
+
+ if(v[ip] == v[i])
+  ip = (ip + 3) & 3;
+
+ if(v[inx] == v[i])
+  inx = (inx + 1) & 3;
+
+ if(v[inx] == v[i])
+  inx = (inx + 1) & 3;
+
+ float S = float(uScale);
+ vec2 d0 = normalize(vec2(v[i] - v[ip]));
+ vec2 d1 = normalize(vec2(v[inx] - v[i]));
+ vec2 n0 = float(orient) * vec2(d0.y, -d0.x);
+ vec2 n1 = float(orient) * vec2(d1.y, -d1.x);
+ vec2 pos = (vec2(v[i]) + 0.5) * S + (n0 + n1) * ((0.75 * S + 1.0) / max(1.0 + dot(n0, n1), 1.0 / 4096.0));
+
+ gl_Position = vec4(pos.x / (256.0 * S) - 1.0, pos.y / (128.0 * S) - 1.0, 0.0, 1.0);
+
+ vec2 o0 = vec2(aV0.xy);
+ vec2 o1 = vec2(aV0.zw);
+ vec2 o2 = vec2(aV1.xy);
+ vec2 o3 = vec2(aV1.zw);
+
+ vV0 = vec4(aV0);
+ vV1 = vec4(aV1);
+ vQ0 = vec4(o0, o1 - o0);
+ vQ1 = vec4(o3 - o0, o0 - o1 + o2 - o3);
+ vG = aG & 0x7FFF;
+ vM = aM & 0xFFFF;
+ vT = ivec4((aT.x & 511) | ((aT.y & 511) << 9), aT.z, aT.w, aS.z);
+ vU = aU;
+ vS = ivec4(aS.x, aS.y, aS.w, orient);
+}
+)";
+
+static const char* const TriFragmentShaderSrc = R"(#version 330 core
+uniform usampler2D uVRAM;
+uniform int uScale;
+uniform int uEpoch;
+flat in vec4 vV0;
+flat in vec4 vV1;
+flat in vec4 vQ0;
+flat in vec4 vQ1;
+flat in ivec4 vG;
+flat in ivec4 vM;
+flat in ivec4 vT;
+flat in ivec4 vU;
+flat in ivec4 vS;
+layout(location = 0) out uvec4 oOut;
+
+int vram(int a)
+{
+ a &= 0x3FFFF;
+ return int(texelFetch(uVRAM, ivec2(a & 511, a >> 9), 0).r);
+}
+
+float cr(vec2 a, vec2 b)
+{
+ return a.x * b.y - a.y * b.x;
+}
+
+// Which of the steps 0 through d the VDP1 is on at position 'pos'(0 to len - 1, fractional) of 'len' pixels; see
+// VileTex::Setup() and PreStep().  At whole positions it's what they give(for a forward direction).
+int vstep(float pos, float len, int d)
+{
+ if(d <= 0)
+  return 0;
+
+ float fd = float(d);
+ int n;
+
+ if(len > fd)	// More pixels than steps
+  n = int(floor(pos * fd / (len - 1.0) + (len - 2.0) / (2.0 * (len - 1.0))));
+ else
+  n = int(floor((pos + 0.5) * (fd + 1.0) / len));
+
+ return clamp(n, 0, d);
+}
+
+// Gouraud value(one component) at position 'pos' of 'len' pixels, going from g0 to g1.
+int gstep(int g0, int g1, float pos, float len)
+{
+ int n = vstep(pos, len, abs(g1 - g0));
+
+ return (g1 >= g0) ? (g0 + n) : (g0 - n);
+}
+
+// Distance from h to the nearest point of the line at position t(clamped to 0...1) between the edges, within the
+// quadrilateral; see main().
+float invdist(vec2 h, vec2 e, vec2 ef, vec2 g, float t)
+{
+ t = clamp(t, 0.0, 1.0);
+
+ vec2 ld = e + g * t;
+ vec2 ln = h - ef * t;
+ float s = clamp(dot(ln, ld) / max(dot(ld, ld), 1.0e-12), 0.0, 1.0);
+
+ return length(ln - ld * s);
+}
+
+int gapply(int pix, int g)
+{
+ int r = clamp((pix & 31) + (g & 31) - 16, 0, 31);
+ int gr = clamp(((pix >> 5) & 31) + ((g >> 5) & 31) - 16, 0, 31);
+ int b = clamp(((pix >> 10) & 31) + ((g >> 10) & 31) - 16, 0, 31);
+
+ return (pix & 0x8000) | r | (gr << 5) | (b << 10);
+}
+
+void main()
+{
+ ivec2 f = ivec2(gl_FragCoord.xy);
+ vec2 q = (vec2(f) + 0.5) / float(uScale) - 0.5;	// Center of this pixel, at the original size.
+ //
+ // Within half a pixel of the quadrilateral, horizontally and vertically?  (Inside its bounding box made larger by
+ // half a pixel, and no further outside each edge than (|n.x| + |n.y|) / 2 for the edge's unit normal n.)
+ //
+ {
+  vec2 v[4] = vec2[4](vV0.xy, vV0.zw, vV1.xy, vV1.zw);
+  vec2 bmin = min(min(v[0], v[1]), min(v[2], v[3])) - 0.5;
+  vec2 bmax = max(max(v[0], v[1]), max(v[2], v[3])) + 0.5;
+
+  if(any(lessThan(q, bmin)) || any(greaterThan(q, bmax)))
+   discard;
+
+  for(int k = 0; k < 4; k++)
+  {
+   vec2 a = v[k];
+   vec2 ed = v[(k + 1) & 3] - a;
+
+   if(cr(ed, q - a) * float(vS.w) < -0.5 * (abs(ed.x) + abs(ed.y)) - 1.0e-3)
+    discard;
+  }
+ }
+ //
+ // Clipping and mesh
+ //
+ int mode = vM.x;
+ {
+  bool in_s = (f.x <= vS.x && f.y <= vS.y);
+  bool in_u = (f.x >= vU.x && f.x <= vU.z && f.y >= vU.y && f.y <= vU.w);
+
+  if((mode & 0x400) != 0)
+  {
+   if((mode & 0x200) == 0)
+   {
+    if(!(in_s && in_u))
+     discard;
+   }
+   else if(!in_s || in_u)
+    discard;
+  }
+  else if(!in_s)
+   discard;
+ }
+
+ if((mode & 0x100) != 0 && (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0)
+  discard;
+ //
+ // Position within the quadrilateral at the original size: s along the lines(from edge A-D to edge B-C), t along the
+ // edges(from A-B to D-C).  P(s, t) = A + (B - A)s + (D - A)t + (A - B + C - D)st.
+ //
+ vec2 a = vQ0.xy;
+ vec2 e = vQ0.zw;
+ vec2 ef = vQ1.xy;
+ vec2 g = vQ1.zw;
+ vec2 h = q - a;
+ float k2 = cr(g, ef);
+ float k1 = cr(e, ef) + cr(h, g);
+ float k0 = cr(h, e);
+ float t;
+
+ if(abs(k2) <= abs(k1) * 1.0e-6)
+  t = (k1 != 0.0) ? (-k0 / k1) : 0.0;
+ else
+ {
+  float w = sqrt(max(k1 * k1 - 4.0 * k0 * k2, 0.0));
+  float qq = -0.5 * (k1 + ((k1 >= 0.0) ? w : -w));	// (Without cancellation, for quadrilaterals close to parallelograms)
+  float t0 = qq / k2;
+  float t1 = (qq != 0.0) ? (k0 / qq) : t0;
+
+  // The root in(or nearer to) 0...1; beside a thin quadrilateral, that's the line whose extension passes through this
+  // pixel, as with the extra pixels the VDP1's lines have.  Both can be within(or close to) 0...1 where an edge has no
+  // length(a triangle, with two vertices in one place): the line through there is a single point, and that value of
+  // t is always a root.  Then it's the root whose point(within the quadrilateral) is nearer to this pixel.
+  float o0 = abs(t0 - clamp(t0, 0.0, 1.0));
+  float o1 = abs(t1 - clamp(t1, 0.0, 1.0));
+
+  if(max(o0, o1) <= 0.25)
+   t = (invdist(h, e, ef, g, t1) < invdist(h, e, ef, g, t0)) ? t1 : t0;
+  else
+   t = (o1 < o0) ? t1 : t0;
+ }
+
+ vec2 ld = e + g * t;	// The line through this pixel.
+ vec2 ln = h - ef * t;
+ float s = (abs(ld.x) >= abs(ld.y)) ? ((ld.x != 0.0) ? (ln.x / ld.x) : 0.0) : (ln.y / ld.y);
+ //
+ // Where lines are less than a pixel apart, the VDP1 draws each pixel several times, and the last line(largest t)
+ // that reaches it wins, on average half a pixel less half the spacing of the lines further on: move on to that line,
+ // at the same position along the major axis.
+ //
+ {
+  float r = abs(cr(ld, ef + g * s)) / max(max(abs(ld.x), abs(ld.y)), 1.0e-6);	// Minor-axis movement per unit of t.
+  float sp = min(r / max(float(vS.z), 1.0), 1.0);	// Spacing of the lines.
+
+  t = min(t + (0.5 - 0.5 * sp) / max(r, 1.0e-6), max(t, 1.0));
+  ld = e + g * t;
+  ln = h - ef * t;
+  s = (abs(ld.x) >= abs(ld.y)) ? ((ld.x != 0.0) ? (ln.x / ld.x) : 0.0) : (ln.y / ld.y);
+ }
+ float len = max(abs(ld.x), abs(ld.y)) + 1.0;	// Pixels in that line.
+
+ s = clamp(s, 0.0, 1.0);
+ t = clamp(t, 0.0, 1.0);
+ //
+ // Texel; see TexFetch().
+ //
+ int pix = vM.y;
+
+ if((vT.w & 2) != 0)
+ {
+  int cm = (mode >> 3) & 7;
+  int shift = (cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0);
+  float rows = float(vS.z) + 1.0;
+  float rpos = t * float(vS.z);
+  float cpos = s * (len - 1.0);
+  int row = vstep(((vT.w & 8) != 0) ? (rows - 1.0 - rpos) : rpos, rows, vT.z - 1);
+  float cpos_d = ((vT.w & 4) != 0) ? (len - 1.0 - cpos) : cpos;
+  int tx;
+
+  // High-speed shrink, on lines with fewer pixels than texels: every other texel, even or odd ones.
+  if((vT.w & 16) != 0 && (len - 1.0) < float(vT.y - 1))
+   tx = (vstep(cpos_d, len, (vT.y - 1) >> 1) << 1) | ((vT.w >> 5) & 1);
+  else
+   tx = vstep(cpos_d, len, vT.y - 1);
+  int base = vT.x + row * (vT.y >> shift);
+  int color = vM.y;
+  bool ecd = (mode & 0x80) != 0;
+  bool spd = (mode & 0x40) != 0;
+  int rtd;
+
+  if(cm <= 1)
+  {
+   rtd = (vram(base + (tx >> 2)) >> (((tx & 3) ^ 3) << 2)) & 0xF;
+
+   if(!ecd && rtd == 0xF)
+    discard;
+
+   if(!spd && rtd == 0)
+    discard;
+
+   if(cm == 0)
+    pix = rtd | (color & 0xFFF0);
+   else	// Lookup table in VRAM(as it was when the primitive was drawn: VRAM written during it is never drawn this way).
+    pix = vram(((color & 0xFFFC) << 2) | rtd);
+  }
+  else if(cm <= 4)
+  {
+   rtd = (vram(base + (tx >> 1)) >> (((tx & 1) ^ 1) << 3)) & 0xFF;
+
+   if(!ecd && rtd == 0xFF)
+    discard;
+
+   if(!spd && rtd == 0)
+    discard;
+
+   if(cm == 2)
+    pix = (rtd & 0x3F) | (color & 0xFFC0);
+   else if(cm == 3)
+    pix = (rtd & 0x7F) | (color & 0xFF80);
+   else
+    pix = rtd | (color & 0xFF00);
+  }
+  else
+  {
+   rtd = vram(base + tx);
+
+   if(!ecd && (rtd & 0xC000) == 0x4000)
+    discard;
+
+   if(!spd && rtd < 0x4000)
+    discard;
+
+   pix = rtd;
+  }
+ }
+ //
+ // Gouraud shading, and color calculation(half-luminance is the only kind left that doesn't read the framebuffer).
+ //
+ if((mode & 0x4) != 0)
+ {
+  // Stepped along the edges, then along the line between the values reached there; see GourauderTheTerrible.
+  vec2 bc = ef + g;
+  float len_ad = max(abs(ef.x), abs(ef.y));
+  float len_bc = max(abs(bc.x), abs(bc.y));
+  int gv = 0;
+
+  for(int c = 0; c < 15; c += 5)
+  {
+   int gl = gstep((vG.x >> c) & 31, (vG.w >> c) & 31, t * len_ad, len_ad + 1.0);
+   int gr = gstep((vG.y >> c) & 31, (vG.z >> c) & 31, t * len_bc, len_bc + 1.0);
+
+   gv |= gstep(gl, gr, s * (len - 1.0), len) << c;
+  }
+
+  pix = gapply(pix, gv);
+ }
+
+ if((mode & 0x2) != 0)
+  pix = ((pix & 0x7BDE) >> 1) | (pix & 0x8000);
+
+ oOut = uvec4(uint(pix & 0xFFFF), uint(vM.z), uint(vM.w), uint(uEpoch));
+}
+)";
+
+static std::vector<int16> TriBuf;	// Instances(TI_*) not yet drawn; only one of TriBuf and InstBuf has anything in it at a time.
+static uint32 GLTriProg, GLTriVAO, GLTriVBO;
+static int32 GLTriEpochLoc;
+static uint32 PassTriPrims;
+static uint32 PassTriRejects[6];	// See Stats.tri_rejects.
+
 static uint32 GLTex, GLBgTex, GLVRAMTex, GLCLUTTex, GLFBO, GLProg, GLVAO, GLVBO;
 static uint32 GLOutTex, GLOutFBO, GLFillProg, GLFillVAO;
 static uint32 GLPackTex, GLPackFBO, GLPackProg;	// Output copies for display: 352 * scale / 2 by 256 * scale, two words per RGBA8 texel.
@@ -2163,6 +2583,36 @@ static bool RT_InitGL(void)
    glVertexAttribDivisor(i, 1);
   }
  }
+ //
+ // Opaque sprites and polygons as triangles; see TriVertexShaderSrc.
+ //
+ if(Triangles)
+ {
+
+  if(!(GLTriProg = RT_MakeProgram(TriVertexShaderSrc, TriFragmentShaderSrc)))
+   return false;
+
+  glUseProgram(GLTriProg);
+  glUniform1i(glGetUniformLocation(GLTriProg, "uVRAM"), TU_VRAM);
+  glUniform1i(glGetUniformLocation(GLTriProg, "uScale"), Scale);
+  GLTriEpochLoc = glGetUniformLocation(GLTriProg, "uEpoch");
+  glUseProgram(GLProg);
+
+  glGenVertexArrays(1, &GLTriVAO);
+  glBindVertexArray(GLTriVAO);
+  glGenBuffers(1, &GLTriVBO);
+  glBindBuffer(HGL_ARRAY_BUFFER, GLTriVBO);
+
+  for(unsigned i = 0; i < (TI__COUNT / 4); i++)
+  {
+   glEnableVertexAttribArray(i);
+   glVertexAttribIPointer(i, 4, HGL_SHORT, TI__COUNT * sizeof(int16), (const void*)(size_t)(i * 4 * sizeof(int16)));
+   glVertexAttribDivisor(i, 1);
+  }
+
+  glBindVertexArray(GLVAO);
+  glBindBuffer(HGL_ARRAY_BUFFER, GLVBO);
+ }
 
  if(glGetError())
  {
@@ -2182,6 +2632,17 @@ static bool RT_InitGL(void)
 
 static void RT_KillGL(void)
 {
+ if(GLTriProg && glDeleteProgram)
+  glDeleteProgram(GLTriProg);
+
+ if(GLTriVBO && glDeleteBuffers)
+  glDeleteBuffers(1, &GLTriVBO);
+
+ if(GLTriVAO && glDeleteVertexArrays)
+  glDeleteVertexArrays(1, &GLTriVAO);
+
+ GLTriProg = GLTriVBO = GLTriVAO = 0;
+
  if(glDeleteProgram && GLProg)
   glDeleteProgram(GLProg);
 
@@ -2264,6 +2725,21 @@ static void RT_KillGL(void)
 static void RT_Flush(void)
 {
  const size_t count = InstBuf.size() / IN__COUNT;
+ const size_t tri_count = TriBuf.size() / TI__COUNT;
+
+ if(tri_count)
+ {
+  glUseProgram(GLTriProg);
+  glUniform1i(GLTriEpochLoc, FBEpoch[CurWhich]);
+  glBindVertexArray(GLTriVAO);
+  glBindBuffer(HGL_ARRAY_BUFFER, GLTriVBO);
+  glBufferData(HGL_ARRAY_BUFFER, TriBuf.size() * sizeof(int16), TriBuf.data(), HGL_STREAM_DRAW);
+  glDrawArraysInstanced(HGL_TRIANGLES, 0, 6, tri_count);
+  glBindBuffer(HGL_ARRAY_BUFFER, GLVBO);
+  glBindVertexArray(GLVAO);
+  glUseProgram(GLProg);
+  TriBuf.clear();
+ }
 
  if(!count)
   return;
@@ -2395,6 +2871,11 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
  const uint16 mode = pr.mode;
  const bool wide = (Scale > 1);
  const int32 S = Scale;
+
+ // In drawing order with primitives drawn as triangles.
+ if(MDFN_UNLIKELY(!TriBuf.empty()))
+  RT_Flush();
+
  // Clipping bounds in framebuffer pixels.
  const int32 c_scx = (pr.scx & 0x3FF) * S + (S - 1);
  const int32 c_scy = (pr.scy & 0x3FF) * S + (S - 1);
@@ -2646,6 +3127,150 @@ static void WideEdgeSetup(EdgeStepper& e, const bool gourauden, const line_verte
 //
 static void RT_ApplyVRAM(const uint16* p);
 
+// 0 if convex(including triangles with two vertices in one place) and not folded back on itself; 1 if it has no area;
+// 2 otherwise.
+static unsigned QuadShape(const int32 (*v)[2])
+{
+ int64 area2 = 0;
+
+ for(unsigned i = 0; i < 4; i++)
+  area2 += (int64)v[i][0] * v[(i + 1) & 3][1] - (int64)v[(i + 1) & 3][0] * v[i][1];
+
+ if(!area2)
+  return 1;
+
+ for(unsigned i = 0; i < 4; i++)
+ {
+  const int64 ax = v[i][0] - v[(i + 3) & 3][0];
+  const int64 ay = v[i][1] - v[(i + 3) & 3][1];
+  const int64 bx = v[(i + 1) & 3][0] - v[i][0];
+  const int64 by = v[(i + 1) & 3][1] - v[i][1];
+  const int64 z = ax * by - ay * bx;
+
+  // With an edge of length 0, the other three vertices are a triangle(there's area), which is convex.
+  if((!ax && !ay) || (!bx && !by))
+   continue;
+
+  if(!z)
+  {
+   if((ax * bx + ay * by) < 0)
+    return 2;
+  }
+  else if((z > 0) != (area2 > 0))
+   return 2;
+ }
+
+ return 0;
+}
+
+// Whether any row of the texture has two or more end codes(at the second, the VDP1 stops drawing the line).
+static bool RT_TexHasEndCodePairs(const unsigned cm, const uint32 tex_base, const uint32 w, const uint32 h)
+{
+ const uint32 row_words = w >> spr_w_shift_tab[cm];
+
+ for(uint32 y = 0; y < h; y++)
+ {
+  const uint32 base = tex_base + y * row_words;
+  unsigned n = 0;
+
+  for(uint32 x = 0; x < w; x++)
+  {
+   if(RT_TexelIsEndCode(cm, base, x) && ++n >= 2)
+    return true;
+  }
+ }
+
+ return false;
+}
+
+//
+// Adds a sprite or polygon as triangles(see TriVertexShaderSrc), if it can be.  p: Gouraud values at the vertices(in
+// .g); ov: original vertices.
+//
+static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex* p, const int32 (*ov)[2], const uint32 tex_base, const int32 dmax1, const bool textured, const uint16* vp, const uint16* const ve)
+{
+ const uint16 mode = pr.mode;
+ const unsigned cm = (mode >> 3) & 0x7;
+ const uint32 w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+ const uint32 h = cmd[0x5] & 0xFF;
+ const int32 S = Scale;
+
+ if(pr.cat & CAT_RMW)
+ {
+  PassTriRejects[0]++;
+  return false;
+ }
+
+ // VRAM written while the primitive was being drawn has to be applied between its lines.
+ // And with high-speed shrink, a change to the even/odd coordinate select bit.
+ while(vp < ve && (vp[0] == OP_VRAM_AT || vp[0] == OP_EOS_AT))
+ {
+  if(vp[0] == OP_VRAM_AT || (mode & 0x1000))
+  {
+   PassTriRejects[1]++;
+   return false;
+  }
+
+  vp += 3;
+ }
+
+ if(textured)
+ {
+  if(cm >= 6 || !w || !h)
+  {
+   PassTriRejects[2]++;
+   return false;
+  }
+
+  if(!(mode & 0x80) && RT_TexHasEndCodePairs(cm, tex_base, w, h))
+  {
+   PassTriRejects[3]++;
+   return false;
+  }
+ }
+
+ if(const unsigned shape = QuadShape(ov))
+ {
+  PassTriRejects[3 + shape]++;
+  return false;
+ }
+
+ // In drawing order with primitives drawn line by line.
+ if(!InstBuf.empty())
+  RT_Flush();
+
+ int16 rec[TI__COUNT];
+
+ for(unsigned i = 0; i < 4; i++)
+ {
+  rec[TI_X0 + (i << 1)] = ov[i][0];
+  rec[TI_Y0 + (i << 1)] = ov[i][1];
+  rec[TI_G0 + i] = (int16)p[i].g;
+ }
+
+ rec[TI_MODE] = (int16)mode;
+ rec[TI_COLOR] = (int16)pr.color;
+ rec[TI_CAT] = pr.cat;
+ rec[TI_PRIM] = (int16)CurPrimSerial;
+ rec[TI_TEXLO] = tex_base & 0x1FF;
+ rec[TI_TEXHI] = (tex_base >> 9) & 0x1FF;
+ rec[TI_TW] = w;
+ rec[TI_TH] = h;
+ rec[TI_UX0] = (pr.ux0 & 0x3FF) * S;
+ rec[TI_UY0] = (pr.uy0 & 0x3FF) * S;
+ rec[TI_UX1] = (pr.ux1 & 0x3FF) * S + (S - 1);
+ rec[TI_UY1] = (pr.uy1 & 0x3FF) * S + (S - 1);
+ rec[TI_SCX] = (pr.scx & 0x3FF) * S + (S - 1);
+ rec[TI_SCY] = (pr.scy & 0x3FF) * S + (S - 1);
+ rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr.eos ? TIF_EOS : 0);
+ rec[TI_DMAX] = dmax1;
+
+ TriBuf.insert(TriBuf.end(), rec, rec + TI__COUNT);
+ PassTriPrims++;
+
+ return true;
+}
+
 static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint16* const ve)
 {
  const uint16* const cmd = &r[PR_CMD];
@@ -2670,9 +3295,11 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
  if(wide)
  {
   int32 v[4][2];
+  int32 ov[4][2];
   line_vertex p[4];
 
   ComputeVerts(cmd, (int16)r[PR_LX], (int16)r[PR_LY], v);
+  memcpy(ov, v, sizeof(v));
   ScaleVerts(cmd[0] & 0x7, 4, v);
 
   for(unsigned i = 0; i < 4; i++)
@@ -2702,7 +3329,10 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
    p[2].g = t1.g.Current();
   }
 
-  dmax =                       abs(p[3].x - p[0].x);
+  if(Triangles && RT_AddTriQuad(pr, cmd, p, ov, tex_base, dmax1, textured, vp, ve))
+   return;
+
+  dmax =                      abs(p[3].x - p[0].x);
   dmax = std::max<int32>(dmax, abs(p[3].y - p[0].y));
   dmax = std::max<int32>(dmax, abs(p[2].x - p[1].x));
   dmax = std::max<int32>(dmax, abs(p[2].y - p[1].y));
@@ -3106,6 +3736,9 @@ static void RT_Compare(const uint16* ref, const uint16* init, const unsigned pri
  pass = Stats.passes++;
  Stats.prims += prims;
  Stats.lines += PassLines;
+ Stats.tri_prims += PassTriPrims;
+ for(unsigned i = 0; i < 6; i++)
+  Stats.tri_rejects[i] += PassTriRejects[i];
  Stats.t_upload += PassTUpload;
  Stats.t_draw += PassTDraw;
  Stats.t_finish += PassTFinish;
@@ -3179,6 +3812,9 @@ static void RT_WideEnd(const uint16* ref, const unsigned prims, const unsigned f
  pass = Stats.passes++;
  Stats.prims += prims;
  Stats.lines += PassLines;
+ Stats.tri_prims += PassTriPrims;
+ for(unsigned i = 0; i < 6; i++)
+  Stats.tri_rejects[i] += PassTriRejects[i];
  Stats.t_upload += PassTUpload;
  Stats.t_draw += PassTDraw;
  Stats.t_finish += PassTFinish;
@@ -3440,6 +4076,9 @@ static void RT_RenderPass(const PassBuf& b)
   InstBuf.clear();
   DumpInstBuf.clear();
   DumpPrimBuf.clear();
+  TriBuf.clear();
+  PassTriPrims = 0;
+  memset(PassTriRejects, 0, sizeof(PassTriRejects));
  }
 
  while(p < e)
@@ -3556,7 +4195,10 @@ static void RT_RenderPass(const PassBuf& b)
   PassTBusy += Time::MonoUS() - t_start;
  }
  else
+ {
   InstBuf.clear();
+  TriBuf.clear();
+ }
 }
 
 static int RThreadEntry(void* data)
@@ -3603,6 +4245,7 @@ static int RThreadEntry(void* data)
    {
     // Out of memory growing the instance buffer; just lose the pass.
     InstBuf.clear();
+    TriBuf.clear();
    }
    RecycleBuf(buf);
   }
@@ -3620,7 +4263,7 @@ static int RThreadEntry(void* data)
 //
 //
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps)
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles)
 {
  HWR_Active = false;
 
@@ -3653,6 +4296,8 @@ void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gap
 
   Scale = std::min<unsigned>(8, std::max<unsigned>(1, scale));
   FillGaps = fill_gaps;
+
+  Triangles = (Scale > 1) && triangles;
   HWR_DumpRequest = 0;
 
   LastEndValid[0] = LastEndValid[1] = false;

@@ -1515,7 +1515,7 @@ static void MDFN_COLD InitCommon(unsigned cpucache_emumode, unsigned horrible_ha
   STVIO_Init(sgi);
 
  VDP1::Init();
- VDP1::HWR_Init(MDFN_GetSettingUI("ss.vdp1.renderer"), MDFN_GetSettingUI("ss.vdp1.scale"), MDFN_GetSettingB("ss.vdp1.fill_gaps"));
+ VDP1::HWR_Init(MDFN_GetSettingUI("ss.vdp1.renderer"), MDFN_GetSettingUI("ss.vdp1.scale"), MDFN_GetSettingB("ss.vdp1.fill_gaps"), MDFN_GetSettingB("ss.vdp1.triangles"));
  VDP2::Init(PAL, vdp2_affinity);
  CDB_Init();
  SOUND_Init(cart_type == CART_STV);
@@ -2520,6 +2520,7 @@ static const MDFNSetting SSSettings[] =
  { "ss.vdp1.renderer", MDFNSF_NOFLAGS, gettext_noop("VDP1 renderer."), gettext_noop("Takes effect when a game is loaded."), MDFNST_ENUM, "software", NULL, NULL, NULL, NULL, VDP1Renderer_List },
  { "ss.vdp1.scale", MDFNSF_NOFLAGS, gettext_noop("VDP1 OpenGL renderer resolution multiplier."), gettext_noop("Only has an effect with \"ss.vdp1.renderer opengl\".  At 1, the OpenGL renderer's output is only compared against the software renderer's, and is not displayed.  At 2 and above, sprites and polygons are drawn that many times larger in each direction and displayed in place of the software renderer's wherever possible; the rest of the picture is enlarged to match.  The emulated system is not affected.  Experimental.  Takes effect when a game is loaded."), MDFNST_UINT, "1", "1", "8" },
  { "ss.vdp1.fill_gaps", MDFNSF_NOFLAGS, gettext_noop("Fill small gaps between primitives when the VDP1 resolution multiplier is above 1."), gettext_noop("Pixels that nothing drew, with drawn pixels less than one original pixel apart on both sides, are given the value of one of those neighbors when the picture is displayed.  Such gaps come from polygons whose edges only meet after rounding to whole original pixels.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
+ { "ss.vdp1.triangles", MDFNSF_NOFLAGS, gettext_noop("Draw opaque sprites and polygons as triangles when the VDP1 resolution multiplier is above 1."), gettext_noop("Much faster than drawing them line by line, as the VDP1 does.  Textures and Gouraud shading follow the VDP1's stepping rules at the higher resolution, and polygons that share edges meet without gaps.  Sprites and polygons that read the framebuffer(half-transparency, shadow, MSB on), and a few unusual ones, are still drawn line by line.  Takes effect when a game is loaded."), MDFNST_BOOL, "1" },
 
  { "ss.affinity.vdp2", MDFNSF_NOFLAGS, gettext_noop("VDP2 rendering thread CPU affinity mask."), gettext_noop("Set to 0 to disable changing affinity."), MDFNST_UINT, "0", "0x0000000000000000", "0xFFFFFFFFFFFFFFFF" },
 

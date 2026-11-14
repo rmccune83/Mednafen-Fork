@@ -92,6 +92,8 @@ static const MDFNSetting_EnumList Deinterlacer_List[] =
  { "blend", Deinterlacer::DEINT_BLEND, gettext_noop("Blend fields together; reduces vertical and temporal resolution.") },
  { "blend_rg", Deinterlacer::DEINT_BLEND_RG, gettext_noop("Like the \"blend\" deinterlacer, but the blending is done in a manner that respects gamma, reducing unwanted brightness changes, at the cost of increased CPU usage.") },
 
+ { "adaptive", Deinterlacer::DEINT_ADAPTIVE, gettext_noop("Weave where the picture isn't changing, so menus, text and status displays keep full detail and don't flicker; where it's moving, lines from the previous field are kept within the range of the current field's lines around them, so moving things don't show combing.") },
+
  { NULL, 0 },
 };
 
@@ -139,7 +141,7 @@ static const MDFNSetting MednafenSettings[] =
 
   { "qtrecord.vcodec", MDFNSF_NOFLAGS, gettext_noop("Video codec to use."), NULL, MDFNST_ENUM, "cscd", NULL, NULL, NULL, NULL, VCodec_List },
 
-  { "video.deinterlacer", MDFNSF_CAT_VIDEO, gettext_noop("Deinterlacer to use for interlaced video."), NULL, MDFNST_ENUM, "weave", NULL, NULL, NULL, SettingChanged, Deinterlacer_List },
+  { "video.deinterlacer", MDFNSF_CAT_VIDEO, gettext_noop("Deinterlacer to use for interlaced video."), NULL, MDFNST_ENUM, "adaptive", NULL, NULL, NULL, SettingChanged, Deinterlacer_List },
 
   { "affinity.cd", MDFNSF_NOFLAGS, gettext_noop("CD read threads CPU affinity mask."), gettext_noop("Set to 0 to disable changing affinity."), MDFNST_UINT, "0", "0x0000000000000000", "0xFFFFFFFFFFFFFFFF" },
 

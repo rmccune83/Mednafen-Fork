@@ -52,8 +52,10 @@ MDFN_HIDE extern int64 HWR_EmuWaitUS;
 // scale: 1 to only compare against the software renderer.  More than 1 to draw that many times larger in each
 // direction and make the result available for display(see HWR_DisplaySeq()); no comparison is made then.
 // fill_gaps: see the output pass in vdp1_hwr.cpp; only has an effect when scale is more than 1.
+// triangles: draw opaque sprites and polygons as triangles(see TriVertexShaderSrc in vdp1_hwr.cpp) instead of line by
+// line; only has an effect when scale is more than 1.
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps) MDFN_COLD;
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles) MDFN_COLD;
 void HWR_Kill(void) MDFN_COLD;
 
 // Discards any capture in progress(reset, save state load).

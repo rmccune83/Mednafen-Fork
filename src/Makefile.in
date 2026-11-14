@@ -646,6 +646,7 @@ am__mednafen_SOURCES_DIST = debug.cpp error.cpp mempatcher.cpp \
 	string/escape.cpp string/string.cpp video/surface.cpp \
 	video/convert.cpp video/tblur.cpp video/Deinterlacer.cpp \
 	video/Deinterlacer_Simple.cpp video/Deinterlacer_Blend.cpp \
+	video/Deinterlacer_Adaptive.cpp \
 	video/resize.cpp video/video.cpp video/primitives.cpp \
 	video/png.cpp video/text.cpp video/font-data.cpp \
 	video/font-data-18x18.c video/font-data-12x13.c \
@@ -1010,7 +1011,8 @@ am_mednafen_OBJECTS = debug.$(OBJEXT) error.$(OBJEXT) \
 	video/convert.$(OBJEXT) video/tblur.$(OBJEXT) \
 	video/Deinterlacer.$(OBJEXT) \
 	video/Deinterlacer_Simple.$(OBJEXT) \
-	video/Deinterlacer_Blend.$(OBJEXT) video/resize.$(OBJEXT) \
+	video/Deinterlacer_Blend.$(OBJEXT) \
+	video/Deinterlacer_Adaptive.$(OBJEXT) video/resize.$(OBJEXT) \
 	video/video.$(OBJEXT) video/primitives.$(OBJEXT) \
 	video/png.$(OBJEXT) video/text.$(OBJEXT) \
 	video/font-data.$(OBJEXT) video/font-data-18x18.$(OBJEXT) \
@@ -1338,6 +1340,7 @@ am__depfiles_remade = ./$(DEPDIR)/ExtMemStream.Po \
 	vb/$(DEPDIR)/input.Po vb/$(DEPDIR)/timer.Po vb/$(DEPDIR)/vb.Po \
 	vb/$(DEPDIR)/vip.Po vb/$(DEPDIR)/vsu.Po \
 	video/$(DEPDIR)/Deinterlacer.Po \
+	video/$(DEPDIR)/Deinterlacer_Adaptive.Po \
 	video/$(DEPDIR)/Deinterlacer_Blend.Po \
 	video/$(DEPDIR)/Deinterlacer_Simple.Po \
 	video/$(DEPDIR)/convert.Po video/$(DEPDIR)/font-data-12x13.Po \
@@ -1752,7 +1755,8 @@ mednafen_SOURCES = debug.cpp error.cpp mempatcher.cpp settings.cpp \
 	$(am__append_67) string/escape.cpp string/string.cpp \
 	video/surface.cpp video/convert.cpp video/tblur.cpp \
 	video/Deinterlacer.cpp video/Deinterlacer_Simple.cpp \
-	video/Deinterlacer_Blend.cpp video/resize.cpp video/video.cpp \
+	video/Deinterlacer_Blend.cpp video/Deinterlacer_Adaptive.cpp \
+	video/resize.cpp video/video.cpp \
 	video/primitives.cpp video/png.cpp video/text.cpp \
 	video/font-data.cpp video/font-data-18x18.c \
 	video/font-data-12x13.c resampler/resample.c cputest/cputest.c \
@@ -3353,6 +3357,8 @@ video/Deinterlacer_Simple.$(OBJEXT): video/$(am__dirstamp) \
 	video/$(DEPDIR)/$(am__dirstamp)
 video/Deinterlacer_Blend.$(OBJEXT): video/$(am__dirstamp) \
 	video/$(DEPDIR)/$(am__dirstamp)
+video/Deinterlacer_Adaptive.$(OBJEXT): video/$(am__dirstamp) \
+	video/$(DEPDIR)/$(am__dirstamp)
 video/resize.$(OBJEXT): video/$(am__dirstamp) \
 	video/$(DEPDIR)/$(am__dirstamp)
 video/video.$(OBJEXT): video/$(am__dirstamp) \
@@ -4017,6 +4023,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@vb/$(DEPDIR)/vip.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@vb/$(DEPDIR)/vsu.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@video/$(DEPDIR)/Deinterlacer.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@video/$(DEPDIR)/Deinterlacer_Adaptive.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@video/$(DEPDIR)/Deinterlacer_Blend.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@video/$(DEPDIR)/Deinterlacer_Simple.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@video/$(DEPDIR)/convert.Po@am__quote@ # am--include-marker
@@ -6138,6 +6145,7 @@ distclean: distclean-recursive
 	-rm -f vb/$(DEPDIR)/vip.Po
 	-rm -f vb/$(DEPDIR)/vsu.Po
 	-rm -f video/$(DEPDIR)/Deinterlacer.Po
+	-rm -f video/$(DEPDIR)/Deinterlacer_Adaptive.Po
 	-rm -f video/$(DEPDIR)/Deinterlacer_Blend.Po
 	-rm -f video/$(DEPDIR)/Deinterlacer_Simple.Po
 	-rm -f video/$(DEPDIR)/convert.Po
@@ -6696,6 +6704,7 @@ maintainer-clean: maintainer-clean-recursive
 	-rm -f vb/$(DEPDIR)/vip.Po
 	-rm -f vb/$(DEPDIR)/vsu.Po
 	-rm -f video/$(DEPDIR)/Deinterlacer.Po
+	-rm -f video/$(DEPDIR)/Deinterlacer_Adaptive.Po
 	-rm -f video/$(DEPDIR)/Deinterlacer_Blend.Po
 	-rm -f video/$(DEPDIR)/Deinterlacer_Simple.Po
 	-rm -f video/$(DEPDIR)/convert.Po

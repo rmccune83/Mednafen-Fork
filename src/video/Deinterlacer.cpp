@@ -23,6 +23,7 @@
 #include "Deinterlacer.h"
 #include "Deinterlacer_Simple.h"
 #include "Deinterlacer_Blend.h"
+#include "Deinterlacer_Adaptive.h"
 
 namespace Mednafen
 {
@@ -34,6 +35,8 @@ Deinterlacer* Deinterlacer::Create(unsigned type)
 {
  if(type == DEINT_BLEND || type == DEINT_BLEND_RG)
   return new Deinterlacer_Blend(type == DEINT_BLEND_RG);
+ else if(type == DEINT_ADAPTIVE)
+  return new Deinterlacer_Adaptive();
  else
   return new Deinterlacer_Simple(type);
 }

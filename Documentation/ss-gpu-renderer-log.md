@@ -18,7 +18,7 @@ Standing requirements:
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Other platforms and GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
-| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
+| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons drawn as triangles (`ss.vdp1.triangles`, default on), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 
@@ -580,3 +580,115 @@ What's left at 4x with gap filling in that scene: the GPU draws for about 10 to 
 - Scales other than 2, 3 and 4 for speed; other than 4 for looks.
 - Whether the frontend's scanline effect and shaders look right with interlaced output at scale above 1.
 - Hi-res modes in other games.
+
+---
+
+## Measurement: drawing opaque primitives as triangles instead of lines
+
+Question: is a geometric path (each sprite or polygon drawn as two triangles) worth building for scales above 1? The earlier estimate of 3 to 10 times cheaper GPU drawing had never been measured. The threshold set beforehand: go ahead if it's at least about 3 times cheaper, for opaque sprites and polygons only (primitives that read the framebuffer stay on the line method).
+
+### Method
+
+A measurement aid in `src/ss/vdp1_hwr.cpp`, on only when the environment variable `MDFN_SS_GEOTEST` is set (at scale above 1). For each pass, the render thread keeps the line instances it drew. It also records each opaque sprite and polygon (types 0 to 4, not reading the framebuffer) as two triangles, from the same enlarged vertices the line method uses. Once the GPU has finished the pass, it draws those primitives again into a scratch target, twice each, interleaved: as their line instances (one draw call) and as triangles (one draw call). Each draw is bracketed by GPU timestamps (`glQueryCounter`), and the faster of the two runs counts. The pass's full set of line instances is also drawn once, as a check against the real pass's GPU time. Nothing drawn this way is displayed. `MDFN_SS_GEOTEST_DUMP` names a directory for images of both versions every 300 passes. (The aid was removed again once the triangle path below was built; it was never committed.)
+
+The triangle shader does what a real one would have to do per pixel: clipping, mesh, a texel fetch for the color mode (lookup tables read from VRAM), transparent pixels, Gouraud and half-luminance. It simplifies the mapping: textures are mapped affinely per triangle, not the VDP1's way; end codes are treated as transparent pixels; Gouraud is interpolated linearly.
+
+Same save states and settings as the speed measurements (scale 4, gap filling on), Intel UHD laptop, 600 to 1,800 passes each:
+
+| Game, scene | Opaque primitives per pass (their share of the pass's lines) | As lines | As triangles | Ratio | All of the pass's lines (check) | Real pass: render thread waiting for the GPU |
+|---|---|---|---|---|---|---|
+| Sonic R, race | 461 (100%) | 7.75 ms | 0.42 ms | 18.4 | 8.45 ms | 8.6 ms |
+| Burning Rangers, training room (paused) | 510 (99.2%) | 7.03 to 7.06 ms | 0.53 ms | 13.2 | 8.0 to 8.1 ms | 4.6 to 4.7 ms |
+| Zen Nihon Pro Wres, match | 366 to 407 (100%) | 4.03 to 5.02 ms | 0.28 to 0.33 ms | 14.4 to 15.1 | 5.2 to 7.3 ms | 4.3 to 5.2 ms |
+
+Checks:
+
+- Same pixels: in the dumps, the triangles cover 99.6% of what the lines cover in Sonic R, 99.998% in Burning Rangers and about 96% in Zen Nihon Pro Wres (the rest being edge pixels). The triangle images show the right textures and shading. The line images have wrong colors where lookup tables are used: replayed after the pass, their lookup-table rows have been reused. That doesn't change what they cost (the same lookups into a 16 x 1,024 texture).
+- The replayed line drawing (8.45 ms for Sonic R) agrees with how long the render thread waits for the GPU in the real pass (8.6 ms). Burning Rangers waits less than its replay takes, but its render thread also spends 3.3 ms building lines while the GPU works, and the two add up to the replay time.
+- Writes per pass: the lines write about 1.5 to 1.9 times as many fragments as the triangles (the extra pixel the VDP1 adds at each step, and neighbouring lines overlapping), and they also run the shader for the discarded pixels of each line's quad, about 4 pixels wide.
+
+### Findings
+
+- Opaque primitives are 13 to 18 times cheaper to draw as triangles, well past the threshold. The simplified mapping keeps the triangle figures a little low: the VDP1's quadrilateral mapping costs some arithmetic per pixel, but even 3 times the measured cost would leave a factor of 4 to 6. The comparison also favours the lines: they were replayed as one draw call, against hundreds in a real pass.
+- In these three scenes almost every line belongs to an opaque primitive, so most of the pass's GPU time would go: at 4x, Sonic R from about 8.5 ms to about 1 ms per pass. The output copy (about 6.7 ms per displayed frame with gap filling) would then be the larger GPU cost. The render thread would also build about 460 primitives instead of about 14,500 lines (2.5 to 3.3 ms of CPU per pass now).
+- Zen Nihon Pro Wres at 4x is mostly limited by its VDP2 thread (about 21 ms per frame), so a geometric path alone won't bring it to full speed.
+
+Normal running without the variable is unchanged: Sonic R at scale 4 with gap filling, 59.7 to 59.8 fps.
+
+### What a geometric path would have to handle
+
+Noted for the decision (what was built is in the next section, which differs on coverage):
+
+- The VDP1's texture mapping on distorted quadrilaterals: rows run between the two edges, so the texture coordinates are bilinear in the quad's two parameters, which a fragment shader can recover per pixel (inverse bilinear). Gouraud the same way.
+- End codes when end code detection is on (a row stops at the second end code): find, on the CPU, the textures that have end codes in their rows (the line method already scans for them) and leave those on the line method, unless that turns out to be common.
+- Primitives that read the framebuffer, self-intersecting quads, degenerate ones (lines and points): line method, in drawing order with the triangles.
+- Coverage at the edges: triangles that share vertices meet without gaps, which may make most of the crack filling unnecessary for those primitives. At edges, the VDP1 draws both neighbours' edge pixels (the later one wins); triangles give each pixel to one of them. The difference is at most one enlarged pixel along edges, but it is a difference from the line method's output, so it needs a comparison of whole frames.
+- 1x stays on the line method, which matches the software renderer exactly.
+
+---
+
+## Triangle path for opaque sprites and polygons (scale above 1)
+
+New setting `ss.vdp1.triangles` (default on; only has an effect with `opengl` at scale 2 and above). Each opaque sprite or polygon is one GPU instance of two triangles. The fragment shader works out exactly which enlarged pixels belong to it, and what the VDP1 would put in each. Everything else stays on the line method, drawn in the same order. 1x is untouched.
+
+### How a pixel is worked out
+
+Everything is computed at the original size, from the original vertices (at the centers of their pixels), for the center of each enlarged pixel:
+
+- Coverage: the quadrilateral expanded by half an original pixel horizontally and vertically (the Minkowski sum with a 1 x 1 square: inside the bounding box grown by half a pixel, and no more than (|n.x| + |n.y|) / 2 outside any edge with unit normal n). That's what the VDP1's lines cover at 1x, with the pixels they pass through and the extra pixel at each step. A rectangle covers exactly the blocks of its original pixels, so the special case for rectangles in `ScaleVerts()` isn't needed here.
+- Texture and Gouraud: the VDP1 draws a quadrilateral as lines from edge A-D to edge B-C, so texture coordinates are bilinear in the quad's two parameters (s along the lines, t along the edges). The shader inverts the bilinear map, then applies `VileTex`'s stepping rules at that fractional position: texture rows over the dmax + 1 lines, texels along a line as long as the line through that point. The enlarging and shrinking cases each have their own rounding, plus high-speed shrink with the even/odd select. Gouraud follows `GourauderTheTerrible` the same way: stepped along each edge, then along the line between the two values reached. At original pixel centers this gives the VDP1's own texels and shades; an unscaled sprite comes out exactly as its enlarged original.
+- Overdraw: where a quad's lines are packed closer than a pixel, the VDP1 draws a pixel several times and the last line wins. The shader moves t forward by half a pixel less half the line spacing, measured across the lines.
+- Lookup tables (color mode 1) are read from the GPU's copy of VRAM. That copy is exactly what the VDP1 used, because a primitive with VRAM written during it is never drawn this way.
+
+Drawn line by line instead: primitives that read the framebuffer (half-transparency, shadow, MSB on); quads that aren't convex or have no area; textures with two or more end codes in a row while end codes are on (at the second, the VDP1 stops the line); VRAM written while the primitive was drawn; color modes 6 and 7. Switching between the two kinds flushes the waiting batch, to keep the drawing order. Share drawn as triangles: Sonic R race 87% (7% no area, 6% not convex), Burning Rangers 95%, Zen Nihon Pro Wres 95%.
+
+Tried and dropped:
+
+- Coverage through the enlarged vertices, exact on the outline. Shared edges meet, but Sonic R's ground polygons don't share vertices; they only meet at 1x through the VDP1's half-pixel of extra coverage. That version had more cracks than the lines.
+- Linear Gouraud interpolation, rounded once. Whole areas came out one step off the VDP1's twice-rounded value.
+- Keeping a line batch and a triangle batch open together (overlapping bounding boxes forcing a flush), and streamed buffer uploads. Neither changed the frame rate. The time inside the flushes was the driver making the render thread wait for the GPU, not CPU overhead.
+
+### Results
+
+Same frame from the same save state (120 frames after it), `software` vs `opengl` at scale 4 with gap filling; "centre" is the share of original pixels whose enlarged block has at least one of its 4 central pixels equal to the software pixel, "block" the share whose whole block is equal (on the displayed picture, VDP2 layers included):
+
+| Game | Lines: centre | Triangles: centre | Lines: block | Triangles: block |
+|---|---|---|---|---|
+| Sonic R, race | 90.3% | 93.8% | 73.2% | 73.9% |
+| Burning Rangers, training room | 86.6% | 93.4% | 43.6% | 51.0% |
+| Zen Nihon Pro Wres, match (704 x 480) | 93.4% | 94.9% | 82.7% | 85.5% |
+
+HUD sprites in Sonic R match the enlarged software picture exactly. The differences are on 3D surfaces, which are sampled more finely at scale 4, as with the lines.
+
+Cracks: four frames of Sonic R turning on the spot (the spin run used before), with crack pixels counted before the output pass: 997 to 1,171 per frame with lines, 694 to 883 with triangles. What's left is scattered single pixels on model edges and distant ground, which gap filling covers. The long ground seams are gone.
+
+Speed at scale 4 with gap filling, normal (throttled) running, 600-frame intervals, Intel UHD laptop:
+
+| Game, scene | Frame rate, lines | Frame rate, triangles | Render thread waiting for the GPU per pass, lines | ...triangles |
+|---|---|---|---|---|
+| Sonic R, race | 59.7 to 59.8 | 59.8 | 14.0 ms | 5.0 ms |
+| Burning Rangers, training room | 59.8 | 59.6 to 59.8 | 8.5 to 9.3 ms | 4.3 to 4.4 ms |
+| Zen Nihon Pro Wres, match | 41.4 | 41.9 | 6.9 to 7.7 ms | 3.6 to 3.7 ms |
+
+The frame rate doesn't change on this machine. Sonic R and Burning Rangers were already at full speed. Unthrottled, Sonic R runs at about 58 to 59 fps either way, limited by the emulation itself (the software renderer always runs too) and the VDP2 thread. The wrestling game is limited by its VDP2 thread. What the triangles buy here is GPU headroom, better fidelity and fewer cracks. The output copy took about 0.5 ms longer per frame with triangles (6.7 to 7.3 ms); not investigated. At scale 8, Sonic R ran below 15 fps both ways.
+
+### Verification
+
+- 1x comparison, all with zero mismatched pixels: Sonic R 3,595 passes, Burning Rangers 3,594, Zen Nihon Pro Wres 19,199, Leynos 2 20,988, Choro Q Park 10,186. This run dropped 4 to 13 passes per game (the render thread fell behind; those passes aren't compared), against none before; the only 1x code change is a check for waiting triangles before each line. Cause not determined.
+- Pictures: the three frames above, looked at side by side and compared pixel by pixel; stills only, not played.
+
+### Not yet verified
+
+- Games with many half-transparent primitives, distorted sprites with end codes, high-speed shrink on shrinking lines, mid-primitive VRAM writes (all fall back, but the mix of the two paths hasn't been looked at in such scenes).
+- Other GPUs.
+- Whether gap filling is still worth having on with triangles.
+
+### Fix: black band on wrestlers' faces (triangles with two vertices in one place)
+
+Reported in Zen Nihon Pro Wres, Training Mode: a black band across the player's eyes, and a brownish forehead, with `ss.vdp1.triangles 1` only. The heads are built from small lookup-table polygons, many of them triangles stored with C = D. The shader finds t by solving a quadratic. When an edge has no length, the line at that end of the quadrilateral is a single point, so that value of t (1 for C = D, 0 for A = B) is always a root. When both roots were within 0...1, the shader took the first one, often that false root. It then sampled the texture's last rows, which in these textures are very dark (black after Gouraud shading).
+
+Found by sending ranges of primitives (by lookup-table address, stable from pass to pass) back to the line method until the band went away, then reproducing the shader's root choice in Python on the logged primitives.
+
+Now: the root nearer to 0...1 as before, except when both are within 0.25 of it; then the root whose point in the quadrilateral is nearer to the pixel. The roots are computed in the form without cancellation. Choosing by distance everywhere was tried first and was worse: on Sonic R's thin road slivers (half a pixel wide or less), neither root is close for the pixels beside them, and the old choice (the line whose extension passes through the pixel) is what matches the VDP1's extra pixels.
+
+Same frames as the table above, centre measure: Zen Nihon Pro Wres 94.85% -> 95.06%, Sonic R 93.54% -> 93.54%, Burning Rangers 93.37% -> 93.42%. The face matches the line method again. Shader only; 1x is unaffected.

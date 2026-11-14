@@ -303,7 +303,7 @@ void Video_MakeSettings(void)
  static const char *CSDE_xyscalefs = gettext_noop("For this setting to have any effect, the \"\5<system>.stretch\" setting must be set to \"0\".");
 
  static const char *CSD_scanlines = gettext_noop("Enable scanlines with specified opacity.");
- static const char *CSDE_scanlines = gettext_noop("Opacity is specified in %; IE a value of \"100\" will give entirely black scanlines.\n\nNegative values are the same as positive values for non-interlaced video, but for interlaced video will cause the scanlines to be overlaid over the previous(if the \"\5video.deinterlacer\" setting is set to \"weave\", the default) field's lines.");
+ static const char *CSDE_scanlines = gettext_noop("Opacity is specified in %; IE a value of \"100\" will give entirely black scanlines.\n\nNegative values are the same as positive values for non-interlaced video, but for interlaced video will cause the scanlines to be overlaid over the previous(if the \"\5video.deinterlacer\" setting is set to \"adaptive\", the default, or \"weave\") field's lines.");
 
  static const char *CSD_stretch = gettext_noop("Stretch to fill screen.");
  static const char *CSDvideo_settingsip = gettext_noop("Enable (bi)linear interpolation.");
