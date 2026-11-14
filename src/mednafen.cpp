@@ -286,6 +286,8 @@ static double last_sound_rate;
 static MDFN_PixelFormat last_pixel_format;
 static bool PrevInterlaced;
 static std::unique_ptr<Deinterlacer> deint;
+static std::unique_ptr<Deinterlacer> deint_sub[8];	// For sub-rows 1-7 when EmulateSpecStruct::InterlaceLineRows > 1.
+static std::vector<int32> deint_sub_lw;
 
 static bool FFDiscard = false; // TODO:  Setting to discard sound samples instead of increasing pitch
 
@@ -308,6 +310,9 @@ static void SettingChanged(const char* name)
  {
   deint.reset(nullptr);
   deint.reset(Deinterlacer::Create(MDFN_GetSettingUI(name)));
+
+  for(auto& d : deint_sub)
+   d.reset(nullptr);
  }
 }
 
@@ -2018,7 +2023,57 @@ void MDFNI_Emulate(EmulateSpecStruct *espec)
  //
  //
 
- if(espec->InterlaceOn)
+ if(espec->InterlaceOn && espec->InterlaceLineRows > 1 && espec->InterlaceLineRows <= 8)
+ {
+  //
+  // Each field line occupies InterlaceLineRows consecutive rows.  Sub-row r of every line, taken on its own, is laid out
+  // like ordinary interlaced output(rows r, r + n, r + 2n, ...), so deinterlace each sub-row separately, through a
+  // view of the surface with n times the pitch, each with its own deinterlacer state.
+  //
+  const uint32 n = espec->InterlaceLineRows;
+  MDFN_Surface* const s = espec->surface;
+  const uint32 vh = s->h / n;
+  const bool lw_valid = (espec->LineWidths[0] != ~0);
+  MDFN_Rect out_rect = espec->DisplayRect;
+
+  deint_sub_lw.resize(vh);
+
+  for(uint32 r = 0; r < n; r++)
+  {
+   std::unique_ptr<Deinterlacer>& d = r ? deint_sub[r] : deint;
+
+   if(!d)
+    d.reset(Deinterlacer::Create(MDFN_GetSettingUI("video.deinterlacer")));
+
+   if(!PrevInterlaced)
+    d->ClearState();
+
+   MDFN_Surface view((uint8*)s->pixels + (size_t)r * s->pitchinpix * s->format.opp, s->w, vh, s->pitchinpix * n, s->format, false);
+   MDFN_Rect vrect = espec->DisplayRect;
+
+   vrect.y /= n;
+   vrect.h /= n;
+
+   for(uint32 k = 0; k < vh; k++)
+    deint_sub_lw[k] = espec->LineWidths[k * n + r];
+
+   deint_sub_lw[0] = lw_valid ? ((deint_sub_lw[0] == ~0) ? 0 : deint_sub_lw[0]) : ~0;
+
+   d->Process(&view, vrect, &deint_sub_lw[0], espec->InterlaceField);
+
+   for(uint32 k = 0; k < vh; k++)
+    espec->LineWidths[k * n + r] = deint_sub_lw[k];
+
+   if(!r)
+   {
+    out_rect.x = vrect.x;
+    out_rect.w = vrect.w;
+   }
+  }
+  espec->DisplayRect = out_rect;
+  PrevInterlaced = true;
+ }
+ else if(espec->InterlaceOn)
  {
   if(!PrevInterlaced)
    deint->ClearState();

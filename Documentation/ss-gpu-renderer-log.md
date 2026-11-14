@@ -18,7 +18,7 @@ Standing requirements:
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Other platforms and GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
-| M4 | Nx output through VDP2 | First version on Windows (`ss.vdp1.scale`): displayed at 4x in three games; savestates identical to the software renderer's. Frame rate not measured; several display modes fall back to the software framebuffer. |
+| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 
@@ -486,3 +486,97 @@ Displayed frames at 4x were looked at in Sonic R (race, paused), Burning Rangers
 2. CPU framebuffer writes and aborted passes as uploads instead of losing the pass.
 3. A second GPU and a second platform.
 4. Light gun crosshairs and horizontal blend at scale above 1.
+
+---
+
+## Fixes after first use at 4x: interlaced and hi-res output, cracks, speed
+
+Reported after running Zen Nihon Pro Wres and Sonic R with `-ss.vdp1.renderer opengl -ss.vdp1.scale 4 -ss.vdp1.fill_gaps 1`:
+
+1. Zen Nihon Pro Wres looked like it had scanlines instead of being an enlarged version of the software picture.
+2. Sonic R still showed gaps between ground polygons now and then, especially while turning on the spot.
+3. Speed was poor.
+
+### Interlaced output (the scanlines)
+
+The game runs VDP2 in an interlaced mode (480 lines). Mednafen's deinterlacers work on alternate rows of the surface: the current field is in rows 2y + field, and the other field's rows are filled in from the previous field (weave), from the current one (bob), or blended. At scale N each field line occupies N consecutive rows, so the deinterlacers overwrote parts of each line with the other field's old rows.
+
+Fix: a new `EmulateSpecStruct` field, `InterlaceLineRows` (default 1), which the Saturn module sets to the output scale when interlaced. When it's above 1, `src/mednafen.cpp` deinterlaces each sub-row r on its own, through a view of the surface that starts at row r and has N times the pitch: within that view the layout is exactly the ordinary 1x interlaced one, so every deinterlacer setting works unchanged. Each sub-row has its own deinterlacer instance (they keep the previous field). The frontend creates the struct afresh every frame, so other modules always get 1.
+
+Not changed: the frontend's scanline effect and some shaders offset by `InterlaceField` rows, which at scale N is a quarter of a line; not looked at.
+
+### 704-wide (hi-res) modes
+
+The same game draws its matches in VDP2's 704-wide mode, which the enlarged mix excluded, so the wrestlers came from the software framebuffer, enlarged. In that mode VDP2 shows each VDP1 pixel twice horizontally; the enlarged mix now does the same with the enlarged rows (the hi-res variant of the sprite decoder, applied to the enlarged row). The line buffers were enlarged to 704 x 8 entries. Only the 31 kHz "exclusive monitor" modes are still excluded.
+
+### Cracks (the Sonic R gaps)
+
+The earlier gap filling only considered pixels nothing had drawn. In Sonic R the gaps that show while turning are different: the ground is drawn from far to near, so a crack between two near polygons shows a farther polygon drawn earlier, not an undrawn pixel. A dump analysis found 885 to 1,894 such pixels per frame between two different primitives (a long diagonal seam across the ground among them), against a few hundred undrawn ones.
+
+New rule, still applied to the output copy only:
+
+- Each pixel now stores the number of the primitive that drew it (counted from the start of the framebuffer's epoch, in drawing order), instead of the line number. This is the third channel of the GPU framebuffer, which was only a debugging aid; instances gained a seventh attribute to carry it.
+- A run of fewer than N pixels, horizontally or vertically, is filled when the pixels on both sides were drawn by two different primitives, both later than everything in the run (or the run was never drawn). Of the runs a pixel belongs to, the one bounded by the latest-drawn pair wins; the pixel takes the value of its left (or upper) neighbour.
+- Runs with the same primitive on both sides are left alone: one primitive leaves no gaps of its own, so those are transparent texels or mesh. This also applies to undrawn pixels now, which the old rule did fill.
+
+In five Sonic R frames while turning: 850 to 1,624 pixels changed per frame, every one of them inside a crack found by an independent Python check of the same rule, about 95% of the cracks changed (the rest, presumably, already had the value they would get), and no pixel of a same-primitive run changed. The diagonal ground seam is gone.
+
+What it can get wrong: content that really is narrower than one original pixel and drawn before two different primitives on either side of it (a thin line seen through a narrow slit between two polygons, for example) is covered. The analysis also marked a few pixels at the edges of some rings in Sonic R as filled; whether those were real content was not determined.
+
+### Speed
+
+Measured outside the debugger for the first time, with a new environment variable `MDFN_SS_PERF` (frame rate and the emulation thread's waiting times every 600 frames, plus more detail in the existing reports). Method: a save state taken in the Sonic R race with the gdb harness, loaded through `-autosave 1`, then 30 to 45 seconds with `-sound 0 -nothrottle 1` (as fast as possible), on the Intel UHD / Core i3-1125G4 laptop.
+
+Unthrottled frame rate (as fast as it will go), Sonic R race:
+
+| Setting | Before | After |
+|---|---|---|
+| `software` | about 80 fps | about 80 fps |
+| `opengl`, scale 4, gap filling | under 30 fps (the VDP2 thread needed 33 ms per frame) | 52 to 59 fps |
+| `opengl`, scale 4, no gap filling | not measured | 54 to 58 fps |
+
+Normal (throttled) running, frame rate over 600 frames:
+
+| Game, scene | Scale 2 | Scale 3 | Scale 4 |
+|---|---|---|---|
+| Sonic R, race (gap filling on) | 59.8 | 59.8 | 59.8 (59.6 to 59.8 without gap filling) |
+| Burning Rangers, training room (gap filling on) | not measured | not measured | 59.8 |
+| Zen Nihon Pro Wres, match (704 x 480 interlaced; gap filling on) | 59.9 | 51.0 | 41.1 |
+
+59.8 is full speed (the NTSC Saturn's 59.83 Hz). Unthrottled, Burning Rangers runs at about 107 fps with `software` and 68 fps at scale 4. Zen Nihon Pro Wres has little headroom even with `software` (about 64 fps unthrottled), and at scale 4 its output is 2816 x 1920.
+
+Where the time went at the start, and what was done:
+
+| Cost at 4x, before | Change | After |
+|---|---|---|
+| VDP2 mixing every output pixel: 16.4 ms per frame | A pixel whose enlarged sprite word equals the 1x line's word at that position comes out exactly as the 1x pixel (mixing only looks at a pixel's own entries, and the window only at the sprite word and x), so it's copied. The rest are gathered into the start of the line buffers, mixed in one go, and put back. A word already mixed for the same 1x pixel in an earlier row reuses that result, and so does a repeat within the row. | 7.8% of output pixels mixed; mixing 1.6 ms, comparing 3.1 ms |
+| Comparing words one at a time | Specialised per scale; four words at once at 4x | (included above) |
+| Output pass with gap filling: 6.0 ms; 1.4 ms without | Scale and filling built into the shader as constants (loops unrolled to the exact bounds, plain copy when not filling); only the 352N displayed columns; two pixels per fragment | 3.8 ms; 1.0 ms without |
+| Reading back the output copy: about 3 ms | Packed two words per RGBA8 texel, read as BGRA bytes through pixel buffer objects | about 2.2 ms |
+| VDP2 waiting for the output copy: 5.3 ms per frame | Output pass and read-back in 8 bands of 32 lines, each published as soon as it's copied; VDP2 waits only for the band its line is in. Passes are also handed to the render thread in pieces of 32 primitives at scale above 1 (with a `glFlush()` after each), so the GPU starts before the emulated VDP1 finishes. | 2.1 to 2.4 ms |
+
+What's left at 4x with gap filling in that scene: the GPU draws for about 10 to 12 ms per pass with the line method, plus about 6 ms for the output copy, which makes the GPU the limit; the VDP2 thread needs about 13 ms per frame, of which about 4 ms is the 1x line it always drew.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/git.h` | `EmulateSpecStruct::InterlaceLineRows`. |
+| `src/mednafen.cpp` | Deinterlacing per sub-row when `InterlaceLineRows` > 1. |
+| `src/ss/vdp2_render.cpp` | Sets `InterlaceLineRows`; enlarged mix for 704-wide modes; copy-or-mix per output pixel with result reuse (replaces widening the line buffers and mixing everything); `MDFN_SS_PERF` report. |
+| `src/ss/vdp1_hwr.cpp`, `.h` | Primitive numbers per pixel and the new crack rule; specialised output-pass shaders; packed, banded read-back; passes handed over in pieces at scale above 1; timing of hooks and output copies. |
+
+### Verification
+
+- 1x comparison on the final code, all with zero mismatched pixels: Sonic R 3,599 passes, Burning Rangers 3,599, Zen Nihon Pro Wres 19,199, Leynos 2 20,999, Choro Q Park 10,199.
+- Savestates at frame 3,000 of Zen Nihon Pro Wres, `software` against `opengl` at scale 4 with gap filling: identical.
+- Interlaced output: the title screen and a match at scale 4 have no scanlines. A match frame at scale 4 was compared with the `software` frame from the same save state: same picture, smoother polygon edges at scale 4; both show the same combing on moving wrestlers, which is the weave deinterlacer combining two fields drawn at different moments (the `bob` deinterlacer avoids it).
+- Cracks: the dump analysis above (five Sonic R frames). The looks were checked on stills only, not while playing.
+- The speed changes to the VDP2 mix are exact by construction (identical inputs to the same mixing code); the displayed pictures were looked at, not compared pixel by pixel against the earlier version.
+
+### Not yet verified
+
+- Other GPUs and platforms, as before.
+- Scales other than 2, 3 and 4 for speed; other than 4 for looks.
+- Whether the frontend's scanline effect and shaders look right with interlaced output at scale above 1.
+- Hi-res modes in other games.

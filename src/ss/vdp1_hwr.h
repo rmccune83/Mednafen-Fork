@@ -41,6 +41,11 @@ enum
 
 MDFN_HIDE extern bool HWR_Active;
 
+// Performance measurement(MDFN_SS_PERF): microseconds the emulation thread spent in the GPU renderer's hooks, and of
+// that, waiting for room in the render thread's queue.  Read and reset by the VDP2 renderer's report.
+MDFN_HIDE extern int64 HWR_EmuHookUS;
+MDFN_HIDE extern int64 HWR_EmuWaitUS;
+
 // Call from the thread that loads the game, after VDP1::Init().  If the hardware renderer can't be brought up,
 // a warning is issued and HWR_Active stays false.
 //

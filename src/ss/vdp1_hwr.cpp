@@ -183,9 +183,9 @@ static MThreading::Sem* InitSem = nullptr;
 static MThreading::Thread* RThread = nullptr;
 static MDFND_OSGLContext* GLCtx = nullptr;
 
-static PassBuf* QSlot[2];
+static PassBuf* QSlot[16];	// At scale above 1, a pass is handed over in several pieces as it's built.
 static unsigned QCount;
-static PassBuf* FreeList[4];
+static PassBuf* FreeList[16];
 static unsigned FreeCount;
 static bool RTExit;
 
@@ -337,10 +337,17 @@ static struct
 
 static MThreading::Sem* QSpaceSem = nullptr;
 static MThreading::Sem* PresentSem = nullptr;
-static std::atomic<uint32> PresentDone;	// Sequence number of the last output copy the render thread has dealt with.
+static std::atomic<uint64> PresentProgress;	// Sequence number of the output copy the render thread is on(upper 32 bits), and how many lines of it are ready.
+enum : unsigned { PresentBands = 8, PresentBandLines = 256 / PresentBands };
 static std::vector<uint16> PresentBuf[2];	// 352 * Scale by 256 * Scale words; sequence number & 1 selects.
 static uint32 PresentBufSeq[2];
 static std::atomic<uint32> PresentCount;
+static std::atomic<uint64> PresentUS;
+static std::atomic<uint64> PresentWaitUS;
+static std::atomic<uint64> PresentPassUS;	// ...and running the output pass.	// ...of which waiting for GPU work queued before it.
+static bool PresentSplitTiming;	// MDFN_SS_PERF: wait for earlier GPU work first, to time it separately.
+static uint32 GLPackPBO[PresentBands];	// Output copies are read back through these, a band of lines each(much faster than into client memory with some drivers).
+static size_t GLPackPBOSize;	// Render thread time making output copies(output pass and reading it back).
 
 static std::atomic<int> RTInitStatus;
 static char RTInfo[256];
@@ -783,7 +790,7 @@ static void PrintStats(void)
 	(unsigned long long)s.pix_interior, (unsigned)s.worst_pass);
 
  if(Scale > 1)
-  MDFN_printf("[VDP1-HWR]  output copies made for display: %u\n", (unsigned)PresentCount.load(std::memory_order_relaxed));
+  MDFN_printf("[VDP1-HWR]  output copies made for display: %u, average %.2f ms each(of which waiting for earlier GPU work %.2f ms, output pass %.2f ms; timed only with MDFN_SS_PERF)\n", (unsigned)PresentCount.load(std::memory_order_relaxed), PresentUS.load(std::memory_order_relaxed) / 1000.0 / std::max<uint32>(1, PresentCount.load(std::memory_order_relaxed)), PresentWaitUS.load(std::memory_order_relaxed) / 1000.0 / std::max<uint32>(1, PresentCount.load(std::memory_order_relaxed)), PresentPassUS.load(std::memory_order_relaxed) / 1000.0 / std::max<uint32>(1, PresentCount.load(std::memory_order_relaxed)));
 
  if(s.passes)
   MDFN_printf("[VDP1-HWR]  render thread, average per pass: uploads %.2f ms, drawing %.2f ms, waiting for the GPU %.2f ms\n", s.t_upload / 1000.0 / s.passes, s.t_draw / 1000.0 / s.passes, s.t_finish / 1000.0 / s.passes);
@@ -814,8 +821,25 @@ void HWR_Invalidate(void)
  DispSeq = 0;
 }
 
+int64 HWR_EmuHookUS;
+int64 HWR_EmuWaitUS;
+static unsigned PassChunkPrims;	// Primitives in the current piece of the pass.
+static bool Enqueue(PassBuf* const b);
+
+namespace
+{
+struct HookTimer
+{
+ const int64 t0 = Time::MonoUS();
+ ~HookTimer() { HWR_EmuHookUS += Time::MonoUS() - t0; }
+};
+}
+
 void HWR_PassBegin(void)
 {
+ HookTimer ht;
+
+ PassChunkPrims = 0;
  PassValid = false;
  PassDirty = false;
  PassPrims = 0;
@@ -898,6 +922,37 @@ void HWR_CmdEnd(const uint16* cmd_data)
  }
 
  Pending.valid = false;
+
+ //
+ // When the result is going to be displayed, hand what there is of the pass to the render thread every so often, so
+ // the GPU can get going while the rest is emulated(rather than starting when the pass ends, which leaves the VDP2
+ // renderer waiting for it).  The render thread carries the pass over from one piece to the next.  A pass that later
+ // turns out to be unusable(aborted, CPU writes) isn't vouched for at its end, so its framebuffer gets uploaded again
+ // before it's next drawn into or displayed, whatever the earlier pieces did.
+ //
+ if(Scale > 1 && PassValid && ++PassChunkPrims >= 32)
+ {
+  PassBuf* const next = GetBuf();
+
+  if(next)
+  {
+   HookTimer ht;
+
+   PassChunkPrims = 0;
+
+   if(Enqueue(CurPass))
+   {
+    CurPass = next;
+    CurPass->clear();
+   }
+   else
+   {
+    RecycleBuf(next);
+    PassValid = false;
+    PassesSkipped++;
+   }
+  }
+ }
 }
 
 void HWR_FBWrite(void)
@@ -958,7 +1013,13 @@ void HWR_VRAMWrite(const uint32 word_addr)
 //
 static bool Enqueue(PassBuf* const b)
 {
- const int64 deadline = Time::MonoUS() + 2000000;
+ const int64 t0 = Time::MonoUS();
+ const int64 deadline = t0 + 2000000;
+ struct WaitTimer
+ {
+  const int64 t0;
+  ~WaitTimer() { HWR_EmuWaitUS += Time::MonoUS() - t0; }
+ } wt{t0};
 
  for(;;)
  {
@@ -990,6 +1051,8 @@ static bool Enqueue(PassBuf* const b)
 
 void HWR_FrameStart(void)
 {
+ HookTimer ht;
+
  DispSeq = 0;
 
  if(FBDrawWhichPtr != LastDrawPtr)
@@ -1065,11 +1128,13 @@ const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* s
   return nullptr;
 
  // Sequence numbers only go up(the wrap after four billion frames isn't handled).
- if(PresentDone.load(std::memory_order_acquire) < seq)
+ const uint64 need = ((uint64)seq << 32) | (line + 1);
+
+ if(PresentProgress.load(std::memory_order_acquire) < need)
  {
   const int64 deadline = Time::MonoUS() + 1000000;
 
-  while(PresentDone.load(std::memory_order_acquire) < seq)
+  while(PresentProgress.load(std::memory_order_acquire) < need)
   {
    if(Time::MonoUS() >= deadline)
     return nullptr;
@@ -1093,6 +1158,8 @@ void HWR_PassEnd(const bool aborted)
 {
  if(!PassValid)
   return;
+
+ HookTimer ht;
 
  PassValid = false;
  Pending.valid = false;
@@ -1162,6 +1229,7 @@ void HWR_PassEnd(const bool aborted)
 #define HWR_GLFUNCS(X)	\
  X(uint32, GetError, (void))	\
  X(void, Finish, (void))	\
+ X(void, Flush, (void))	\
  X(const uint8*, GetString, (uint32))	\
  X(void, Viewport, (int32, int32, int32, int32))	\
  X(void, Enable, (uint32))	\
@@ -1206,6 +1274,8 @@ void HWR_PassEnd(const bool aborted)
  X(void, BindBuffer, (uint32, uint32))	\
  X(void, DeleteBuffers, (int32, const uint32*))	\
  X(void, BufferData, (uint32, ptrdiff_t, const void*, uint32))	\
+ X(void*, MapBufferRange, (uint32, ptrdiff_t, ptrdiff_t, uint32))	\
+ X(uint8, UnmapBuffer, (uint32))	\
  X(void, EnableVertexAttribArray, (uint32))	\
  X(void, VertexAttribIPointer, (uint32, int32, uint32, int32, const void*))	\
  X(void, VertexAttribDivisor, (uint32, uint32))	\
@@ -1238,6 +1308,12 @@ enum : uint32
  HGL_TEXTURE0 = 0x84C0,
  HGL_ARRAY_BUFFER = 0x8892,
  HGL_STREAM_DRAW = 0x88E0,
+ HGL_STREAM_READ = 0x88E1,
+ HGL_RGBA8 = 0x8058,
+ HGL_BGRA = 0x80E1,
+ HGL_UNSIGNED_BYTE = 0x1401,
+ HGL_PIXEL_PACK_BUFFER = 0x88EB,
+ HGL_MAP_READ_BIT = 0x0001,
  HGL_FRAGMENT_SHADER = 0x8B30,
  HGL_VERTEX_SHADER = 0x8B31,
  HGL_COMPILE_STATUS = 0x8B81,
@@ -1274,6 +1350,7 @@ enum
  IN_TEADJ, IN_NSTOP, IN_FLAGS, IN_CAT,			// ...; number of texture steps at which the second end code is hit.
  IN_SCX, IN_SCY, IN_TEXLO, IN_TEXHI,			// System clip; address of the texture row in VRAM, split into 9-bit halves.
  IN_UX0, IN_UY0, IN_UX1, IN_UY1,			// User clip
+ IN_PRIM, IN_PAD0, IN_PAD1, IN_PAD2,			// Number of the primitive since the framebuffer's epoch began(low 16 bits); unused.
  //
  IN__COUNT
 };
@@ -1291,6 +1368,7 @@ layout(location = 2) in ivec4 aT;
 layout(location = 3) in ivec4 aT2;
 layout(location = 4) in ivec4 aC;
 layout(location = 5) in ivec4 aU;
+layout(location = 6) in ivec4 aX;
 uniform int uSerialBase;
 uniform int uScale;
 flat out int vSerial;
@@ -1335,7 +1413,8 @@ void main()
    aat = (ainc == binc) ? 2 : 1;
  }
 
- vSerial = uSerialBase + gl_InstanceID;
+ // Primitive number, for the gap filling in the output pass(uSerialBase + gl_InstanceID would be the line number).
+ vSerial = aX.x & 0xFFFF;
  vP = ivec4(aP.x, aP.y, aT2.z, aT2.w);
  vL = ivec4(xmaj ? 1 : 0, ada, adb, aoff);
  vL2 = ivec4(ainc, binc, aat, (aC.z & 511) | ((aC.w & 511) << 9));
@@ -1690,8 +1769,12 @@ void main()
 
 static uint32 GLTex, GLBgTex, GLVRAMTex, GLCLUTTex, GLFBO, GLProg, GLVAO, GLVBO;
 static uint32 GLOutTex, GLOutFBO, GLFillProg, GLFillVAO;
+static uint32 GLPackTex, GLPackFBO, GLPackProg;	// Output copies for display: 352 * scale / 2 by 256 * scale, two words per RGBA8 texel.
+static int32 GLPackEpochLoc;
 static uint32 GLUpTex, GLUpFBO;
 static uint16 FBEpoch[2];
+static uint32 FBPrims[2];	// Primitives drawn into each framebuffer since its epoch began.
+static uint32 CurPrimSerial;	// Number of the primitive being drawn, stored with each pixel; at most 0xFFFE.
 static unsigned CurWhich;
 static int32 GLEpochLoc, GLFillEpochLoc;
 static uint32 GLTexFB[2], GLFBOFB[2];	// One per VDP1 framebuffer; GLTex and GLFBO are the ones being drawn into.
@@ -1712,6 +1795,8 @@ static uint16 TexelBuf[FBWords * 4];	// Framebuffer texels on their way to or fr
 static uint16 RVRAM[VRAMWords];		// The render thread's copy of VRAM.
 static uint64 PassLines;
 static int64 PassTUpload, PassTDraw, PassTFinish;
+static int64 PassTBusy;	// Render thread time spent on the earlier pieces of the pass.
+static bool RT_InPass;	// In the middle of a pass handed over in pieces.
 static uint32 PassCatPrims[0x100];
 
 static uint32 CompileShader(const uint32 type, const char* src)
@@ -1757,59 +1842,118 @@ uniform usampler2D uFB;
 uniform int uScale;
 uniform int uFill;
 uniform int uEpoch;
+#ifdef PACKED
+// Output copy for display: two words per texel, read back as bytes(GL_BGRA order), which drivers handle fastest.
+layout(location = 0) out vec4 oPacked;
+#else
 layout(location = 0) out uvec4 oOut;
+#endif
+const int MAX_SCALE = 8;	// Largest "ss.vdp1.scale".
 
-bool drawn(ivec2 p, ivec2 sz)
+//
+// 0 for a pixel not drawn by the GPU since the framebuffer's epoch began, else 1 + the number of the primitive that
+// drew it last(primitives are numbered in drawing order).
+//
+uint key(ivec2 p, ivec2 sz)
 {
  if(p.x < 0 || p.y < 0 || p.x >= sz.x || p.y >= sz.y)
-  return false;
+  return 0u;
 
  uvec4 t = texelFetch(uFB, p, 0);
 
- return (t.g & 0x80u) != 0u && t.a == uint(uEpoch);
+ return ((t.g & 0x80u) != 0u && t.a == uint(uEpoch)) ? (t.b + 1u) : 0u;
 }
 
-void main()
+//
+// A run of pixels narrower than one original pixel(horizontally or vertically) is a gap if the pixels on both sides of
+// it were drawn by two different primitives, both drawn later than anything in the run(or the run was never drawn).
+// That's where edges that only meet after rounding to whole original pixels(T-junctions) fall apart at the higher
+// resolution, letting whatever was drawn earlier, or nothing, show through.  Runs bounded by the same primitive on
+// both sides are left alone: a single primitive leaves no gaps of its own, so those are transparent texels or mesh.
+// Of the runs a pixel belongs to, the one bounded by the latest-drawn pair is used, and the pixel takes the value of
+// the pixel to the left of(or above) it.
+//
+uvec4 OutPix(ivec2 f)
 {
- ivec2 f = ivec2(gl_FragCoord.xy);
  uvec4 c = texelFetch(uFB, f, 0);
 
- if(uFill != 0 && c.a != uint(uEpoch))
+ if(uFill != 0)
  {
   ivec2 sz = textureSize(uFB, 0);
+  uint kf = key(f, sz);
   ivec2 src = f;
-  int best = uScale;
+  uint best_min = 0u;
+  int best_len = uScale;
 
+  // Loop bounds are constants(MAX_SCALE) so the compiler can unroll the loops and keep the arrays in registers.
   for(int axis = 0; axis < 2; axis++)
   {
    ivec2 d = (axis == 0) ? ivec2(1, 0) : ivec2(0, 1);
-   int dl = 0;
-   int dr = 0;
+   uint kl[MAX_SCALE], kr[MAX_SCALE], ml[MAX_SCALE], mr[MAX_SCALE];	// Keys at distance i, and the largest key strictly between there and f(f included).
+   uint mL = kf;
+   uint mR = kf;
 
-   for(int i = 1; i < uScale; i++)
+   for(int i = 1; i < MAX_SCALE; i++)
    {
-    if(dl == 0 && drawn(f - d * i, sz))
-     dl = i;
+    kl[i] = 0u;
+    kr[i] = 0u;
+    ml[i] = mL;
+    mr[i] = mR;
 
-    if(dr == 0 && drawn(f + d * i, sz))
-     dr = i;
+    if(i < uScale)
+    {
+     kl[i] = key(f - d * i, sz);
+     kr[i] = key(f + d * i, sz);
+     mL = max(mL, kl[i]);
+     mR = max(mR, kr[i]);
+    }
    }
 
-   if(dl > 0 && dr > 0 && (dl + dr - 1) < best)
+   // Nothing later than f within reach on one side: no run to fill along this axis.
+   if(mL == kf || mR == kf)
+    continue;
+
+   for(int l = 1; l < MAX_SCALE; l++)
    {
-    best = dl + dr - 1;
-    src = f - d * dl;
+    for(int r = 1; (l + r) <= MAX_SCALE; r++)
+    {
+     uint a = kl[l];
+     uint b = kr[r];
+     uint lo = min(a, b);
+     int len = l + r - 1;
+
+     if(len < uScale && a != b && max(ml[l], mr[r]) < lo && (lo > best_min || (lo == best_min && len < best_len)))
+     {
+      best_min = lo;
+      best_len = len;
+      src = f - d * l;
+     }
+    }
    }
   }
 
-  if(best < uScale)
+  if(best_min != 0u)
   {
    c = texelFetch(uFB, src, 0);
    c.g = 2u;
   }
  }
 
- oOut = c;
+ return c;
+}
+
+void main()
+{
+ ivec2 p = ivec2(gl_FragCoord.xy);
+#ifdef PACKED
+ uint w0 = OutPix(ivec2(p.x * 2 + 0, p.y)).r;
+ uint w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;
+
+ // Memory order of GL_BGRA: B, G, R, A = low and high byte of w0, low and high byte of w1.
+ oPacked = vec4(float(w1 & 0xFFu), float(w0 >> 8), float(w0 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);
+#else
+ oOut = OutPix(p);
+#endif
 }
 )";
 
@@ -1916,6 +2060,11 @@ static bool RT_InitGL(void)
  glBindFramebuffer(HGL_FRAMEBUFFER, GLOutFBO);
  glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLOutTex, 0);
 
+ GLPackTex = MakeTexture(TU_OUTPUT, HGL_RGBA8, 352 * Scale / 2, FBH * Scale, HGL_BGRA);
+ glGenFramebuffers(1, &GLPackFBO);
+ glBindFramebuffer(HGL_FRAMEBUFFER, GLPackFBO);
+ glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLPackTex, 0);
+
  if(glCheckFramebufferStatus(HGL_FRAMEBUFFER) != HGL_FRAMEBUFFER_COMPLETE)
  {
   trio_snprintf(RTInfo, sizeof(RTInfo), "output framebuffer object is incomplete");
@@ -1950,8 +2099,30 @@ static bool RT_InitGL(void)
  // Shaders
  //
  {
-  if(!(GLFillProg = RT_MakeProgram(FillVertexShaderSrc, FillFragmentShaderSrc)))
-   return false;
+  //
+  // The scale and whether to fill are built into the output pass's shader as constants, which lets the compiler
+  // unroll its loops to the exact bounds(and leaves a plain copy when not filling); much faster on some GPUs.
+  //
+  {
+   std::string fs = FillFragmentShaderSrc;
+   const auto subst = [&fs](const char* from, const std::string& to) { const size_t pos = fs.find(from); if(pos != std::string::npos) fs.replace(pos, strlen(from), to); };
+
+   subst("uniform int uScale;", "const int uScale = " + std::to_string(Scale) + ";");
+   subst("uniform int uFill;", std::string("const int uFill = ") + ((FillGaps && Scale > 1) ? "1" : "0") + ";");
+   subst("const int MAX_SCALE = 8;", "const int MAX_SCALE = " + std::to_string(std::max<unsigned>(2, Scale)) + ";");
+
+   if(!(GLFillProg = RT_MakeProgram(FillVertexShaderSrc, fs.c_str())))
+    return false;
+
+   fs.insert(fs.find('\n') + 1, "#define PACKED 1\n");
+
+   if(!(GLPackProg = RT_MakeProgram(FillVertexShaderSrc, fs.c_str())))
+    return false;
+
+   glUseProgram(GLPackProg);
+   glUniform1i(glGetUniformLocation(GLPackProg, "uFB"), TU_SCRATCH);
+   GLPackEpochLoc = glGetUniformLocation(GLPackProg, "uEpoch");
+  }
 
   glUseProgram(GLFillProg);
   glUniform1i(glGetUniformLocation(GLFillProg, "uFB"), TU_SCRATCH);
@@ -2017,6 +2188,17 @@ static void RT_KillGL(void)
  if(glDeleteProgram && GLFillProg)
   glDeleteProgram(GLFillProg);
 
+ if(glDeleteProgram && GLPackProg)
+  glDeleteProgram(GLPackProg);
+
+ if(glDeleteFramebuffers && GLPackFBO)
+  glDeleteFramebuffers(1, &GLPackFBO);
+
+ if(glDeleteTextures && GLPackTex)
+  glDeleteTextures(1, &GLPackTex);
+
+ GLPackProg = GLPackFBO = GLPackTex = 0;
+
  if(glDeleteVertexArrays && GLFillVAO)
   glDeleteVertexArrays(1, &GLFillVAO);
 
@@ -2030,6 +2212,14 @@ static void RT_KillGL(void)
 
  if(glDeleteBuffers && GLVBO)
   glDeleteBuffers(1, &GLVBO);
+
+ for(auto& pbo : GLPackPBO)
+ {
+  if(glDeleteBuffers && pbo)
+   glDeleteBuffers(1, &pbo);
+  pbo = 0;
+ }
+ GLPackPBOSize = 0;
 
  if(glDeleteVertexArrays && GLVAO)
   glDeleteVertexArrays(1, &GLVAO);
@@ -2308,6 +2498,8 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
  rec[IN_UY0] = c_uy0;
  rec[IN_UX1] = c_ux1;
  rec[IN_UY1] = c_uy1;
+ rec[IN_PRIM] = (int16)CurPrimSerial;
+ rec[IN_PAD0] = rec[IN_PAD1] = rec[IN_PAD2] = 0;
 
  if(textured)
  {
@@ -2670,6 +2862,8 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
  const uint16* const cmd = &r[PR_CMD];
  const unsigned type = cmd[0] & 0x7;
  RPrim pr;
+
+ CurPrimSerial = std::min<uint32>(FBPrims[CurWhich]++, 0xFFFE);
 
  pr.mode = cmd[0x2];
  pr.color = cmd[0x3];
@@ -3070,6 +3264,8 @@ static void RT_SetTarget(const unsigned which, const bool new_epoch)
  {
   if(!++FBEpoch[CurWhich])
    FBEpoch[CurWhich]++;
+
+  FBPrims[CurWhich] = 0;
  }
  glUniform1i(GLEpochLoc, FBEpoch[CurWhich]);
 
@@ -3084,28 +3280,124 @@ static void RT_SetTarget(const unsigned which, const bool new_epoch)
 static void RT_Present(const unsigned which, const uint32 seq)
 {
  const unsigned slot = seq & 1;
+ const unsigned w = 352 * Scale / 2;	// Texels per row of the packed output.
+ unsigned lines_done = 0;
 
  try
  {
+  const int64 t0 = Time::MonoUS();
+
+  if(MDFN_UNLIKELY(PresentSplitTiming))
+  {
+   glFinish();
+   PresentWaitUS.fetch_add(Time::MonoUS() - t0, std::memory_order_relaxed);
+  }
+
   PresentBuf[slot].resize((size_t)352 * Scale * FBH * Scale);
+  PresentBufSeq[slot] = seq;
 
   glActiveTexture(HGL_TEXTURE0 + TU_SCRATCH);
   glBindTexture(HGL_TEXTURE_2D, GLTexFB[which & 1]);
-  RT_OutputBegin(which);
-  glReadPixels(0, 0, 352 * Scale, FBH * Scale, HGL_RED_INTEGER, HGL_UNSIGNED_SHORT, PresentBuf[slot].data());
+  glBindFramebuffer(HGL_FRAMEBUFFER, GLPackFBO);
+  glUseProgram(GLPackProg);
+  glUniform1i(GLPackEpochLoc, FBEpoch[which & 1]);
+  glBindVertexArray(GLFillVAO);
+  //
+  // In bands of lines, each read back through its own buffer, so the VDP2 renderer can get going on the first lines
+  // while the rest are still being worked on.
+  //
+  const size_t band_bytes = (size_t)PresentBandLines * Scale * 352 * Scale * sizeof(uint16);
+  bool use_pbo = true;
+
+  for(unsigned i = 0; i < PresentBands; i++)
+  {
+   if(!GLPackPBO[i])
+    glGenBuffers(1, &GLPackPBO[i]);
+
+   if(!GLPackPBO[i])
+   {
+    use_pbo = false;
+    break;
+   }
+  }
+
+  for(unsigned i = 0; i < PresentBands; i++)
+  {
+   const int32 y0 = i * PresentBandLines * Scale;
+   const int32 h = PresentBandLines * Scale;
+
+   glViewport(0, y0, w, h);
+   glDrawArraysInstanced(HGL_TRIANGLE_STRIP, 0, 4, 1);
+
+   if(use_pbo)
+   {
+    glBindBuffer(HGL_PIXEL_PACK_BUFFER, GLPackPBO[i]);
+    if(GLPackPBOSize != band_bytes)
+     glBufferData(HGL_PIXEL_PACK_BUFFER, band_bytes, nullptr, HGL_STREAM_READ);
+    glReadPixels(0, y0, w, h, HGL_BGRA, HGL_UNSIGNED_BYTE, nullptr);
+   }
+  }
+
+  if(use_pbo)
+  {
+   GLPackPBOSize = band_bytes;
+   glFlush();
+  }
+
+  if(MDFN_UNLIKELY(PresentSplitTiming))
+  {
+   const int64 t1 = Time::MonoUS();
+
+   glFinish();
+   PresentPassUS.fetch_add(Time::MonoUS() - t1, std::memory_order_relaxed);
+  }
+
+  for(unsigned i = 0; i < PresentBands; i++)
+  {
+   uint8* const dest = (uint8*)&PresentBuf[slot][(size_t)i * PresentBandLines * Scale * 352 * Scale];
+   bool done = false;
+
+   if(use_pbo)
+   {
+    glBindBuffer(HGL_PIXEL_PACK_BUFFER, GLPackPBO[i]);
+
+    if(const void* const m = glMapBufferRange(HGL_PIXEL_PACK_BUFFER, 0, band_bytes, HGL_MAP_READ_BIT))
+    {
+     memcpy(dest, m, band_bytes);
+     done = true;
+    }
+    glUnmapBuffer(HGL_PIXEL_PACK_BUFFER);
+   }
+
+   if(!done)
+   {
+    glBindBuffer(HGL_PIXEL_PACK_BUFFER, 0);
+    glReadPixels(0, i * PresentBandLines * Scale, w, PresentBandLines * Scale, HGL_BGRA, HGL_UNSIGNED_BYTE, dest);
+   }
+
+   lines_done = (i + 1) * PresentBandLines;
+   PresentProgress.store(((uint64)seq << 32) | lines_done, std::memory_order_release);
+   MThreading::Sem_Post(PresentSem);
+  }
+  glBindBuffer(HGL_PIXEL_PACK_BUFFER, 0);
+  glViewport(0, 0, FBW * Scale, FBH * Scale);
   RT_OutputEnd();
   glBindTexture(HGL_TEXTURE_2D, GLTex);
 
-  PresentBufSeq[slot] = seq;
   PresentCount.fetch_add(1, std::memory_order_relaxed);
+  PresentUS.fetch_add(Time::MonoUS() - t0, std::memory_order_relaxed);
  }
  catch(...)
  {
   PresentBufSeq[slot] = 0;
  }
 
- PresentDone.store(seq, std::memory_order_release);
- MThreading::Sem_Post(PresentSem);
+ if(lines_done < (unsigned)FBH)
+ {
+  PresentBufSeq[slot] = 0;
+  PresentProgress.store(((uint64)seq << 32) | FBH, std::memory_order_release);
+  MThreading::Sem_Post(PresentSem);
+ }
 }
 
 //
@@ -3133,16 +3425,22 @@ static void RT_RenderPass(const PassBuf& b)
  const uint16* const e = p + b.size();
  // Every pass starts with an upload of the whole framebuffer; it's used to classify mismatches.
  const uint16* const init = (b.size() >= (9 + FBWords) && p[0] == OP_TARGET && p[4] == OP_UPLOAD && p[7] == FBW && p[8] == FBH) ? (p + 9) : nullptr;
-
+ // A later piece of a pass(scale above 1), or an output copy request that came in the middle of one.
+ const bool cont = RT_InPass && (p == e || p[0] != OP_TARGET);
  const int64 t_start = Time::MonoUS();
- bool first_upload = true;
+ bool first_upload = !cont;
 
- PassTUpload = 0;
- PassLines = 0;
- memset(PassCatPrims, 0, sizeof(PassCatPrims));
- InstBuf.clear();
- DumpInstBuf.clear();
- DumpPrimBuf.clear();
+ if(!cont)
+ {
+  RT_InPass = false;
+  PassTBusy = 0;
+  PassTUpload = 0;
+  PassLines = 0;
+  memset(PassCatPrims, 0, sizeof(PassCatPrims));
+  InstBuf.clear();
+  DumpInstBuf.clear();
+  DumpPrimBuf.clear();
+ }
 
  while(p < e)
  {
@@ -3196,6 +3494,7 @@ static void RT_RenderPass(const PassBuf& b)
 
    case OP_TARGET:
 	RT_SetTarget(p[0], p[2] || !p[1]);
+	RT_InPass = true;
 	p += 3;
 	break;
 
@@ -3237,8 +3536,9 @@ static void RT_RenderPass(const PassBuf& b)
 
 	 glFinish();
 	 PassTFinish = Time::MonoUS() - t_a;
-	 PassTDraw = t_a - t_start - PassTUpload;
+	 PassTDraw = PassTBusy + (t_a - t_start) - PassTUpload;
 	}
+	RT_InPass = false;
 	if(Scale > 1)
 	 RT_WideEnd(p + 2, p[0], p[1], p[-1] == OP_DUMPREQ);
 	else
@@ -3248,7 +3548,15 @@ static void RT_RenderPass(const PassBuf& b)
   }
  }
 
- InstBuf.clear();
+ if(RT_InPass)
+ {
+  // More of the pass to come; get the GPU going on what there is(drivers may otherwise hold on to the commands).
+  RT_Flush();
+  glFlush();
+  PassTBusy += Time::MonoUS() - t_start;
+ }
+ else
+  InstBuf.clear();
 }
 
 static int RThreadEntry(void* data)
@@ -3274,9 +3582,10 @@ static int RThreadEntry(void* data)
   if(QCount)
   {
    buf = QSlot[0];
-   QSlot[0] = QSlot[1];
-   QSlot[1] = nullptr;
    QCount--;
+   for(unsigned i = 0; i < QCount; i++)
+    QSlot[i] = QSlot[i + 1];
+   QSlot[QCount] = nullptr;
   }
   exit_req = RTExit;
   MThreading::Mutex_Unlock(QMutex);
@@ -3354,8 +3663,12 @@ void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gap
   DispSeq = 0;
   PresentSeqCounter = 0;
   PresentBufSeq[0] = PresentBufSeq[1] = 0;
-  PresentDone.store(0, std::memory_order_release);
+  PresentProgress.store(0, std::memory_order_release);
   PresentCount.store(0, std::memory_order_release);
+  PresentUS.store(0, std::memory_order_release);
+  PresentWaitUS.store(0, std::memory_order_release);
+  PresentPassUS.store(0, std::memory_order_release);
+  PresentSplitTiming = (getenv("MDFN_SS_PERF") != nullptr);
 
   if(!(GLCtx = MDFND_OSGL_Create(3, 3)))
    throw MDFN_Error(0, _("could not create an OpenGL 3.3 core profile context"));

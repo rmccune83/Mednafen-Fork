@@ -397,6 +397,11 @@ struct EmulateSpecStruct
 	bool InterlaceOn = false;
 	bool InterlaceField = false;
 
+	// Set(optionally) by emulation code along with InterlaceOn.  Number of consecutive surface rows each field line
+	// occupies(for output drawn at a multiple of the native resolution); the lines of a field then start every
+	// 2 * InterlaceLineRows rows.  Must divide DisplayRect.y, DisplayRect.h and the surface height.
+	uint32 InterlaceLineRows = 1;
+
 	// Skip rendering this frame if true.  Set by the driver code.
 	int skip = false;
 

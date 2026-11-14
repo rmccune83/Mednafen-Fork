@@ -354,3 +354,9 @@ Primitives whose edges only meet after rounding to whole pixels (T-junctions) le
 ### Cost
 
 On the one GPU tried, at 4x, the VDP2 thread's software mix costs about as much per frame as the GPU drawing. A geometric VDP1 renderer would not change that half.
+
+
+### Update: cracks and speed
+
+- Gaps at higher resolution are mostly not undrawn pixels but cracks through which an earlier-drawn primitive shows (scenes drawn back to front). The gap filling now works on primitive numbers stored per pixel: a run narrower than one original pixel is filled when two different, later primitives bound it.
+- The VDP2 mix at scale N no longer costs N squared times the original: an output pixel whose enlarged sprite word equals the 1x word at that position gets the 1x result, and only the rest are mixed (4 to 10% of output pixels in the games measured). With that, on the Intel UHD the GPU's drawing with the line method (about 10 to 12 ms per pass at 4x) plus the output copy (about 6 ms) is what limits the frame rate at 4x; a geometric renderer would address the first part.
