@@ -692,3 +692,18 @@ Found by sending ranges of primitives (by lookup-table address, stable from pass
 Now: the root nearer to 0...1 as before, except when both are within 0.25 of it; then the root whose point in the quadrilateral is nearer to the pixel. The roots are computed in the form without cancellation. Choosing by distance everywhere was tried first and was worse: on Sonic R's thin road slivers (half a pixel wide or less), neither root is close for the pixels beside them, and the old choice (the line whose extension passes through the pixel) is what matches the VDP1's extra pixels.
 
 Same frames as the table above, centre measure: Zen Nihon Pro Wres 94.85% -> 95.06%, Sonic R 93.54% -> 93.54%, Burning Rangers 93.37% -> 93.42%. The face matches the line method again. Shader only; 1x is unaffected.
+
+---
+
+## Fix: lines in mesh shadows with gap filling
+
+Reported in Sonic R at scale 4 with gap filling (`ss.vdp1.triangles 0`): dark lines and specks in the mesh shadow under Sonic, not in the software picture.
+
+Cause: the gap filling in the output pass. Mesh holes are whole original pixels, but the enlarged edges of later primitives (here Sonic's shoes) cut through them. What's left of a hole between a shadow pixel and a shoe edge is narrower than one original pixel and bounded by two different primitives drawn later than the ground showing through, so it was taken for a crack and filled with the shadow's black. With gap filling off, the shadow was clean.
+
+Now the output pass reads the mesh bit of each pixel's category (`CAT_MESH`, already stored for the comparison statistics). In a mesh hole (odd original pixel), runs bounded by a mesh primitive's pixel aren't filled: the mesh primitive never draws there, so it isn't a gap. Fill shader only; 1x and the drawing itself are unchanged.
+
+### Verification
+
+- Sonic R race save state, frame 120, `opengl` scale 4, gap filling on, triangles off: the shadow under Sonic is identical, block for block, to the same frame with gap filling off (no black in hole pixels), and the dark smears along the shoes are gone. Gap filling still changes 918 pixels in that frame (1,201 before); the 283 no longer changed were all in mesh holes.
+- Stills only, one game; not looked at with triangles on, nor in other games' mesh shadows.

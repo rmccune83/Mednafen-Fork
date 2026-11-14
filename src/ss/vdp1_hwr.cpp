@@ -2274,14 +2274,21 @@ const int MAX_SCALE = 8;	// Largest "ss.vdp1.scale".
 // 0 for a pixel not drawn by the GPU since the framebuffer's epoch began, else 1 + the number of the primitive that
 // drew it last(primitives are numbered in drawing order).
 //
-uint key(ivec2 p, ivec2 sz)
+uint key(ivec2 p, ivec2 sz, out bool mesh)
 {
+ mesh = false;
+
  if(p.x < 0 || p.y < 0 || p.x >= sz.x || p.y >= sz.y)
   return 0u;
 
  uvec4 t = texelFetch(uFB, p, 0);
 
- return ((t.g & 0x80u) != 0u && t.a == uint(uEpoch)) ? (t.b + 1u) : 0u;
+ if((t.g & 0x80u) == 0u || t.a != uint(uEpoch))
+  return 0u;
+
+ mesh = (t.g & 0x20u) != 0u;
+
+ return t.b + 1u;
 }
 
 //
@@ -2293,6 +2300,10 @@ uint key(ivec2 p, ivec2 sz)
 // Of the runs a pixel belongs to, the one bounded by the latest-drawn pair is used, and the pixel takes the value of
 // the pixel to the left of(or above) it.
 //
+// Mesh holes are whole original pixels, and the enlarged edges of other primitives cut through them; what's left of a
+// hole beside a mesh primitive's pixel looks like a gap between two primitives, but the mesh primitive never draws
+// there.  So in a hole(odd original pixel), runs bounded by a pixel of a mesh primitive aren't filled.
+//
 uvec4 OutPix(ivec2 f)
 {
  uvec4 c = texelFetch(uFB, f, 0);
@@ -2300,7 +2311,9 @@ uvec4 OutPix(ivec2 f)
  if(uFill != 0)
  {
   ivec2 sz = textureSize(uFB, 0);
-  uint kf = key(f, sz);
+  bool mf;
+  uint kf = key(f, sz, mf);
+  bool hole = (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0;
   ivec2 src = f;
   uint best_min = 0u;
   int best_len = uScale;
@@ -2310,6 +2323,7 @@ uvec4 OutPix(ivec2 f)
   {
    ivec2 d = (axis == 0) ? ivec2(1, 0) : ivec2(0, 1);
    uint kl[MAX_SCALE], kr[MAX_SCALE], ml[MAX_SCALE], mr[MAX_SCALE];	// Keys at distance i, and the largest key strictly between there and f(f included).
+   bool hl[MAX_SCALE], hr[MAX_SCALE];	// Key at distance i is a mesh primitive's, and f is in a hole.
    uint mL = kf;
    uint mR = kf;
 
@@ -2317,13 +2331,19 @@ uvec4 OutPix(ivec2 f)
    {
     kl[i] = 0u;
     kr[i] = 0u;
+    hl[i] = false;
+    hr[i] = false;
     ml[i] = mL;
     mr[i] = mR;
 
     if(i < uScale)
     {
-     kl[i] = key(f - d * i, sz);
-     kr[i] = key(f + d * i, sz);
+     bool m;
+
+     kl[i] = key(f - d * i, sz, m);
+     hl[i] = hole && m;
+     kr[i] = key(f + d * i, sz, m);
+     hr[i] = hole && m;
      mL = max(mL, kl[i]);
      mR = max(mR, kr[i]);
     }
@@ -2342,7 +2362,7 @@ uvec4 OutPix(ivec2 f)
      uint lo = min(a, b);
      int len = l + r - 1;
 
-     if(len < uScale && a != b && max(ml[l], mr[r]) < lo && (lo > best_min || (lo == best_min && len < best_len)))
+     if(len < uScale && a != b && !hl[l] && !hr[r] && max(ml[l], mr[r]) < lo && (lo > best_min || (lo == best_min && len < best_len)))
      {
       best_min = lo;
       best_len = len;
