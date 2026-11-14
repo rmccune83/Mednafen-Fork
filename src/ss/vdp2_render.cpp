@@ -1315,6 +1315,17 @@ static struct
 
 static uint64 WideWinMask[704][2];
 
+// Output pixels of a row mixed as a mesh("ss.vdp1.mesh_blend"): where they go, and which pair of entries.  And per 1x
+// pixel of the line, the last pair of sprite words mixed for it(1 << 32 | first | second << 16; 0 = none yet) and the
+// result, as WideCache.
+static struct
+{
+ uint16 j[704 * OutScaleMax];
+ uint16 m[704 * OutScaleMax];
+ uint64 key[704];
+ uint32 out[704];
+} WideMB;
+
 //
 // One output row of the enlarged mix: output pixels whose sprite word is the same as the 1x line's at that position
 // get the 1x line's mixed pixel, and likewise for a word already mixed for that position in an earlier row; the others
@@ -3379,8 +3390,9 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
    {
     unsigned ws = 0;
     size_t wpitch = 0;
+    size_t mask_offs = 0;
     int64 wt0 = Time::MonoUS();
-    const uint16* const wrows = VDP1::HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch);
+    const uint16* const wrows = VDP1::HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs);
     int64 wt1 = Time::MonoUS();
 
     WideT[1] += wt1 - wt0;
@@ -3408,6 +3420,12 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
      for(unsigned i = 0; i < w; i++)
       WideCache.word[i] = 0x10000;
 
+     if(mask_offs)
+     {
+      for(unsigned i = 0; i < w; i++)
+       WideMB.key[i] = 0;
+     }
+
      wt0 = Time::MonoUS();
      WideT[2] += wt0 - wt1;
 
@@ -3417,7 +3435,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
       const uint16* const src = wrows + r * wpitch;
 
       // Same sprite data as the row above gives the same pixels.
-      if(r && !memcmp(src, src - wpitch, (ww >> hr) * sizeof(uint16)))
+      if(r && !memcmp(src, src - wpitch, (ww >> hr) * sizeof(uint16)) && (!mask_offs || !memcmp(src + mask_offs, src + mask_offs - wpitch, ((ww >> hr) + 15) / 16 * sizeof(uint16))))
       {
        memcpy(wt, wt - espec->surface->pitchinpix, ww * sizeof(uint32));
        continue;
@@ -3474,6 +3492,114 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
       }
       else
        WideT[3] += Time::MonoUS() - wt0;
+      //
+      // "ss.vdp1.mesh_blend": meshes the VDP1 hardware renderer couldn't mix itself(palette colors, or nothing under
+      // them but the VDP2's layers) are marked in a bitmap after the row, holes included.  The sprite word one
+      // original pixel to the left or right of a marked one is the other half of the mesh(the mesh's color if this
+      // is a hole, what's under the mesh if not).  Both words are mixed with this pixel's other layers, and the two
+      // results averaged, in pairs of entries in the line buffers.
+      //
+      if(mask_offs)
+      {
+       const uint16* const mrow = src + mask_offs;
+       const unsigned sw = ww >> hr;	// Sprite words in the row.
+       const unsigned max_pairs = (704 * OutScaleMax) / 2;
+       unsigned n = 0;	// Pairs listed.
+       unsigned q = 0;	// Output pixels listed.
+       const auto marked = [mrow](unsigned x) { return (bool)((mrow[x >> 4] >> (x & 0xF)) & 1); };
+       const auto mix_pairs = [&]()
+       {
+        DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, n * 2);
+
+        for(unsigned m = 0; m < n * 2; m++)
+        {
+         const unsigned i = WideComp.i[m];
+
+         LB.spr[m] &= WideWinMask[i][(LB.spr[m] >> PIX_SWBIT_SHIFT) & 1];
+         LB.rbg0[m] = WideBak.rbg0[i];
+         LB.lc[m] = WideBak.lc[i];
+         for(unsigned b = 0; b < 4; b++)
+          LB.nbg[b][8 + m] = WideBak.nbg[b][i];
+        }
+        MixIt[rbgdualen][special][CCRTMD][CCMD](WideComp.out, vdp2_line, n * 2, back_rgb24, blursrc);
+        ReorderRGB(WideComp.out, n * 2, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
+
+        for(unsigned m = 0; m < n; m++)
+        {
+         const uint32 a = WideComp.out[m * 2 + 0];
+         const uint32 b = WideComp.out[m * 2 + 1];
+         const uint32 o = ((a >> 1) & 0x7F7F7F7F) + ((b >> 1) & 0x7F7F7F7F) + (a & b & 0x01010101);
+         const unsigned i = WideComp.i[m * 2];
+
+         WideComp.out[m * 2] = o;
+         WideMB.key[i] = ((uint64)1 << 32) | WideComp.word[m * 2 + 0] | ((uint32)WideComp.word[m * 2 + 1] << 16);
+         WideMB.out[i] = o;
+        }
+
+        for(unsigned e = 0; e < q; e++)
+         wt[WideMB.j[e]] = WideComp.out[WideMB.m[e] * 2];
+
+        n = 0;
+        q = 0;
+       };
+
+       for(unsigned mw = 0; mw < (sw + 15) / 16; mw++)
+       {
+        if(!mrow[mw])
+         continue;
+
+        for(unsigned x = mw * 16; x < std::min<unsigned>(sw, mw * 16 + 16); x++)
+        {
+         unsigned px;
+
+         if(!marked(x))
+          continue;
+
+         if((x + os) < sw && marked(x + os))
+          px = x + os;
+         else if(x >= os && marked(x - os))
+          px = x - os;
+         else
+          continue;
+
+         const uint16 a = src[x];
+         const uint16 b = src[px];
+
+         if(a == b)
+          continue;
+
+         for(unsigned s = 0; s <= hr; s++)
+         {
+          const unsigned j = (x << hr) + s;
+          const unsigned i = j / os;
+
+          if(WideMB.key[i] == (((uint64)1 << 32) | a | ((uint32)b << 16)))
+          {
+           wt[j] = WideMB.out[i];
+           continue;
+          }
+
+          if(!n || WideComp.i[n * 2 - 2] != i || WideComp.word[n * 2 - 2] != a || WideComp.word[n * 2 - 1] != b)
+          {
+           if(n == max_pairs)
+            mix_pairs();
+
+           WideComp.word[n * 2 + 0] = a;
+           WideComp.word[n * 2 + 1] = b;
+           WideComp.i[n * 2 + 0] = i;
+           WideComp.i[n * 2 + 1] = i;
+           n++;
+          }
+          WideMB.j[q] = j;
+          WideMB.m[q] = n - 1;
+          q++;
+         }
+        }
+       }
+
+       if(n)
+        mix_pairs();
+      }
 
       WidePix[0] += ww;
       WidePix[1] += k;

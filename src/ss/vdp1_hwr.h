@@ -54,8 +54,10 @@ MDFN_HIDE extern int64 HWR_EmuWaitUS;
 // fill_gaps: see the output pass in vdp1_hwr.cpp; only has an effect when scale is more than 1.
 // triangles: draw opaque sprites and polygons as triangles(see TriVertexShaderSrc in vdp1_hwr.cpp) instead of line by
 // line; only has an effect when scale is more than 1.
+// mesh_blend: draw mesh sprites and polygons half-transparent instead of as a checkerboard where possible; only has an
+// effect when scale is more than 1.
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles) MDFN_COLD;
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend) MDFN_COLD;
 void HWR_Kill(void) MDFN_COLD;
 
 // Discards any capture in progress(reset, save state load).
@@ -100,7 +102,12 @@ uint32 HWR_DisplaySeq(void);
 // words apart.  Returns a null pointer if the copy couldn't be made.  The pointer stays good until the frame after the
 // next one has begun.
 //
-const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* scale, size_t* pitch);
+// *mask_offs: 0, or("ss.vdp1.mesh_blend") where in each row a bitmap follows the 352 * *scale words, one bit per word
+// (lowest bit first), of the words that are part of a mesh to be shown half-transparent: such a word and the word
+// *scale words to its left or right(whichever is marked too; the other half of the mesh) are each mixed with the other
+// layers, and the two results averaged.
+//
+const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* scale, size_t* pitch, size_t* mask_offs);
 
 }
 

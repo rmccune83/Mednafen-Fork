@@ -202,7 +202,11 @@ enum : unsigned
  CAT_UCLIP     = 0x40,
  CAT_GPU       = 0x80,	// Always set for GPU-drawn pixels.
  CAT_SWCOPY    = 0x01,	// Without CAT_GPU: copied from the software framebuffer in the middle of a pass.
- CAT_FILLED    = 0x02	// Without CAT_GPU: filled in by the output pass.
+ CAT_FILLED    = 0x02,	// Without CAT_GPU: filled in by the output pass.
+
+ // Not a category: set on the GPU's pixels(above the 8 bits of category) where a mesh, or its hole, is to be mixed by
+ // the VDP2 renderer("ss.vdp1.mesh_blend"); passed on to it in the output copies.
+ CAT_MESHAREA  = 0x100
 };
 
 static struct
@@ -311,6 +315,15 @@ static bool FillGaps = false;
 
 // At scale above 1, opaque sprites and polygons are drawn as triangles instead of line by line; see TriVertexShaderSrc.
 static bool Triangles = false;
+
+// At scale above 1, mesh primitives are shown half-transparent instead of as a checkerboard: mixed in the framebuffer
+// where the pixel and what's under it are both RGB, otherwise marked for the VDP2 renderer to mix; see the line
+// fragment shader, and HWR_DisplayRows().
+static bool MeshBlend = false;
+
+// Words per row of the output copies: 352 * Scale pixels, and with MeshBlend the bitmap of pixels the VDP2 renderer is
+// to mix as a mesh(one bit each).
+static unsigned PresentRowWords = 352;
 volatile int HWR_DumpRequest = 0;
 
 //
@@ -1131,8 +1144,10 @@ uint32 HWR_DisplaySeq(void)
  return DispSeq;
 }
 
-const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* scale, size_t* pitch)
+const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* scale, size_t* pitch, size_t* mask_offs)
 {
+ *mask_offs = 0;
+
  if(!seq || line >= (unsigned)FBH)
   return nullptr;
 
@@ -1158,9 +1173,10 @@ const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* s
   return nullptr;
 
  *scale = Scale;
- *pitch = (size_t)352 * Scale;
+ *pitch = PresentRowWords;
+ *mask_offs = MeshBlend ? (size_t)352 * Scale : 0;
 
- return &PresentBuf[slot][(size_t)line * Scale * 352 * Scale];
+ return &PresentBuf[slot][(size_t)line * Scale * PresentRowWords];
 }
 
 void HWR_PassEnd(const bool aborted)
@@ -1526,6 +1542,7 @@ uniform usampler2D uBg;
 uniform usampler2D uCLUT;
 uniform int uScale;
 uniform int uEpoch;
+uniform int uMeshBlend;
 flat in ivec4 vP;
 flat in ivec4 vL;
 flat in ivec4 vL2;
@@ -1632,7 +1649,10 @@ void main()
    discard;
  }
 
- if((mode & 0x100) != 0 && (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0)
+ bool hole = (mode & 0x100) != 0 && (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0;
+ bool mblend = uMeshBlend != 0 && (mode & 0x8100) == 0x100;	// See the end.
+
+ if(hole && !mblend)
   discard;
  //
  // Texel; see TexFetch().
@@ -1773,7 +1793,37 @@ void main()
   }
  }
 
- oOut = uvec4(uint(pix & 0xFFFF), uint(vP.w), uint(vSerial & 0xFFFF), uint(uEpoch));
+ int cat = vP.w;
+ //
+ // "ss.vdp1.mesh_blend": instead of drawing every other original pixel, every pixel is drawn as the average of what the
+ // mesh would leave there(the pixel as drawn, or what was under it).  uBg holds the framebuffer as it was before the
+ // primitive, so pixels drawn more than once aren't mixed again.  Mixed pixels aren't marked as mesh, so the output
+ // pass fills gaps next to them as usual.
+ //
+ // Only RGB colors can be mixed here.  Otherwise(palette colors, or nothing under the mesh but the VDP2's layers) the
+ // mesh is drawn as usual, and its pixels and its holes(written back unchanged) are marked(CAT_MESHAREA) for the VDP2
+ // renderer to mix: each original pixel with the one beside it, which is the other half of the mesh.
+ //
+ if(mblend)
+ {
+  uvec4 bgt = texelFetch(uBg, f, 0);
+  int bg = int(bgt.r);
+
+  if((pix & 0x8000) != 0 && (bg & 0x8000) != 0)
+  {
+   pix = ((pix + bg) - ((pix ^ bg) & 0x8421)) >> 1;
+   cat &= ~0x20;
+  }
+  else if(hole)
+  {
+   oOut = uvec4(bgt.r, bgt.g | 0x100u, bgt.b, bgt.a);
+   return;
+  }
+  else
+   cat |= 0x100;
+ }
+
+ oOut = uvec4(uint(pix & 0xFFFF), uint(cat), uint(vSerial & 0xFFFF), uint(uEpoch));
 }
 )";
 
@@ -2261,6 +2311,7 @@ static const char* const FillFragmentShaderSrc = R"(#version 330 core
 uniform usampler2D uFB;
 uniform int uScale;
 uniform int uFill;
+uniform int uMask;
 uniform int uEpoch;
 #ifdef PACKED
 // Output copy for display: two words per texel, read back as bytes(GL_BGRA order), which drivers handle fastest.
@@ -2274,9 +2325,10 @@ const int MAX_SCALE = 8;	// Largest "ss.vdp1.scale".
 // 0 for a pixel not drawn by the GPU since the framebuffer's epoch began, else 1 + the number of the primitive that
 // drew it last(primitives are numbered in drawing order).
 //
-uint key(ivec2 p, ivec2 sz, out bool mesh)
+uint key(ivec2 p, ivec2 sz, out bool mesh, out bool marea)
 {
  mesh = false;
+ marea = false;
 
  if(p.x < 0 || p.y < 0 || p.x >= sz.x || p.y >= sz.y)
   return 0u;
@@ -2287,6 +2339,7 @@ uint key(ivec2 p, ivec2 sz, out bool mesh)
   return 0u;
 
  mesh = (t.g & 0x20u) != 0u;
+ marea = (t.g & 0x100u) != 0u;
 
  return t.b + 1u;
 }
@@ -2304,6 +2357,9 @@ uint key(ivec2 p, ivec2 sz, out bool mesh)
 // hole beside a mesh primitive's pixel looks like a gap between two primitives, but the mesh primitive never draws
 // there.  So in a hole(odd original pixel), runs bounded by a pixel of a mesh primitive aren't filled.
 //
+// Nor is anything filled from a pixel marked for the VDP2 renderer to mix as a mesh(CAT_MESHAREA): the copy wouldn't
+// be marked(see MeshArea()), and would show the mesh's color as is.
+//
 uvec4 OutPix(ivec2 f)
 {
  uvec4 c = texelFetch(uFB, f, 0);
@@ -2311,8 +2367,8 @@ uvec4 OutPix(ivec2 f)
  if(uFill != 0)
  {
   ivec2 sz = textureSize(uFB, 0);
-  bool mf;
-  uint kf = key(f, sz, mf);
+  bool mf, af;
+  uint kf = key(f, sz, mf, af);
   bool hole = (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0;
   ivec2 src = f;
   uint best_min = 0u;
@@ -2323,7 +2379,7 @@ uvec4 OutPix(ivec2 f)
   {
    ivec2 d = (axis == 0) ? ivec2(1, 0) : ivec2(0, 1);
    uint kl[MAX_SCALE], kr[MAX_SCALE], ml[MAX_SCALE], mr[MAX_SCALE];	// Keys at distance i, and the largest key strictly between there and f(f included).
-   bool hl[MAX_SCALE], hr[MAX_SCALE];	// Key at distance i is a mesh primitive's, and f is in a hole.
+   bool hl[MAX_SCALE], hr[MAX_SCALE];	// Key at distance i is a mesh primitive's, and f is in a hole(or on the left, to be mixed by VDP2).
    uint mL = kf;
    uint mR = kf;
 
@@ -2338,11 +2394,11 @@ uvec4 OutPix(ivec2 f)
 
     if(i < uScale)
     {
-     bool m;
+     bool m, ma;
 
-     kl[i] = key(f - d * i, sz, m);
-     hl[i] = hole && m;
-     kr[i] = key(f + d * i, sz, m);
+     kl[i] = key(f - d * i, sz, m, ma);
+     hl[i] = (hole && m) || ma;
+     kr[i] = key(f + d * i, sz, m, ma);
      hr[i] = hole && m;
      mL = max(mL, kl[i]);
      mR = max(mR, kr[i]);
@@ -2382,12 +2438,51 @@ uvec4 OutPix(ivec2 f)
  return c;
 }
 
+#ifdef PACKED
+//
+// "ss.vdp1.mesh_blend": each row of the output copy is followed by a bitmap of the pixels to be mixed as a mesh by the
+// VDP2 renderer(CAT_MESHAREA), 16 pixels per word, starting with the lowest bit.  The bits are those of the pixels as
+// drawn, not as filled in by OutPix(): working that out costs as much as the rest of the output pass, and gaps are
+// next to never filled inside a mesh(a mesh primitive's own pixels have no gaps, and runs in its holes that border
+// its pixels aren't filled).
+//
+const int MASK_X = 176 * uScale;	// First texel of the bitmap.
+
+bool MeshArea(ivec2 f)
+{
+ return (texelFetch(uFB, f, 0).g & 0x100u) != 0u;
+}
+
+uint MaskWord(int y, int n)
+{
+ uint r = 0u;
+
+ for(int b = 0; b < 16; b++)
+ {
+  if(MeshArea(ivec2(n * 16 + b, y)))
+   r |= 1u << b;
+ }
+
+ return r;
+}
+#endif
+
 void main()
 {
  ivec2 p = ivec2(gl_FragCoord.xy);
 #ifdef PACKED
- uint w0 = OutPix(ivec2(p.x * 2 + 0, p.y)).r;
- uint w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;
+ uint w0, w1;
+
+ if(uMask != 0 && p.x >= MASK_X)
+ {
+  w0 = MaskWord(p.y, (p.x - MASK_X) * 2 + 0);
+  w1 = MaskWord(p.y, (p.x - MASK_X) * 2 + 1);
+ }
+ else
+ {
+  w0 = OutPix(ivec2(p.x * 2 + 0, p.y)).r;
+  w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;
+ }
 
  // Memory order of GL_BGRA: B, G, R, A = low and high byte of w0, low and high byte of w1.
  oPacked = vec4(float(w1 & 0xFFu), float(w0 >> 8), float(w0 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);
@@ -2500,7 +2595,7 @@ static bool RT_InitGL(void)
  glBindFramebuffer(HGL_FRAMEBUFFER, GLOutFBO);
  glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLOutTex, 0);
 
- GLPackTex = MakeTexture(TU_OUTPUT, HGL_RGBA8, 352 * Scale / 2, FBH * Scale, HGL_BGRA);
+ GLPackTex = MakeTexture(TU_OUTPUT, HGL_RGBA8, PresentRowWords / 2, FBH * Scale, HGL_BGRA);
  glGenFramebuffers(1, &GLPackFBO);
  glBindFramebuffer(HGL_FRAMEBUFFER, GLPackFBO);
  glFramebufferTexture2D(HGL_FRAMEBUFFER, HGL_COLOR_ATTACHMENT0, HGL_TEXTURE_2D, GLPackTex, 0);
@@ -2549,6 +2644,7 @@ static bool RT_InitGL(void)
 
    subst("uniform int uScale;", "const int uScale = " + std::to_string(Scale) + ";");
    subst("uniform int uFill;", std::string("const int uFill = ") + ((FillGaps && Scale > 1) ? "1" : "0") + ";");
+   subst("uniform int uMask;", std::string("const int uMask = ") + (MeshBlend ? "1" : "0") + ";");
    subst("const int MAX_SCALE = 8;", "const int MAX_SCALE = " + std::to_string(std::max<unsigned>(2, Scale)) + ";");
 
    if(!(GLFillProg = RT_MakeProgram(FillVertexShaderSrc, fs.c_str())))
@@ -2578,6 +2674,7 @@ static bool RT_InitGL(void)
   glUniform1i(glGetUniformLocation(GLProg, "uBg"), TU_BG);
   glUniform1i(glGetUniformLocation(GLProg, "uCLUT"), TU_CLUT);
   glUniform1i(glGetUniformLocation(GLProg, "uScale"), Scale);
+  glUniform1i(glGetUniformLocation(GLProg, "uMeshBlend"), MeshBlend);
   GLSerialBaseLoc = glGetUniformLocation(GLProg, "uSerialBase");
   GLEpochLoc = glGetUniformLocation(GLProg, "uEpoch");
   FBEpoch[0] = FBEpoch[1] = 1;
@@ -2793,6 +2890,7 @@ struct RPrim
  int32 scx, scy;				// As stored, 13 bits.
  int32 ux0, uy0, ux1, uy1;			// As stored, 13 bits.
  bool eos;
+ bool mblend;	// Mesh drawn half-transparent("ss.vdp1.mesh_blend"): reads one copy of the framebuffer, made before the primitive.
  uint8 cat;
 };
 
@@ -3215,7 +3313,7 @@ static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex*
  const uint32 h = cmd[0x5] & 0xFF;
  const int32 S = Scale;
 
- if(pr.cat & CAT_RMW)
+ if((pr.cat & CAT_RMW) || pr.mblend)
  {
   PassTriRejects[0]++;
   return false;
@@ -3422,7 +3520,7 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
   if(textured)
    line_tex_base = tex_base + big_t.PreStep();
 
-  if(pr.cat & CAT_RMW)
+  if((pr.cat & CAT_RMW) && !pr.mblend)
    RT_RMWLine(lp[0], lp[1]);
 
   RT_AddLine(pr, lp[0], lp[1], true, textured, line_tex_base, !iter);
@@ -3492,7 +3590,7 @@ static void RT_AddLines(const RPrim& pr, const uint16* r)
      lp[i].y = ymaj ? maj : mnr;
     }
 
-    if(pr.cat & CAT_RMW)
+    if((pr.cat & CAT_RMW) && !pr.mblend)
      RT_RMWLine(lp[0], lp[1]);
 
     RT_AddLine(pr, lp[0], lp[1], false, false, 0, true);
@@ -3500,7 +3598,7 @@ static void RT_AddLines(const RPrim& pr, const uint16* r)
    continue;
   }
 
-  if(pr.cat & CAT_RMW)
+  if((pr.cat & CAT_RMW) && !pr.mblend)
    RT_RMWLine(lp[0], lp[1]);
 
   RT_AddLine(pr, lp[0], lp[1], false, false, 0, true);
@@ -3528,6 +3626,7 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
  const bool msb_on = (bool)(pr.mode & 0x8000);
  const bool rmw = msb_on || (pr.mode & 0x1);
 
+ pr.mblend = MeshBlend && (pr.mode & 0x8100) == 0x100;
  pr.cat = CAT_GPU | type;
 
  if((pr.mode & 0x8004) == 0x4)
@@ -3560,7 +3659,7 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
   memcpy(CurCLUT, &r[PR_CLUT], sizeof(CurCLUT));
   CurCLUTRow = -1;
  }
- if(rmw)
+ if(rmw || pr.mblend)
  {
   int32 v[4][2];
   const unsigned n = ComputeVerts(cmd, (int16)r[PR_LX], (int16)r[PR_LY], v);
@@ -3581,6 +3680,10 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
   RMW.y0 = (y0 - 1) * (int32)Scale;
   RMW.x1 = (x1 + 2) * (int32)Scale - 1;
   RMW.y1 = (y1 + 2) * (int32)Scale - 1;
+
+  // A mesh drawn half-transparent reads the framebuffer as it was before the primitive, for all of its lines.
+  if(pr.mblend)
+   RT_CopyBg(RMW.x0, RMW.y0, RMW.x1, RMW.y1);
  }
 
  if(type >= 0x5)
@@ -3936,7 +4039,7 @@ static void RT_SetTarget(const unsigned which, const bool new_epoch)
 static void RT_Present(const unsigned which, const uint32 seq)
 {
  const unsigned slot = seq & 1;
- const unsigned w = 352 * Scale / 2;	// Texels per row of the packed output.
+ const unsigned w = PresentRowWords / 2;	// Texels per row of the packed output.
  unsigned lines_done = 0;
 
  try
@@ -3949,7 +4052,7 @@ static void RT_Present(const unsigned which, const uint32 seq)
    PresentWaitUS.fetch_add(Time::MonoUS() - t0, std::memory_order_relaxed);
   }
 
-  PresentBuf[slot].resize((size_t)352 * Scale * FBH * Scale);
+  PresentBuf[slot].resize((size_t)PresentRowWords * FBH * Scale);
   PresentBufSeq[slot] = seq;
 
   glActiveTexture(HGL_TEXTURE0 + TU_SCRATCH);
@@ -3962,7 +4065,7 @@ static void RT_Present(const unsigned which, const uint32 seq)
   // In bands of lines, each read back through its own buffer, so the VDP2 renderer can get going on the first lines
   // while the rest are still being worked on.
   //
-  const size_t band_bytes = (size_t)PresentBandLines * Scale * 352 * Scale * sizeof(uint16);
+  const size_t band_bytes = (size_t)PresentBandLines * Scale * PresentRowWords * sizeof(uint16);
   bool use_pbo = true;
 
   for(unsigned i = 0; i < PresentBands; i++)
@@ -4010,7 +4113,7 @@ static void RT_Present(const unsigned which, const uint32 seq)
 
   for(unsigned i = 0; i < PresentBands; i++)
   {
-   uint8* const dest = (uint8*)&PresentBuf[slot][(size_t)i * PresentBandLines * Scale * 352 * Scale];
+   uint8* const dest = (uint8*)&PresentBuf[slot][(size_t)i * PresentBandLines * Scale * PresentRowWords];
    bool done = false;
 
    if(use_pbo)
@@ -4283,7 +4386,7 @@ static int RThreadEntry(void* data)
 //
 //
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles)
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend)
 {
  HWR_Active = false;
 
@@ -4318,6 +4421,8 @@ void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gap
   FillGaps = fill_gaps;
 
   Triangles = (Scale > 1) && triangles;
+  MeshBlend = (Scale > 1) && mesh_blend;
+  PresentRowWords = 352 * Scale + (MeshBlend ? 352 * Scale / 16 : 0);
   HWR_DumpRequest = 0;
 
   LastEndValid[0] = LastEndValid[1] = false;

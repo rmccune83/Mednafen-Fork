@@ -707,3 +707,74 @@ Now the output pass reads the mesh bit of each pixel's category (`CAT_MESH`, alr
 
 - Sonic R race save state, frame 120, `opengl` scale 4, gap filling on, triangles off: the shadow under Sonic is identical, block for block, to the same frame with gap filling off (no black in hole pixels), and the dark smears along the shoes are gone. Gap filling still changes 918 pixels in that frame (1,201 before); the 283 no longer changed were all in mesh holes.
 - Stills only, one game; not looked at with triangles on, nor in other games' mesh shadows.
+
+---
+
+## Enhancement: mesh drawn half-transparent (`ss.vdp1.mesh_blend`)
+
+New setting `ss.vdp1.mesh_blend` (default off; only with `opengl` at scale 2 and above, where the GPU picture is displayed). Games use the VDP1's mesh mode (bit 8 of the command's mode word: only every other pixel is drawn, in a checkerboard) for shadows and see-through effects; on a CRT over composite the checkerboard blurs into a half-transparent look, at 4x on a sharp display it doesn't. The mesh bit makes these primitives exact to find; nothing has to be guessed from the picture.
+
+With the setting on, a mesh primitive (without MSB on) is drawn at every pixel, as the average of the two values the mesh would leave there: the pixel as the VDP1 would draw it (Gouraud and the color calculation mode applied), and what was under it. That's only possible where both are RGB words (MSB set). Where the pixel is a palette code, or what's under it isn't RGB (nothing drawn there by the VDP1, so a VDP2 layer shows through, or a palette pixel), the checkerboard is kept for that pixel (later mixed by the VDP2 renderer instead; see the next section).
+
+How it's drawn:
+
+- The framebuffer under the primitive's bounding box is copied once before it, and every line of the primitive reads that copy. The VDP1 draws some pixels more than once within a primitive (the extra pixel at each step, lines packed closer than a pixel), and at 4x the overlaps differ from 1x; reading one copy makes each pixel's result the same however often it's drawn, so there are no darker lines where lines overlap.
+- Mesh primitives go to the line method (the triangle path turns them down, counted with the ones that read the framebuffer). The share of mesh primitives is small in the games tried.
+- Mixed pixels are stored without the mesh bit in their category, so gap filling treats them like any other pixel (see the mesh-shadow fix above).
+- 1x and the setting off are unchanged.
+
+### Results
+
+Same save states, frame 120, scale 4, gap filling on:
+
+- Sonic R race: the shadow under Sonic is an even darkening of the track, with triangles on and off. It's the only mesh primitive in the frame (8,428 enlarged pixels changed, all under Sonic). The shadow's outline has steps one texel wide, as in the software picture: it's a textured sprite.
+- Burning Rangers training room: the shadows under the characters are mixed (8,546 pixels changed).
+- Zen Nihon Pro Wres match: the wrestlers' shadows keep the checkerboard. The ring mat under them appears to be a VDP2 layer, so there's no VDP1 pixel to mix with (2,816 pixels changed, where the shadows overlap VDP1 pixels).
+- Off, the Sonic R frame is identical to the build before the change.
+- 1x comparison, zero mismatched pixels: Sonic R 3,592 passes, Burning Rangers 3,599.
+
+### Not done
+
+- Mesh over VDP2 layers: done in the next section.
+- Stills only; not played. Not tried in other games.
+
+---
+
+## Enhancement: mesh mixed by the VDP2 renderer where the VDP1 can't (`ss.vdp1.mesh_blend`, continued)
+
+Zen Nihon Pro Wres' shadows kept the checkerboard. The VDP1 framebuffer under one of them, from the software renderer at the same frame: the shadow is palette words (`0x2401` to `0x240E`), and its holes are either 0 (nothing drawn; the ring mat is a VDP2 layer) or other palette words (`0x15xx`). Palette codes can't be averaged in the VDP1 framebuffer; their colors are only known once the VDP2 looks them up. So these meshes are now mixed by the VDP2 renderer, as part of the same setting.
+
+What the VDP2 renderer needs for such a pixel is two sprite words: the mesh's and what's under it. Only one is in the framebuffer, but a mesh supplies the other one original pixel away: next to a pixel of the mesh is a hole, and next to a hole a pixel of the mesh. So:
+
+- GPU, line shader: where a mesh primitive can't be mixed in the framebuffer, it's drawn as a mesh as before, but its pixels are marked (`CAT_MESHAREA`, bit 8 of the category channel, above the 8 bits of category), and so are its holes: they're written back unchanged from the copy of the framebuffer made before the primitive, with only the mark added (primitive number and epoch kept, so gap filling sees them as before).
+- GPU, output copy: with the setting on, each row of the packed output copy is followed by a bitmap of the marked pixels, one bit per pixel (352 x scale / 16 words; 6.25% more to read back). `HWR_DisplayRows()` gives its position.
+- VDP2 renderer, enlarged mix: after a row is mixed as before, each marked pixel whose sprite word differs from the word one original pixel (scale words) to its right (or else to its left), that one also marked, is mixed again: both words, each with this pixel's own entries in the other layers' line buffers, in pairs; the output is the average of the two results (per 8-bit component). Results are kept per 1x pixel and pair of words for the following rows, like the existing cache. The shortcut for rows equal to the row above also compares the bitmap.
+- Gap filling: never copies from a marked pixel (the copy wouldn't be marked, and would show the mesh's color as is).
+
+The bitmap is made from the marks of the pixels as drawn, not as gap filling leaves them. Working that out (whether a filled pixel was filled from a marked one) made the output pass about 4 ms slower in the wrestling game, as much as the rest of it; with the rule above, gaps are next to never filled inside a mesh.
+
+### Results
+
+Same save states, frame 120, scale 4, gap filling and triangles on:
+
+- Zen Nihon Pro Wres match: the shadows under the wrestlers are an even darkening of the ring mat. A few short dashes remain along the bottom edge of a shadow, where a partly covered original pixel has no marked neighbour beside it; the unmixed picture has the same dashes as part of the checkerboard.
+- Sonic R and Burning Rangers: identical to the previous section's frames (their meshes are mixed in the framebuffer, RGB over RGB).
+- Setting off: all three frames identical to the build before.
+- 1x comparison, zero mismatched pixels: Sonic R 3,592 passes, Burning Rangers 3,599.
+
+Speed, scale 4, gap filling and triangles on, 600-frame intervals, Intel UHD laptop:
+
+| Game | Setting | Output copy | Frame rate |
+|---|---|---|---|
+| Zen Nihon Pro Wres, match | off | 7.2 to 7.3 ms | 40.7, 41.5 |
+| Zen Nihon Pro Wres, match | on | 7.5 to 7.6 ms | 39.1, 39.8 |
+| Sonic R, race (triangles off) | off | 6.7 ms | 59.8 |
+| Sonic R, race (triangles off) | on | 6.7 ms | 59.8 |
+
+The wrestling game is limited by its VDP2 thread, which now waits about 1 ms longer per frame (the output copy is ready later, and the mixing of mesh pixels).
+
+### Not done
+
+- Marked pixels with no marked neighbour beside them, left or right (partly covered pixels at a mesh's edges) keep the mesh's look. The rows above and below could be used too, but the next line's rows may not have been read back yet.
+- Overlapping meshes mixed in the framebuffer (RGB over RGB) darken twice, where the VDP1 would draw the second over the first at the same pixels.
+- Stills only; not played. No other games.
