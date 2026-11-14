@@ -26,7 +26,7 @@ namespace MDFN_IEN_SS
 {
 
 void VDP2REND_Init(const bool IsPAL, const uint64 affinity) MDFN_COLD;
-void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend) MDFN_COLD;
+void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale) MDFN_COLD;
 void VDP2REND_Kill(void) MDFN_COLD;
 void VDP2REND_GetGunXTranslation(const bool clock28m, float* scale, float* offs);
 void VDP2REND_StartFrame(EmulateSpecStruct* espec, const bool clock28m, const int SurfInterlaceField);
@@ -49,6 +49,7 @@ struct VDP2Rend_LIB
  } rv[2];
  bool vdp1_hires8;
  bool win_ymet[2];
+ uint32 vdp1_wide_seq;	// Non-zero: see VDP1::HWR_DisplayRows().
  uint16 vdp1_line[352];
 };
 

@@ -30,6 +30,7 @@
 #include <mednafen/MThreading.h>
 #include "vdp2_common.h"
 #include "vdp2_render.h"
+#include "vdp1_hwr.h"
 
 #include <atomic>
 
@@ -43,6 +44,16 @@ static bool PAL;
 static bool CorrectAspect;
 static bool ShowHOverscan;
 static bool DoHBlend;
+//
+// More than 1 when the VDP1 hardware renderer's enlarged output is to be displayed: each line becomes OutScale rows of
+// OutScale times as many pixels.  Everything that follows from it is skipped when it's 1.
+//
+static unsigned OutScale = 1;
+enum : unsigned { OutScaleMax = 8 };
+static int64 WideT[5];	// Microseconds: all of DrawLine(), waiting for the enlarged sprite rows, widening, sprite + window, mixing.
+static uint64 WideLines[2];	// Lines drawn, lines drawn with enlarged sprite rows.
+static bool OutScaleSplit;	// Debugging aid(environment variable MDFN_SS_VDP2_SPLIT): left half of each line from the software renderer.
+static uint32 ScaleTmp[704 + 64];	// A line at its original size, on its way to being enlarged.
 static int LineVisFirst, LineVisLast;
 static uint32 NextOutLine;
 static bool Clock28M;
@@ -462,11 +473,11 @@ struct RotVars
 
 static struct
 {
- uint64 spr[704];
- uint64 rbg0[704];
+ uint64 spr[352 * OutScaleMax];
+ uint64 rbg0[352 * OutScaleMax];
  union
  {
-  uint64 nbg[4][8 + 704 + 8];
+  uint64 nbg[4][8 + 352 * OutScaleMax + 8];
   struct
   {
    uint8 dummy[sizeof(nbg) / 2];
@@ -480,7 +491,7 @@ static struct
    uint32 rotcoeff[352];
   };
  };
- alignas(16) uint8 lc[704];
+ alignas(16) uint8 lc[352 * OutScaleMax];
 } LB;
 
 // ColorOffsEn, etc. ?...hmm, discrepancy with ColorCalcEn and LineColorEn...
@@ -1264,6 +1275,79 @@ static void GetWinRotAB(void)
    for(; MDFN_LIKELY(x < WinPieces[piece]); x++)
     LB.rotabsel[x] = cwv[(LB.spr[x] >> PIX_SWBIT_SHIFT) & 1];
   }
+ }
+}
+
+//
+// ApplyWin() for a line buffer that holds n entries for each original pixel.
+//
+static void ApplyWinWide(const unsigned wlayer, uint64* buf, const unsigned n)
+{
+ unsigned x = 0;
+
+ for(unsigned piece = 0; piece < WinPieces.size(); piece++)
+ {
+  bool xmet[2];
+
+  xmet[0] = ((x >= Window[0].CurXStart) & (x <= Window[0].CurXEnd));
+  xmet[1] = ((x >= Window[1].CurXStart) & (x <= Window[1].CurXEnd));
+  //
+  bool cwv[2];
+  bool cc_cwv[2];
+
+  GetCWV(WinControl[wlayer], xmet, cwv);
+  GetCWV(WinControl[WINLAYER_CC], xmet, cc_cwv);
+
+  const unsigned wx_bound = WinPieces[piece] * n;
+  unsigned wx = x * n;
+
+  if(!((cwv[0] ^ cwv[1]) | (cc_cwv[0] ^ cc_cwv[1])))
+  {
+   if(cwv[0])
+   {
+    for(; MDFN_LIKELY(wx < wx_bound); wx++)
+     buf[wx] &= ~(uint64)0xFFFFFFFF;
+   }
+   else if(cc_cwv[0])
+   {
+    for(; MDFN_LIKELY(wx < wx_bound); wx++)
+     buf[wx] &= ~(uint64)(1U << PIX_CCE_SHIFT);
+   }
+  }
+  else
+  {
+   uint64 masks[2];
+
+   for(unsigned i = 0; i < 2; i++)
+   {
+    uint64 m = ~(uint64)0;
+
+    if(cwv[i])
+     m = ~(uint64)0xFFFFFFFF;
+
+    if(cc_cwv[i])
+     m &= ~(uint64)(1U << PIX_CCE_SHIFT);
+
+    masks[i] = m;
+   }
+
+   for(; MDFN_LIKELY(wx < wx_bound); wx++)
+    buf[wx] &= masks[(LB.spr[wx] >> PIX_SWBIT_SHIFT) & 1];
+  }
+
+  x = std::max<unsigned>(x, WinPieces[piece]);
+ }
+}
+
+template<typename T>
+static INLINE void WidenArray(T* const a, const unsigned w, const unsigned n)
+{
+ for(unsigned i = w; i--;)
+ {
+  const T v = a[i];
+
+  for(unsigned k = 0; k < n; k++)
+   a[i * n + k] = v;
  }
 }
 
@@ -2704,13 +2788,21 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
  uint32 back_rgb24;
  uint32 border_ncf;
 
- target = espec->surface->pixels + out_line * espec->surface->pitchinpix;
- espec->LineWidths[out_line] = tvdw;
+ const unsigned os = OutScale;
+ int32 lw_tmp;
+ int32& out_lw = MDFN_UNLIKELY(os > 1) ? lw_tmp : espec->LineWidths[out_line];
+ int32 tadj_used = 0;
+ bool wide_done = false;
+
+ target = MDFN_UNLIKELY(os > 1) ? ScaleTmp : (espec->surface->pixels + out_line * espec->surface->pitchinpix);
+ out_lw = tvdw;
 
  if(!ShowHOverscan)
  {
   const int32 ntdw = tvdw * 1024 / 1056;
-  const int32 tadj = std::max<int32>(0, espec->DisplayRect.x - ((tvdw - ntdw) >> 1));
+  const int32 tadj = std::max<int32>(0, (int32)(espec->DisplayRect.x / os) - ((tvdw - ntdw) >> 1));
+
+  tadj_used = tadj;
 
   //if(out_line == 100)
   // printf("tvdw=%d, ntdw=%d, tadj=%d --- tvdw+tadj=%d\n", tvdw, ntdw, tadj, tvdw + tadj);
@@ -2718,7 +2810,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
   assert((tvdw + tadj) <= 704);
 
   target += tadj;
-  espec->LineWidths[out_line] = ntdw;
+  out_lw = ntdw;
  }
 
  //
@@ -3148,6 +3240,57 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
 
    MixIt[rbgdualen][special][CCRTMD][CCMD](target + tvxo, vdp2_line, w, back_rgb24, blursrc);
    ReorderRGB(target + tvxo, w, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
+   //
+   // Enlarged sprite layer from the VDP1 hardware renderer: mix the line again, once for each output row, with the
+   // other layers enlarged to match.  (The sprite window's effect on the other layers stays as worked out above, from
+   // the software renderer's line.)
+   //
+   if(MDFN_UNLIKELY(os > 1) && !(HRes & 0x6) && special != MIXIT_SPECIAL_GRAD && (UserLayerEnableMask & (1U << 6)) && LIB[vdp2_line].vdp1_wide_seq)
+   {
+    unsigned ws = 0;
+    size_t wpitch = 0;
+    int64 wt0 = Time::MonoUS();
+    const uint16* const wrows = VDP1::HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch);
+    int64 wt1 = Time::MonoUS();
+
+    WideT[1] += wt1 - wt0;
+
+    if(wrows && ws == os && (w * os) <= (352 * OutScaleMax))
+    {
+     const unsigned ww = w * os;
+
+     WidenArray(LB.rbg0, w, os);
+     WidenArray(LB.lc, w, os);
+     for(unsigned n = 0; n < 4; n++)
+      WidenArray(LB.nbg[n] + 8, w, os);
+
+     wt0 = Time::MonoUS();
+     WideT[2] += wt0 - wt1;
+
+     for(unsigned r = 0; r < os; r++)
+     {
+      uint32* const wt = espec->surface->pixels + ((size_t)out_line * os + r) * espec->surface->pitchinpix + (size_t)(tadj_used + tvxo) * os;
+
+      // Same sprite data as the row above gives the same pixels.
+      if(r && !memcmp(wrows + r * wpitch, wrows + (r - 1) * wpitch, ww * sizeof(uint16)))
+      {
+       memcpy(wt, wt - espec->surface->pitchinpix, ww * sizeof(uint32));
+       continue;
+      }
+
+      wt0 = Time::MonoUS();
+      DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](wrows + r * wpitch, false, ww);
+      ApplyWinWide(WINLAYER_SPRITE, LB.spr, os);
+      wt1 = Time::MonoUS();
+      MixIt[rbgdualen][special][CCRTMD][CCMD](wt, vdp2_line, ww, back_rgb24, blursrc);
+      ReorderRGB(wt, ww, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
+      WideT[3] += wt1 - wt0;
+      WideT[4] += Time::MonoUS() - wt1;
+     }
+     wide_done = true;
+     WideLines[1]++;
+    }
+   }
   }
 
   //
@@ -3170,7 +3313,38 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
  //
  //
  //
- if(DoHBlend)
+ if(MDFN_UNLIKELY(os > 1))
+ {
+  //
+  // Enlarge the line(or just what's to the sides of the part that's been done already).  No horizontal blend here.
+  //
+  const int32 dx0 = espec->DisplayRect.x / os;
+  const int32 dx1 = std::min<int32>(704, dx0 + out_lw);
+  const int32 skip0 = wide_done ? (tadj_used + tvxo + (OutScaleSplit ? (int32)(w >> 1) : 0)) : dx1;
+  const int32 skip1 = wide_done ? (tadj_used + tvxo + (int32)w) : dx1;
+
+  for(unsigned r = 0; r < os; r++)
+  {
+   const size_t row = (size_t)out_line * os + r;
+   uint32* const d = espec->surface->pixels + row * espec->surface->pitchinpix;
+
+   for(int32 x = dx0; x < dx1; x++)
+   {
+    if(x >= skip0 && x < skip1)
+    {
+     x = skip1 - 1;
+     continue;
+    }
+
+    const uint32 v = ScaleTmp[x];
+
+    for(unsigned k = 0; k < os; k++)
+     d[(size_t)x * os + k] = v;
+   }
+   espec->LineWidths[row] = out_lw * os;
+  }
+ }
+ else if(DoHBlend)
  {
   espec->LineWidths[out_line] = ApplyHBlend(espec->surface->pixels + out_line * espec->surface->pitchinpix + espec->DisplayRect.x, espec->LineWidths[out_line]);
 
@@ -3272,7 +3446,16 @@ static int RThreadEntry(void* data)
 
    case COMMAND_DRAW_LINE:
 	//for(unsigned i = 0; i < 2; i++)
-	DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
+	if(MDFN_UNLIKELY(OutScale > 1))
+	{
+	 const int64 dt0 = Time::MonoUS();
+
+	 DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
+	 WideT[0] += Time::MonoUS() - dt0;
+	 WideLines[0]++;
+	}
+	else
+	 DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
 	//
 	DrawCounter.fetch_sub(1, std::memory_order_release);
 	break;
@@ -3341,8 +3524,10 @@ void VDP2REND_GetGunXTranslation(const bool clock28m, float* scale, float* offs)
  }
 }
 
-void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend)
+void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale)
 {
+ OutScale = std::min<unsigned>(OutScaleMax, std::max<unsigned>(1, out_scale));
+ OutScaleSplit = (getenv("MDFN_SS_VDP2_SPLIT") != nullptr);
  CorrectAspect = caspect;
  ShowHOverscan = show_h_overscan;
  DoHBlend = dohblend;
@@ -3372,6 +3557,12 @@ void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, c
  gi->mouse_offs_x = (float)(ShowHOverscan? 0 : 651) / 2;
  gi->mouse_scale_y = gi->nominal_height;
  gi->mouse_offs_y = LineVisFirst;
+
+ if(OutScale > 1)
+ {
+  gi->fb_width *= OutScale;
+  gi->fb_height *= OutScale;
+ }
  //
  //
  //
@@ -3385,12 +3576,26 @@ void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, c
  }
 }
 
+// Timing of the enlarged output; the numbers are read without synchronization, which is good enough for what they're for.
+static void WideReport(void)
+{
+ if(OutScale > 1 && WideLines[0])
+ {
+  const double fr = WideLines[0] / 240.0;
+
+  MDFN_printf("[VDP2] output scale %u: %llu lines, %llu with enlarged sprite rows; per 240 lines: all %.2f ms, of which waiting for rows %.2f ms, widening %.2f ms, sprite data and window %.2f ms, mixing %.2f ms\n", OutScale,
+	(unsigned long long)WideLines[0], (unsigned long long)WideLines[1], WideT[0] / 1000.0 / fr, WideT[1] / 1000.0 / fr, WideT[2] / 1000.0 / fr, WideT[3] / 1000.0 / fr, WideT[4] / 1000.0 / fr);
+ }
+}
+
 void VDP2REND_Kill(void)
 {
  if(RThread != NULL)
  {
   WWQ(COMMAND_EXIT);
   MThreading::Thread_Wait(RThread, NULL);
+
+  WideReport();
  }
 
  if(WakeupSem != NULL)
@@ -3420,10 +3625,28 @@ void VDP2REND_StartFrame(EmulateSpecStruct* espec_arg, const bool clock28m, cons
  espec->DisplayRect.y = LineVisFirst << espec->InterlaceOn;
  espec->DisplayRect.w = 0;
  espec->DisplayRect.h = (LineVisLast + 1 - LineVisFirst) << espec->InterlaceOn;
+
+ if(MDFN_UNLIKELY(OutScale > 1))
+ {
+  espec->DisplayRect.x *= OutScale;
+  espec->DisplayRect.y *= OutScale;
+  espec->DisplayRect.h *= OutScale;
+ }
 }
 
 void VDP2REND_EndFrame(void)
 {
+ if(MDFN_UNLIKELY(OutScale > 1))
+ {
+  static unsigned frames;
+
+  if(++frames >= 600)
+  {
+   frames = 0;
+   WideReport();
+  }
+ }
+
  while(MDFN_UNLIKELY(DrawCounter.load(std::memory_order_acquire) != 0))
  {
   //fprintf(stderr, "SLEEEEP\n");
@@ -3443,9 +3666,14 @@ void VDP2REND_EndFrame(void)
    if(espec->InterlaceOn)
     out_line = (out_line << 1) | espec->InterlaceField;
 
-   target = espec->surface->pixels + out_line * espec->surface->pitchinpix;
-   target[0] = target[1] = target[2] = target[3] = espec->surface->MakeColor(0, 0, 0);
-   espec->LineWidths[out_line] = 4;
+   for(unsigned r = 0; r < OutScale; r++)
+   {
+    const size_t row = (size_t)out_line * OutScale + r;
+
+    target = espec->surface->pixels + row * espec->surface->pitchinpix;
+    target[0] = target[1] = target[2] = target[3] = espec->surface->MakeColor(0, 0, 0);
+    espec->LineWidths[row] = 4;
+   }
   } while(++NextOutLine < VisibleLines);
  }
 

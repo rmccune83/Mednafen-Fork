@@ -29,6 +29,7 @@
 #include <mednafen/general.h>
 #include <mednafen/FileStream.h>
 #include "vdp1.h"
+#include "vdp1_hwr.h"
 #include "vdp2.h"
 #include "scu.h"
 #include "smpc.h"
@@ -549,6 +550,7 @@ static INLINE int32 AddHCounter(const sscpu_timestamp_t event_timestamp, int32 c
     //printf("%d, 0x%08x(%f) 0x%08x(%f)\n", VCounter, RotParams[0].KAstAccum >> 10, (int32)RotParams[0].DKAst / 1024.0, RotParams[1].KAstAccum >> 10, (int32)RotParams[1].DKAst / 1024.0);
     //printf("DL: %d\n", VCounter);
     lib->vdp1_hires8 = VDP1::GetLine(VCounter, lib->vdp1_line, (HRes & 1) ? 352 : 320, (int32)RotParams[0].XstAccum >> 1, (int32)RotParams[0].YstAccum >> 1, (int32)RotParams[0].DX >> 1, (int32)RotParams[0].DY >> 1); // Always call, has side effects.
+    lib->vdp1_wide_seq = MDFN_UNLIKELY(VDP1::HWR_Active) ? VDP1::HWR_DisplaySeq() : 0;
     VDP2REND_DrawLine(InternalVB ? -1 : VCounter, CRTLineCounter, !Odd);
     CRTLineCounter++;
    }
@@ -899,14 +901,14 @@ void Init(const bool IsPAL, const uint64 affinity)
  VDP2REND_Init(IsPAL, affinity);
 }
 
-void SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend)
+void SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale)
 {
  if(PAL)
   gi->fps = 65536 * 256 * (1734687500.0 / 61 / 4 / 455 / ((313 + 312.5) / 2.0));
  else
   gi->fps = 65536 * 256 * (1746818181.8 / 61 / 4 / 455 / ((263 + 262.5) / 2.0));
 
- VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend);
+ VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend, out_scale);
 }
 
 void Kill(void)

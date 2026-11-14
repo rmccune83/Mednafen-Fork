@@ -335,3 +335,22 @@ Three calls were added to `src/ss/vdp1.cpp` in M2, each behind `if(MDFN_UNLIKELY
 ### Testing aids
 
 `MDFN_SS_VDP1_HWR_DUMP` (debug dumps of mismatching passes) and `MDFN_SS_VDP1_HWR_FORCEMODES` (forces write modes onto a game's commands; alters emulated state, for testing only).
+
+## 13. M3 and M4 implementation status
+
+A first version of both exists; the milestone log has the details and the measurements.
+
+### How it differs from the plan in sections 5 and 7
+
+- **Nx drawing is the VDP1's own line rule on coordinates multiplied by N**, not a geometric rasteriser. It reuses the code verified at 1x. Rectangles with horizontal and vertical sides are stretched to cover whole blocks; lines are drawn N thick.
+- **The framebuffer lifecycle is not mirrored event by event.** Instead, the software framebuffer is compared with a copy taken when the last GPU pass into it ended. Equal means the GPU's enlarged framebuffer is current; anything else re-seeds it from the software framebuffer. One hook was added (`HWR_FrameStart`), none for erase.
+- **VDP2 mixing was not rewritten.** Each line is drawn as before; where enlarged sprite rows exist, the other layers' line buffers are widened and the existing sprite decode and `MixIt` run once per output row.
+- **Settings:** `ss.vdp1.scale` and `ss.vdp1.fill_gaps`.
+
+### Gaps at higher resolution
+
+Primitives whose edges only meet after rounding to whole pixels (T-junctions) leave single-pixel gaps at Nx with any method that uses the game's vertices. An optional output pass fills never-drawn pixels enclosed within less than one original pixel. It runs on the output copy only.
+
+### Cost
+
+On the one GPU tried, at 4x, the VDP2 thread's software mix costs about as much per frame as the GPU drawing. A geometric VDP1 renderer would not change that half.

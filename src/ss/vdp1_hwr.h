@@ -43,7 +43,12 @@ MDFN_HIDE extern bool HWR_Active;
 
 // Call from the thread that loads the game, after VDP1::Init().  If the hardware renderer can't be brought up,
 // a warning is issued and HWR_Active stays false.
-void HWR_Init(const unsigned renderer) MDFN_COLD;
+//
+// scale: 1 to only compare against the software renderer.  More than 1 to draw that many times larger in each
+// direction and make the result available for display(see HWR_DisplaySeq()); no comparison is made then.
+// fill_gaps: see the output pass in vdp1_hwr.cpp; only has an effect when scale is more than 1.
+//
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps) MDFN_COLD;
 void HWR_Kill(void) MDFN_COLD;
 
 // Discards any capture in progress(reset, save state load).
@@ -70,6 +75,25 @@ void HWR_FBCRWrite(void);
 
 // The CPU has written to VRAM; word_addr is the index into VRAM[].
 void HWR_VRAMWrite(const uint32 word_addr);
+
+// Vertical blanking has ended, and the framebuffers have been swapped if they were going to be.
+void HWR_FrameStart(void);
+
+//
+// For the emulation thread, any time during the frame that HWR_FrameStart() began: non-zero if an enlarged copy of the
+// displayed framebuffer is going to be available for this frame.  Zero whenever the enlarged framebuffer can't be vouched
+// for(nothing drawn by the GPU, CPU writes, rotated or 8bpp framebuffer, ...), in which case the software renderer's
+// framebuffer is what there is to show.
+//
+uint32 HWR_DisplaySeq(void);
+
+//
+// For the thread that draws the display: waits for the copy that HWR_DisplaySeq() promised, and returns a pointer to the
+// rows that correspond to line 'line' of the original framebuffer: *scale rows of 352 * *scale words each, *pitch
+// words apart.  Returns a null pointer if the copy couldn't be made.  The pointer stays good until the frame after the
+// next one has begun.
+//
+const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* scale, size_t* pitch);
 
 }
 

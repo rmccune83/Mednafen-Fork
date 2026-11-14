@@ -17,8 +17,8 @@ Standing requirements:
 | M0 | Investigation and design | Done |
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Other platforms and GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
-| M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | Not started |
-| M4 | Nx output through VDP2 | Not started |
+| M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
+| M4 | Nx output through VDP2 | First version on Windows (`ss.vdp1.scale`): displayed at 4x in three games; savestates identical to the software renderer's. Frame rate not measured; several display modes fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 
@@ -321,14 +321,26 @@ What changes at scale N:
 - Uploads from the software framebuffer (pass start, software copies) are enlarged with nearest neighbour.
 - VRAM writes and FBCR changes made during a sprite are applied at the scaled line that corresponds to the software renderer's line number.
 
-`HWR_DumpRequest` (set from a debugger) makes the next pass write the scaled framebuffer words, the software framebuffer, the line instances and the line number of each pixel to the dump directory. The images below were made from those, coloured outside the emulator with a copy of VDP2 colour RAM (sprite layer only, no VDP2 layers, priorities or colour calculation).
+`HWR_DumpRequest` (set from a debugger) makes the next pass write the scaled framebuffer words, the software framebuffer, the line instances, the line number of each pixel, and the command words of each primitive to the dump directory. The images below were made from those, coloured outside the emulator with a copy of VDP2 colour RAM (sprite layer only, no VDP2 layers, priorities or colour calculation).
 
 ### What it looks like at 4x
 
 - Burning Rangers and Sonic R: polygon and distorted-sprite edges are smooth, textures are sampled more finely (nearest neighbour, so texels show as blocks of varying shape), Gouraud shading has more steps. Half-transparent panels in Burning Rangers come out the same as at 1x. Nothing was seen that is plainly wrong in the three frames looked at per game.
 - Leynos 2 (2D): sprites look the same as the software output enlarged, with no gaps.
 - Lines and polylines are one framebuffer pixel thick, so a quarter as thick as at 1x. Leynos 2's radar frame shows this. They would need to be drawn N lines thick.
-- Sonic R has rows of single-pixel holes between some neighbouring ground polygons: about 7 isolated holes in one frame, a dotted seam of about 40 in another. In the one case examined, the lines on the two sides belonged to different primitives whose edges were not the same segment. Whether these are edges that only overlapped by luck at 1x, or an error in the scaled setup, has not been established. Burning Rangers showed none.
+- Sonic R has single-pixel holes between some neighbouring polygons: 2 to 22 per frame in eight frames sampled, sometimes as a dotted seam. See "The Sonic R holes" below. Burning Rangers showed none.
+
+### The Sonic R holes
+
+The dump was extended with the command words of every primitive, and each never-drawn pixel that has drawn pixels on all four sides was traced to the primitives around it (eight frames, 76 holes):
+
+- None was inside a single primitive. The scaled sweep does not leave holes in what it draws.
+- Six had two primitives that share an edge among their neighbours. In the two of those that were looked at, a third primitive that shares no edge with either was also next to the hole.
+- The other 70 were between primitives that share one vertex or none.
+
+The dotted seam is a T-junction in the game's own geometry. Two ground quads share the vertex (313,148). One has an edge from there to (375,179); the other has an edge from there to (352,167). The second end point lies on the first edge only after rounding (the edge passes x = 352 at y = 167.5). At 1x the two edges are never more than half a pixel apart and the lines of both quads cover the same pixels. At 4x the same half pixel is two framebuffer pixels, and a pixel is left over every other row.
+
+So these are a property of drawing this game's vertices at a higher resolution, not an error in the scaled setup, and a geometric renderer given the same vertices would have the same gaps. If they are to be hidden, it has to be by something added on purpose, such as filling never-drawn pixels that are enclosed by drawn ones; that would not be the VDP1's behaviour, and has not been tried.
 
 ### Cost at 4x
 
@@ -346,10 +358,131 @@ A dropped pass means the render thread had not finished the two before it. So th
 
 - Correctness at N > 1 has only been judged by eye on a few frames. Only N = 4 was run.
 - High-speed shrink, end codes, user clip and framebuffer-reading distorted primitives at N > 1 were not looked at specifically.
-- The cause of the Sonic R holes.
 
 ### Next
 
-1. Find the cause of the Sonic R holes.
-2. Decide whether this is the basis of M4. For: it reuses the verified rules and looked right in three games. Against: thin lines, the cost, and the holes if they turn out to be inherent.
-3. If yes: thick lines, then M3 (keeping a scaled framebuffer across passes instead of reloading it from the software one) and the path to the display.
+1. Decide whether this is the basis of M4. For: it reuses the verified rules, looked right in three games, and leaves no holes of its own. Against: thin lines and the cost.
+2. If yes: thick lines, then M3 (keeping a scaled framebuffer across passes instead of reloading it from the software one) and the path to the display.
+
+---
+
+## M3 and M4, first version: enlarged framebuffers kept across passes and shown through VDP2
+
+Follows from the scaled-coordinate experiment above, which is now the basis of the enlarged output. The environment variables `MDFN_SS_VDP1_HWR_SCALE` and `MDFN_SS_VDP1_HWR_FILL` are gone; two settings replace them.
+
+### What the user sees
+
+- `ss.vdp1.scale` (1 to 8, default 1). Only has an effect with `ss.vdp1.renderer opengl`. At 1 nothing is displayed differently and the GPU output is compared against the software renderer, as before. At 2 and above the picture is that many times larger in each direction, with the VDP1 layer drawn by the GPU wherever that can be vouched for, and no comparison is made.
+- `ss.vdp1.fill_gaps` (default off). See "Gap filling".
+- With `ss.vdp1.renderer software`, both are ignored and the output is the size it always was.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/vdp1_hwr.cpp`, `.h` | Settings instead of environment variables; one enlarged framebuffer per VDP1 framebuffer; "keep or upload" decision per pass; output pass with optional gap filling; output copies for display (`HWR_FrameStart`, `HWR_DisplaySeq`, `HWR_DisplayRows`); thick lines; uploads enlarged by the GPU; narrower line quads; timing statistics. |
+| `src/ss/vdp1.cpp` | One more guarded hook: `HWR_FrameStart()` at the end of vertical blanking, after the swap. |
+| `src/ss/vdp2.cpp`, `.h` | Records `HWR_DisplaySeq()` with each line's data for the render thread (guarded by `HWR_Active`); passes the output scale on. |
+| `src/ss/vdp2_render.cpp`, `.h` | Output scale: larger surface, each line enlarged into N rows; lines with enlarged sprite data are mixed once per output row. Line buffers are larger (352 x 8 entries). Everything else is behind `OutScale > 1`. |
+| `src/ss/ss.cpp` | The two settings; passes them to `HWR_Init()` and the output scale to `VDP2::SetGetVideoParams()`. |
+
+### How it works
+
+**Keeping the enlarged framebuffer (M3).** The emulation thread keeps a copy of each software framebuffer as it was when the last pass into it ended and was handed to the render thread. When the next pass into that framebuffer begins, the software framebuffer is compared with the copy. If they are equal, the GPU's enlarged framebuffer is still current and the pass draws on top of it. If not (erase, CPU writes, save state load, a pass that was aborted or not handed over), the software framebuffer is uploaded and enlarged, as every pass did before. The comparison is 256 KB per pass and replaces a hook for each way the framebuffer can change. It is also used at scale 1, so the comparison against the software renderer now covers passes that build on earlier ones.
+
+**Deciding what can be displayed.** At the end of vertical blanking (`HWR_FrameStart`), the displayed software framebuffer is compared with the same copy. If equal, and the framebuffer is not rotated or 8bpp, the render thread is asked for an output copy and the frame gets a sequence number; otherwise the frame is shown from the software framebuffer, enlarged. Erase happens on the displayed framebuffer line by line after each line has been read, so a frame that is being erased while displayed still qualifies, and the erased framebuffer no longer does afterwards.
+
+**Output copy.** The render thread runs the output pass (copy, plus gap filling if enabled) into a single-channel texture and reads back 352N by 256N words into one of two buffers. The VDP2 render thread waits for the sequence number it was given with the line.
+
+**VDP2 (M4).** A line is first drawn exactly as before, into a temporary row. If enlarged sprite rows exist for it, the line buffers of the other layers are widened N times, and for each of the N output rows the sprite line buffer is rebuilt from the enlarged row by the existing `T_DrawSpriteData`, the window is applied (`ApplyWinWide`), and the existing `MixIt` runs at N times the width. So priority, colour calculation, colour offset, shadow and windows are the VDP2 renderer's own code, per output pixel. Otherwise the temporary row is enlarged as it is.
+
+**Blocking.** At scale above 1 the emulation thread waits for room in the render thread's queue instead of dropping the pass (for at most 2 seconds). At scale 1 passes are still dropped.
+
+### Thick lines
+
+Lines and polylines are drawn as N lines side by side, extended at both ends, so a line covers the blocks its original pixels became. A horizontal or vertical line covers exactly what the software line covers, enlarged.
+
+### Gap filling
+
+Optional (`ss.vdp1.fill_gaps`), in the output pass only:
+
+- A pixel qualifies if nothing drew it since its framebuffer last became the draw framebuffer, and pixels that were drawn since then lie on both sides of it, horizontally or vertically, with fewer than N pixels between them. It takes the value of the left (or upper) of the two.
+- "Since it last became the draw framebuffer" is tracked with an epoch number stored with each pixel. Without it, games that do not erase leave old pixels in the gaps and nothing would count as undrawn; that was seen in Sonic R.
+- The enlarged framebuffer itself is not changed, so later half-transparent or shadow primitives do not see filled pixels.
+- It does nothing at scale 1, and cannot affect the emulated system.
+- What it can get wrong: a gap narrower than one original pixel is filled even where the software renderer leaves a gap of a whole pixel there. That can only happen where the enlarged edges of two primitives come closer than their original ones, which the scaled rule allows by up to a pixel. Not seen; not searched for.
+
+In three Sonic R frames at 4x: 582 to 1,048 pixels filled per frame, isolated holes 22, 7 and 6 before and 0 after, and no pixel changed that had been drawn.
+
+### Would a separate geometric renderer be faster?
+
+Yes for the GPU's share, but that share is not what limits the frame rate here. Measured on the Intel UHD at 4x, per frame or pass:
+
+| | Sonic R | Burning Rangers | Leynos 2 |
+|---|---|---|---|
+| VDP1 render thread, building lines | 0.7 ms | 3.2 ms | 1.2 ms |
+| VDP1 render thread, waiting for the GPU | 5.5 ms | 13.6 ms | 6.5 ms |
+| VDP2 thread, whole frame | 17.1 ms | 15.4 ms | 11.7 ms |
+| of which mixing | 8.3 ms | 8.8 ms | 2.5 ms |
+| of which waiting for the output copy | 3.3 ms | 1.6 ms | 4.6 ms |
+
+A geometric renderer would cut the two VDP1 rows, by a factor I estimate at 3 to 10 on the GPU row (one or two triangles per primitive instead of hundreds of thin quads, no discarded fragments). The VDP2 rows would be unchanged, and they are as large. What was done to the line method instead: the per-pass upload of the enlarged framebuffer (13 ms at 4x) was replaced by a GPU blit (0.5 ms), and the line quads were narrowed from about 6 to about 4 pixels, which was re-verified at 1x on all five games.
+
+Wall-clock under the gdb harness (not a frame rate measurement): Sonic R, 6,100 frames, 164 s at 4x; Zen Nihon Pro Wres, 4,000 frames, 87 s at 1x and 294 s at 4x before the fixes to the wait loops and the row shortcut (not re-timed after).
+
+### Results
+
+1x comparison on the final code (narrower quads, kept framebuffers, epochs), all with zero mismatched pixels: Zen Nihon Pro Wres 11,397 passes, Leynos 2 13,189, Choro Q Park 7,199, Sonic R 3,599, Burning Rangers 4,199. The same five runs after the narrower quads alone also had zero.
+
+Identity checks on the build with M3 and M4 (Zen Nihon Pro Wres, states and frames at frames 3,000, 6,500 and 9,000; this also ran the 1x comparison with "keep" for 9,000 frames):
+
+| Check | Result |
+|---|---|
+| Savestates, unmodified tree against modified tree with `software` | Identical at all three frames |
+| Savestates, `software` against `opengl` at scale 1 | Identical at all three frames |
+| Savestates, `software` against `opengl` at scale 4 with gap filling | Identical at all three frames |
+| Displayed frames, unmodified against `software`, and `software` against `opengl` at scale 1 | Identical at all three frames |
+| Cross-mode savestate loads, `software` and `opengl` at scale 1, both directions | State and frame identical to the straight-through run |
+| Cross-mode savestate loads, `software` and `opengl` at scale 4, both directions | States identical. Frame of `software` after loading a scale-4 state identical to the straight-through `software` run. |
+| Displayed frame at scale 4 after loading a `software` state, against straight-through scale 4 | Different at the one frame compared. That build still had the wait-loop fault below, which makes some lines fall back to the software framebuffer at random; not repeated after the fix. |
+
+Displayed frames at 4x were looked at in Sonic R (race, paused), Burning Rangers (training room) and Leynos 2 (first mission): VDP2 layers, half-transparent panels, mesh shadows, 2D sprites and lines are as in the software picture, with smooth polygon edges. A split view (`MDFN_SS_VDP2_SPLIT`, left half of each line from the software renderer) was used to tell real content from faults.
+
+### Findings
+
+- Extended colour calculation is on in Sonic R, and none of VDP2's special mixing modes other than gradation depends on neighbouring pixels, so only gradation is excluded from the enlarged mix (those lines are shown from the software framebuffer).
+- The two wait loops (queue room, output copy) first counted wakeups instead of time. The semaphores accumulate posts, so the loops could give up at once. That showed as a few "dropped" passes at scale 4 and can make lines fall back at random. Fixed to use deadlines; dropped passes went to 0.
+- Without `-ss.smpc.autortc 0` the test runs are not repeatable (the same frame number shows different game time), which is why the identity harness sets it.
+
+### Known limitations
+
+- A pass during which the CPU writes to the framebuffer, or that is aborted, is not handed to the GPU; that framebuffer is shown from the software renderer until a pass into it completes. The roadmap's finer handling (CPU writes as uploads) is not done.
+- A partial erase makes the whole framebuffer upload again, losing the enlarged contents of the part that was not erased.
+- Rotated and 8bpp framebuffers, VDP2's 704-wide modes and the gradation mode are shown from the software framebuffer, enlarged.
+- The sprite window's effect on the other layers, and the choice of rotation parameters by sprite window, stay at the original resolution.
+- Horizontal blend (`ss.h_blend`) is not applied at scale above 1.
+- Anything else that draws into the output surface using original coordinates (light gun crosshairs) has not been adapted.
+- The full VRAM snapshot is still sent with every pass.
+- The VDP2 mix at scale N costs about N squared times the original. A row is only skipped when its sprite data equals the row above.
+
+### Not yet verified
+
+- Any GPU or driver other than the one Intel UHD; any platform other than Windows.
+- Frame rate outside the debugger.
+- Scales other than 4.
+- Interlaced display modes, PAL, and games that change VDP2 resolution mid-game, at scale above 1.
+- Whether the frontend's filters, shaders and recorders cope with the larger surface.
+- Shadow in a real game (see the M2 follow-up).
+
+### Testing aids
+
+- `MDFN_SS_VDP2_SPLIT=1`: left half of each line from the software renderer.
+- Statistics printed every 600 passes or frames: render thread time per pass, output copies made, VDP2 thread time per frame at scale above 1.
+- `HWR_DumpRequest` and `MDFN_SS_VDP1_HWR_DUMP` as before; the dump now also has the output-pass result when gap filling is on.
+
+### Next
+
+1. Measure real frame rate, and decide from that whether the VDP2 mix needs work (skipping blocks that are uniform, or mixing on the GPU, which was M6).
+2. CPU framebuffer writes and aborted passes as uploads instead of losing the pass.
+3. A second GPU and a second platform.
+4. Light gun crosshairs and horizontal blend at scale above 1.

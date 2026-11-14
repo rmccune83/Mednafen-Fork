@@ -1043,6 +1043,9 @@ void SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_status, 
    }
 
    FBManualPending = false;
+
+   if(MDFN_UNLIKELY(HWR_Active))
+    HWR_FrameStart();
   }
  }
  vbcdpending |= old_vb_status ^ vb_status;
