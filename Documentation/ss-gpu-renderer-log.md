@@ -21,6 +21,7 @@ Standing requirements:
 | M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons drawn as triangles (`ss.vdp1.triangles`, default on), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
+| L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT): exact match against the software VDP1 in the BIOS intro and CD player, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
 
 ---
 
@@ -778,3 +779,77 @@ The wrestling game is limited by its VDP2 thread, which now waits about 1 ms lon
 - Marked pixels with no marked neighbour beside them, left or right (partly covered pixels at a mesh's edges) keep the mesh's look. The rows above and below could be used too, but the next line's rows may not have been read back yet.
 - Overlapping meshes mixed in the framebuffer (RGB over RGB) darken twice, where the VDP1 would draw the second over the first at the same pixels.
 - Stills only; not played. No other games.
+
+---
+
+## L1: libretro port, first step: the renderer in beetle-saturn-libretro at 1x
+
+**Date:** 2026-12-03
+**Status:** done on Windows (MSYS2 MINGW64, GCC 16.2.0, AMD Radeon RX 9070 XT, driver 25.10.36.251110), in `C:\Code\beetle-saturn-libretro`. The GPU framebuffer matches the software one exactly in every compared pass, and savestates and displayed frames are identical to the unmodified core. Enlarged output (VDP2), the deinterlacer changes and the Linux build are later steps.
+
+Goal of the port: the fork's renderer in the libretro core, to run in Batocera v44 on x86_64 PCs. Decisions (user): upstream quality, so that tree's `AGENTS.md` applies (C89 for new files, no locks or sleeps, nothing allocated during play, a test with every change, Linux and MinGW builds); Linux builds in WSL2; Windows RetroArch first.
+
+### What the libretro tree is
+
+Not the stock beetle-saturn: the Saturn core has been converted to C (`vdp1.c`, `vdp2_render.c`, `ss.c`), with SH-2/SCU/SCSP JITs and lock-free threading (`retro_atomic`, eventcounts). `vdp1.c` is a close translation of the fork's base `vdp1.cpp` (same `DoDrawing` coroutine on `__COUNTER__` labels), so the hooks go where they went. `vdp2_render.c` is about 60% larger than the fork's base and restructured, so the VDP2 part of M4 is a merge by hand. It also has features of its own that touch this work: a software "improved mesh transparency" (mesh pixels to a side buffer, `MeshFB`), an alternate framebuffer for the other double-interlace field (`AltFB`), its own deinterlacers, and a zero-copy frame lend path.
+
+### Changes (all in beetle-saturn-libretro)
+
+| File | Change |
+|---|---|
+| `mednafen/ss/vdp1_hwr.c`, `.h` (new) | The renderer, translated to C89 from `vdp1_hwr.cpp`. Exported as `VDP1_HWR_*`. |
+| `mednafen/ss/vdp1_glctx.c`, `.h` (new) | Offscreen OpenGL 3.3 core context of the core's own: WGL on a hidden window on Windows; EGL on the surfaceless platform, else the device platform, else the default display, on Linux. Libraries loaded at run time (nothing linked). Replaces `MDFND_OSGL_*`. |
+| `mednafen/ss/shaders/*.glsl` (new), `mednafen/ss/vdp1_hwr_shaders.h` (generated), `tools/gen_vdp1_hwr_shaders.py` (new) | The six shaders, unchanged, as files; the header holds them as arrays of one string literal per line (C89's literal length limit; whole lines can be replaced for the output pass's constants). |
+| `mednafen/ss/vdp1.c` | The same hooks as the fork's `vdp1.cpp`, each `if(MDFN_UNLIKELY(VDP1_HWR_Active))`. The C port has no "drawing interrupted" block in `StartDrawing()`, so the abort check is added there. |
+| `mednafen/ss/ss.c` | `VDP1_HWR_Init()` after `VDP1_Init()`, `VDP1_HWR_Kill()` before `VDP1_Kill()`; improved mesh forced off while the renderer is active. |
+| `libretro.c`, `libretro_core_options.h`, `libretro_settings.c`, `.h` | Core option `beetle_saturn_vdp1_renderer` (`software`/`opengl`), read at load. Scale, gap filling, triangles and mesh blend exist as settings (default 1/off/on/off) but have no options until the VDP2 part is ported. |
+| `Makefile`, `Makefile.common` | `HAVE_VDP1_HWR`: on by default for Linux and MinGW Windows when threading is on, off elsewhere (MSVC, mobile, consoles keep their builds). `-ldl` on Linux. |
+| `tools/headless_runner.c` | Windows: pins the core's `time()` imports (an import table patch) to the clock `faketime.c` gives, so runs are reproducible there too; `RUNNER_REALTIME=1` turns it off. |
+| `tools/vdp1_hwr_test.sh` (new) | The test; see Results. |
+
+### How the translation differs from the fork
+
+- **Hand-over.** The fork's mutex-protected queue of growable `std::vector` buffers became a ring of 32 slots of 1 MiB, allocated at load, with an acquire/release cursor each way and an eventcount to park on. A pass that outgrows a slot continues in the next one (the render thread already carried passes over pieces). A GPU primitive still being drawn moves along to the new slot with the VRAM and FBCR writes made during it, which must follow its record. The output copy request goes into the slot ahead of such a primitive.
+- **Waits.** No timeouts: the emulation thread waits for a free slot (scale above 1 only; at 1 the pass is dropped) and the VDP2 side waits for an output band, each on an eventcount, prepare / recheck / commit. The fork's 2 s and 1 s deadlines are gone; the render thread always answers.
+- **Statistics.** Printed by the render thread every 600 passes (it owns them); the emulation thread's counters (skipped, dropped, software copies by reason) travel in the end-of-pass record. Final statistics are printed after the thread is joined.
+- **Smaller.** At scale above 1 the end-of-pass record no longer carries the software framebuffer (only the comparison needs it). Output read-back buffers are allocated at start, not at first use.
+- **Left out:** the debugging dumps (`MDFN_SS_VDP1_HWR_DUMP`, `HWR_DumpRequest`) and the `MDFN_SS_PERF` timings of the emulation thread's hooks. `MDFN_SS_VDP1_HWR_FORCEMODES` is kept.
+
+### Findings
+
+- **The C port's VDP1 is the fork's VDP1** as far as the shaders can tell: zero mismatches with no shader change. With improved mesh off, its `PlotPixel` is the original's; `AltFB` is only written in double-interlace, which the GPU path leaves to the software framebuffer.
+- **Improved mesh would break the comparison** (mesh pixels go to `MeshFB` instead of the framebuffer), and at scale above 1 it overlaps `mesh_blend`. It is forced off while the renderer is active.
+- **Every VDP1 write in the C port goes through `VDP1_Write8_DB`/`VDP1_Write16_DB`** (checked: no direct DMA path into VRAM), so the VRAM mirror stays exact.
+- **First run on an AMD GPU.** No driver issue was seen; in particular not the Intel two-render-target ordering fault (the renderer still uses one target).
+- **Runs on Windows weren't reproducible**: the SMPC auto-RTC reads `time()`, and the tree's `faketime.so` is an `LD_PRELOAD` shim. With the import pinned, two runs of the unmodified core agree on every savestate and frame hash.
+- **No game images on this machine**, so the tests boot a generated audio CD: the BIOS intro (polygons, Gouraud polygons and distorted sprites, scaled sprites) and the CD player (half-transparent normal and scaled sprites, the clock).
+
+### Results
+
+`sh tools/vdp1_hwr_test.sh 3000` (MSYS2 MINGW64), all passing:
+
+| Check | Result |
+|---|---|
+| Savestate and frame hashes, `software` against `opengl` (every 500 frames and every frame) | Identical, 3,005 hashes |
+| `opengl` at 1x | 1,581 passes compared, 311,323 primitives (3.2 million lines), 0 mismatched pixels, 0 dropped |
+| `opengl` at 1x with `MDFN_SS_VDP1_HWR_FORCEMODES=1` | 0 mismatched pixels (1,154 passes in 3,000 frames; 2,325 passes and 489,099 primitives in a 6,000-frame run, every category including Gouraud polygons that read the framebuffer) |
+
+Also checked once by hand: savestate and frame hashes of the unmodified core (built from the tree's `HEAD` in a separate worktree) against the modified core with `software`: identical. The hooked files compile with `HAVE_VDP1_HWR` off. The new files compile without warnings with `-Wall -Wextra`, and with `-std=c89 -pedantic` apart from `long long`, which the tree uses throughout.
+
+The test fails when it should: with each line made one pixel longer (`IN_X1`), check 2 reported 200,732 mismatched pixels and check 3 380,353, and check 1 still passed (the GPU never touches emulated state).
+
+Unthrottled, the 3,000 frames take about 8 s with either renderer (370 to 380 fps); the render thread waits about 1.3 ms per pass for this GPU.
+
+### Not yet verified
+
+- Linux: not built; the EGL path has never run. MinGW cross-build from Linux not done.
+- RetroArch itself (only the tree's headless runner so far), and Batocera.
+- Any game. Scenes with 8bpp or rotated framebuffers, double-interlace, mid-sprite VRAM writes and high-speed shrink did not occur in the BIOS.
+- Fallback when OpenGL can't be had (no machine without it to hand); the path logs a warning and leaves the software renderer.
+
+### Next
+
+1. Linux build in WSL2 (and the MinGW cross-build there), the test on the EGL path.
+2. Run in RetroArch on Windows with games.
+3. VDP2 enlarged output (M4's VDP2 half) merged into `vdp2_render.c`; output geometry up to 704N x 576N; the frame lend path; then the scale, gap filling, triangles and mesh blend options.
+4. Deinterlacing per sub-row and the adaptive deinterlacer, in the libretro core's own deinterlacer.
