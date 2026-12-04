@@ -24,7 +24,7 @@ Standing requirements:
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
 | L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Not started: WSL2 had no distribution installed on 2026-12-04. |
 | L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
-| L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. |
+| L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. | Continued: VDP1 rows spread over double-density line pairs at scale above 1 (hairlines at moving edges gone), Adaptive deinterlacing a line's rows together; uncommitted.
 
 ---
 
@@ -978,7 +978,7 @@ Looked at: the CD player at 2x, Sonic R's race demo at 4x (smooth polygon edges,
 | `libretro.c` | `deint_reserve()`: reserves `MEDNAFEN_CORE_GEOMETRY_MAX_W x out_scale` by `MAX_H` for `deint` and the `deint_sub[]` in use (the rest freed); called after `alloc_surface()` at load (once `out_scale` is known), after `check_variables(false)` when options change, and with release at unload. Option value `adaptive`; `DEINT_ADAPTIVE` gives a full-height picture (`PrevInterlaced`). Not lent (like Weave and FastMAD, it shows the previous field). |
 | `libretro_core_options.h` | The value and its description. |
 | `tools/deinterlacer_test.c`, `.sh` | New test, no game or BIOS needed (below). |
-| `tools/headless_runner.c` | `RUNNER_DUMP` writes a row per `fwrite` (one pixel per call took over ten minutes for a 4x frame here). |
+| `tools/headless_runner.c` | `RUNNER_DUMP` writes a row per `fwrite` (one pixel per call took over ten minutes for a 4x frame here). `RUNNER_PRESS` takes a list of presses (`N:B[:L],...`). |
 
 ### How it differs from the fork
 
@@ -1017,9 +1017,22 @@ With games (headless runner, Zen Nihon Pro Wres featuring Virtua, interlaced 704
 
 Speed at 4x, unthrottled, 9,000 frames from power-on (5,555 of them interlaced 704 x 480, so 2816 x 1920): Weave 257 fps, Adaptive 244, FastMAD 203. `retro_run` p99: 9, 10 and 12 ms (millisecond resolution).
 
+### In a match (added the same day)
+
+The runner's `RUNNER_PRESS` now takes a list of presses, which gets Zen Nihon Pro Wres into a match with no person: `RUNNER_PRESS=3600:3,3900:3,4300:3,4800:3,6000:0,9100:3,9400:3,9700:0` (Start through the intro, title and 1P MODE, Saturn A on the first wrestler, Start and A through the entrances); frame 10,500 is mid-match, interlaced 704 x 480, both wrestlers moving. Frames compared there, close-ups of the moving wrestler:
+
+| | 1x (`software`) | 4x (`opengl`) |
+|---|---|---|
+| Weave | Heavy combing on everything moving | The same |
+| Adaptive | No combing, sharp edges | No combing, but thin horizontal hairlines (one row tall) at moving edges |
+| FastMAD | No combing, a little softer (it averages lines where it finds motion) | No combing, softer, the same kind of hairlines |
+| Bob (Offset) / Bob | No combing, half the vertical detail (blockier edges) | Clean and sharp: at 4x one field is already 960 rows of GPU-drawn detail |
+
+The hairlines at 4x come from the deinterlacing, not the renderer (Bob at 4x has none): each of a line's N rows is deinterlaced on its own, so at a moving edge the rows disagree about what moves and single rows keep the previous field's pixels; the motion is also widened by one enlarged pixel rather than one original pixel. The fork deinterlaces per sub-row the same way, so it should show the same. A fix would share the motion decision across a line's N rows and widen by N pixels, and in moving areas could use the current field's own rows instead of the previous field's (at scale N the field itself has N rows of detail per line).
+
 ### Not yet verified
 
-- Seen by a person: no moving interlaced picture was looked at (the runner presses nothing, and the attract mode's interlaced scenes are still). RetroArch with an interlaced game in play is where to look: Adaptive should show no combing on moving wrestlers and full detail on still parts.
+- Seen by a person in RetroArch: in particular whether Bob's line jitter on still VDP2 parts (score display, text) is noticeable at 4x, which is what Adaptive avoids.
 - Linux, the MinGW cross-build and Wine (`MINGW=1 sh tools/deinterlacer_test.sh`).
 - Speed on a weaker machine; Adaptive at 8x (130 MB).
 
@@ -1028,3 +1041,76 @@ Speed at 4x, unthrottled, 9,000 frames from power-on (5,555 of them interlaced 7
 1. Try L3 and L4 in RetroArch with games, at 2x to 4x, with Adaptive in an interlaced game.
 2. L2: Linux build in WSL2 once a distribution is installed (EGL path), MinGW cross-build, tests.
 3. L5: Batocera.
+
+---
+
+## L4, continued: enlarged interlaced output spread over line pairs, Adaptive at scale above 1
+
+**Date:** 2026-12-04
+**Status:** done on Windows (MSYS2 MINGW64, AMD Radeon RX 9070 XT), in `C:\Code\beetle-saturn-libretro` on top of `45aafcf` (L4, committed by the user), uncommitted. Fixes the hairlines at moving edges found in a Zen Nihon Pro Wres match at 4x (previous section's "In a match").
+
+### Cause
+
+Progressive at 4x showed the same hairlines as Adaptive and FastMAD, and it mixes no fields, so they weren't the deinterlacers' doing. In double-density interlace with a single-density VDP1 framebuffer (the only kind the GPU renderer draws: double-interlace framebuffers fall back to the software one), the VDP2 shows framebuffer line y in both lines of a pair: `VDP1_GetLine()` is called with the 240-line counter for both fields. `DrawLineWide()` put all N enlarged rows of framebuffer line y into the N rows of output line 2y + f, in both fields: each framebuffer line's detail squeezed into half its height and shown twice, so slanted edges got a sawtooth. Bob looked right by accident: it shows a field's line at twice its height, which is the pair.
+
+### What the user sees
+
+- At 2x and above in double-density interlaced games, polygons and sprites drawn by the GPU have smooth slanted edges with every deinterlacer except Weave on moving things (combing, as at 1x). Progressive and Off are as clean as Bob, with full detail in the VDP2 layers.
+- Adaptive at 2x and above: no combing and no steps; where things move the lines in between are interpolated (a little soft); still parts woven (full detail, nothing jumping between fields). 1x unchanged.
+- No new option.
+
+### Changes (all in beetle-saturn-libretro)
+
+| File | Change |
+|---|---|
+| `mednafen/ss/vdp2_deinterlace.h`, `vdp2.c`, `vdp2_render.c` | New mode value `VDP2_DEINT_BOB`: as `VDP2_DEINT_NORMAL`, but the frontend shows each field line at twice its height. `DrawLineWide()`: in a double-density interlaced frame, output line L's row r takes the framebuffer line's enlarged row ((L & 1) x N + r) / 2 (top half in the even line, bottom half in the odd one), except under `VDP2_DEINT_BOB`, which keeps rows 0 to N-1 in the field's line. With deinterlacing off (which shows the line in both lines of the pair) it draws the other line too, from its half, and `MirrorLineScaled()` skips that span. Row reuse compares a row's source with the previous row's (two output rows can now share one). |
+| `libretro.c` | `bob` and `bob_offset` set `VDP2_DEINT_BOB`. Adaptive at scale above 1 goes through `Deinterlacer_ProcessRows()` in `deint` alone (history of `out_scale` rows per line; the `deint_sub[]` freed for it); the other deinterlacers keep the per-sub-row views. |
+| `mednafen/video/Deinterlacer.c`, `.h` | `deint_adaptive(..., rows)`: a line's rows together. The change map is one per line (any row changed); motion is widened by N pixels (one original pixel, `ad_widen()`). At rows above 1, a change in either neighbouring line of the current field counts (at 1x both, as in the fork), and moving pixels are interpolated row by row between the last row of the line above and the first row of the line below, (r + 1) / (N + 1) of the way, in 256ths (`ad_lerp()`; SSE2 in 16-bit lanes, the same result). `Deinterlacer_ProcessRows()`; `Deinterlacer_Reserve()` takes the rows per line. At 1x the output is unchanged (a 1x frame of the match identical to `45aafcf`'s). |
+| `tools/deinterlacer_test.c` | `test_rows()` at 2, 3 and 4 rows per line (below). |
+| `tools/vdp1_hwr_test.sh` | Check 8, optional, with an interlaced game: `VDP1_HWR_INTERLACED_GAME` (and `_FRAME`, `_PRESS`; defaults for Zen Nihon Pro Wres mid-match). |
+
+Why Adaptive interpolates rather than taking the current field's line: with the rows spread, a line of the current field holds only its half of the framebuffer line's rows, so repeating it steps once per framebuffer line (tried: steps every 8 rows at 4x). Clamping the previous field, as at 1x, kept the old edge position wherever a neighbour pair straddled the edge (steps a line tall). The rows that would fill the gap exactly exist only if VDP2 draws the other line as well, which is what Progressive does.
+
+### Results
+
+`sh tools/deinterlacer_test.sh`: all passing, the SSE2 and plain C builds identical. New checks at 2, 3 and 4 rows per line: a still picture comes out whole; a moving bar leaves no trace of the previous field's bar and no hole, a line's rows agree on what moves, the background keeps every row; a bar in only the first row of each line moving still moves the whole line; the motion is widened by one original pixel and no more; a change in one neighbouring line moves the line between; no allocation in `ProcessRows`. Each fails on the broken code: a decision per row (plain C and SSE2), clamping at rows above 1, widening by one enlarged pixel, both-neighbours rule at rows above 1, interpolating from the wrong rows; the L4 mutations (no clamp, everything moving, no widening, an allocation, the FastMAD cap) still fail it.
+
+`sh tools/vdp1_hwr_test.sh 3000` with `VDP1_HWR_INTERLACED_GAME` (Zen Nihon Pro Wres): checks 1 to 7 pass as before; check 8: at 4x Progressive every line's rows come in identical pairs (297 lines with detail between the pairs), at 2x a line's two rows are the same, at 4x Bob 151 lines keep all their rows; every pixel mixed gives identical frames at 4x with deinterlacing off and with Progressive (10,500 frames each). Against the HW core of `45aafcf` check 8 fails: 301 lines at 4x and 294 at 2x with rows not in pairs.
+
+With the runner, Zen Nihon Pro Wres through a match (11,000 frames, `RUNNER_PRESS` as in the previous section):
+
+| Check | Result |
+|---|---|
+| Every pixel mixed against the normal mix: Weave, Progressive and Off at 2x; Weave and Off at 3x; Off, Progressive, Adaptive and Bob at 4x | Identical frames, all (8,927 interlaced frames at 2x and 3x, 10,324 at 4x) |
+| Savestates: `software` against 4x Adaptive and 4x Off | Identical (22 hashes) |
+| Stock build against the stock build of `45aafcf`: Weave, Bob, Bob (Offset), FastMAD, Adaptive | Identical frames and savestates |
+| `tools/check_lockfree.py` (stock build, separate worktree) | 17 checks, 0 failures |
+
+All four games against the HW core of `45aafcf` (10,000 frames of attract mode each; Zen Nihon 11,000 through the match), at 4x with Weave and at 3x with Adaptive, mesh blend and gap filling:
+
+| Game | Interlaced frames | Non-interlaced frames changed | Interlaced frames changed | Every pixel mixed (3x) | Savestates against `software` |
+|---|---|---|---|---|---|
+| Sonic R | 0 | 0 | - | Identical | Identical |
+| Choro Q Park | 0 | 0 | - | Identical | Identical |
+| Burning Rangers | 3,520 (title screen and attract) | 0 | 1,849 (4x Weave), 2,040 (3x Adaptive) | Identical | Identical |
+| Zen Nihon Pro Wres | 8,927 | 0 | 4,425, 4,764 | Identical | Identical |
+
+Burning Rangers is a second double-density interlaced game: its title screen (frames 6,891 to 9,641 of attract) has the rotating 3D logo drawn by the GPU. At 4x the old core showed the same hairlines on the letters' edges; with the change they are clean, with Weave and with Progressive. Its earlier interlaced stretch (frames 983 to 1,751) has no GPU-drawn detail and is unchanged.
+
+Close-ups of the moving wrestler at 4x, frame 10,500: Progressive and Off as clean as Bob; Adaptive no combing, no steps, moving edges a little soft; FastMAD (still one deinterlacer per sub-row) better than before but with small steps and ghosting; Weave combs. The score display is identical with Adaptive and Progressive (woven: nothing moves there).
+
+Speed at 4x, unthrottled, 11,000 frames through the match: Weave 254 fps, Bob 235, Adaptive 205, Progressive 185 (VDP2 draws each line twice). (L4's 244 fps for Adaptive was 9,000 frames of attract mode with little motion.)
+
+L4's check "Adaptive at 2x and 4x equals software at 1x on the fade" no longer holds, by design: moving parts are interpolated above 1x and clamped at 1x.
+
+### Which deinterlacer, from what was seen
+
+- At 2x and above, for games like Zen Nihon Pro Wres (single-density VDP1 framebuffer): Progressive gives the cleanest picture (both lines drawn at the current time) at the most cost; Adaptive next (comb-free, still parts at full detail, moving edges soft); Bob is sharp and cheap but still VDP2 parts (text, score display) jump a line every frame.
+- At 1x: Adaptive.
+- Progressive's limits (upstream's design): with a double-interlace VDP1 framebuffer the other line's sprites come from the previous field's framebuffer, so moving sprites comb; the other field's VDP2 line is drawn from saved line state.
+
+### Not yet verified
+
+- Double-density interlaced games other than Zen Nihon Pro Wres and Burning Rangers' title screen; a double-interlace VDP1 game; PAL.
+- RetroArch by hand.
+- FastMAD could take the same per-line treatment (one deinterlacer for a line's rows); not done.
