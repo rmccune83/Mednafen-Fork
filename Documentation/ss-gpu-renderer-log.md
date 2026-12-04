@@ -24,6 +24,7 @@ Standing requirements:
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
 | L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Not started: WSL2 had no distribution installed on 2026-12-04. |
 | L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
+| L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. |
 
 ---
 
@@ -955,3 +956,75 @@ Looked at: the CD player at 2x, Sonic R's race demo at 4x (smooth polygon edges,
 2. L2: Linux build in WSL2 once a distribution is installed (EGL path), MinGW cross-build, tests.
 3. L4: the adaptive deinterlacer (`ef356d1`) as a new `Deinterlacer` type; FastMAD's cap at scale above 1.
 4. L5: Batocera.
+
+---
+
+## L4: libretro port: the adaptive deinterlacer, FastMAD at scale above 1
+
+**Date:** 2026-12-04
+**Status:** done on Windows (MSYS2 MINGW64, AMD Radeon RX 9070 XT), in `C:\Code\beetle-saturn-libretro`, uncommitted. The fork's adaptive deinterlacer is a new value of `beetle_saturn_deinterlacer`, "Adaptive"; FastMAD now works at every output scale; neither allocates during play. L2 (Linux) still waits for a WSL2 distribution.
+
+### What the user sees
+
+- Core option **Deinterlace Method**: new value **Adaptive** (`adaptive`), with the fork's description. The default stays Weave, as upstream (the fork's default is adaptive). It works at 1x and at every enlarged scale, in both cores (stock and HW).
+- FastMAD at enlarged scales: it used to give up (show weave, without saying so) once one sub-row's picture passed one million pixels. Each sub-row's deinterlacer sees rows the surface's full width (704 x N), so that was 3x for 576-line pictures and 4x for 480-line ones, whatever the game's own width. (L3 said "from 3x" for 704 x 480; 2112 x 480 is 1,013,760 pixels, just under the cap of 1,048,576.)
+- Memory, allocated when a game is loaded or the option is changed, only for the method chosen: Adaptive about 2 MB x N² (8 MB at 2x, 32 MB at 4x, 130 MB at 8x); FastMAD about 3.2 MB x N² (52 MB at 4x, 208 MB at 8x). Freed when the game is unloaded. If the allocation fails, the core logs a warning and shows interlaced pictures as by Weave (FastMAD) or Bob (Offset) (Adaptive).
+
+### Changes (all in beetle-saturn-libretro)
+
+| File | Change |
+|---|---|
+| `mednafen/video/Deinterlacer.c`, `.h` | `DEINT_ADAPTIVE`: `deint_adaptive()`, C89 translation of the fork's `Deinterlacer_Adaptive` (`src/video/Deinterlacer_Adaptive.cpp`), 32-bit pixels only (the only format this core has), SSE2 and plain C. State in the `Deinterlacer` struct (`Ad*`), two field banks swapped by index. New `Deinterlacer_Reserve(d, max_w, max_h)`: sizes the current type's history and frees the other's; `Process` allocates nothing and falls back when the picture is larger than reserved. FastMAD: buffers from `Reserve` (`mad_reserve()`), a geometry change only restarts its warmup (the banks are overwritten before they are read, so no clearing), `MAD_MAX_PIXELS` gone. `Deinterlacer_Init()` zeroes the struct. `MAD_HAVE_SSE2` defined as 0 without SSE2 (it was left undefined). |
+| `libretro.c` | `deint_reserve()`: reserves `MEDNAFEN_CORE_GEOMETRY_MAX_W x out_scale` by `MAX_H` for `deint` and the `deint_sub[]` in use (the rest freed); called after `alloc_surface()` at load (once `out_scale` is known), after `check_variables(false)` when options change, and with release at unload. Option value `adaptive`; `DEINT_ADAPTIVE` gives a full-height picture (`PrevInterlaced`). Not lent (like Weave and FastMAD, it shows the previous field). |
+| `libretro_core_options.h` | The value and its description. |
+| `tools/deinterlacer_test.c`, `.sh` | New test, no game or BIOS needed (below). |
+| `tools/headless_runner.c` | `RUNNER_DUMP` writes a row per `fwrite` (one pixel per call took over ten minutes for a 4x frame here). |
+
+### How it differs from the fork
+
+- **All four bytes clamped**, alpha included, in the plain C path as in SSE2. The fork's plain C path clamped only R, G and B, so its two paths could differ in the unused byte; here they give the same frames (the test checks it).
+- **Line widths** are read but not written: this tree's frontend reads only `LineWidths[0]`, and the other methods don't write them either.
+- **History reset** as in the fork (position, height, surface width or a repeated field parity), plus `Deinterlacer_ClearState()`. Nothing is cleared on a reset: the code never reads history it hasn't written since.
+- **Memory** reserved for the largest picture up front, instead of `std::vector::assign()` at each reset.
+- **Motion widening** is one pixel of the picture it works on, so at scale N one enlarged pixel, not one original pixel. At the edges of moving things the enlarged picture can differ from an enlargement of the 1x one (by design; not visible in the frames compared).
+
+### Results
+
+`sh tools/deinterlacer_test.sh` (new), all passing, a few seconds:
+
+| Check | Result |
+|---|---|
+| Adaptive, still picture with detail in every line, 352 x 480 and 5632 x 480 (one sub-row at 8x) | First field: lines in between from the line above (below for the top line of the second field); from the fourth field on, every line exactly the picture's (weave) |
+| Adaptive, white bar moving 12 pixels a field over a still background, 352 x 480 and 2112 x 480 | No line of the previous field's bar outside the current bar (no combing), no background inside it, every line of the background unchanged away from the bar |
+| Adaptive, a dot appearing on a still picture | The pixels beside it treated as moving, the pixels two away not |
+| Adaptive and FastMAD: 72 fields over six geometries (320, 352, 336 at x = 8, 704 x 448 at y = 16, 704 x 576), lines of other widths, a repeated field, a cleared state | No allocation in `Deinterlacer_Process` (`malloc`/`calloc` counted; `realloc` not compiled in) |
+| A picture larger than reserved | Adaptive: Bob (Offset); FastMAD: left as it is; no allocation |
+| FastMAD on one sub-row at 3x and 8x (2112 x 576, 5632 x 576) | Moving lines reconstructed |
+| SSE2 build against plain C build (`-U__SSE2__`) | Same hash over every frame of every check |
+
+The test fails on the broken code: with the old one-million-pixel cap put back, both FastMAD scale checks fail; with the clamp removed (weave), the combing, hole and widening checks fail; with an allocation in `Process`, both allocation checks fail; with every pixel treated as moving, the still-picture, background and "two away" checks fail; without the widening, the widening check fails.
+
+With games (headless runner, Zen Nihon Pro Wres featuring Virtua, interlaced 704 x 480):
+
+| Check | Result |
+|---|---|
+| Adaptive at 2x and at 4x against Adaptive in `software` at 1x, frame 14,500 (fade of the SEGA logo: everything changes, nothing GPU-drawn) | Every 2 x 2 and every 4 x 4 block equals the software pixel |
+| 4x, FastMAD switched to Adaptive at frame 8,800 (option change during play: FastMAD's history freed, Adaptive's allocated) | Frame 9,000 (2816 x 1920) identical to a run with Adaptive from the start; 247,840 pixels differ from FastMAD's |
+| Adaptive against Weave at 4x, frame 9,000 (still interlaced title) | Identical, as designed: nothing moves, so Adaptive weaves |
+| Stock build with these changes against the stock build of `f1ba5b4`: FastMAD, Weave and Bob (Offset), 15,000 frames each (8,597 interlaced) | Identical frames and savestates |
+| `tools/vdp1_hwr_test.sh 3000` (HW core) | All seven checks pass (1,581 and 1,161 passes, 0 mismatched pixels) |
+| `tools/check_lockfree.py` (stock build, separate worktree, `--zstd-library` from MSYS2) | All passed (17 checks, 0 failures) |
+
+Speed at 4x, unthrottled, 9,000 frames from power-on (5,555 of them interlaced 704 x 480, so 2816 x 1920): Weave 257 fps, Adaptive 244, FastMAD 203. `retro_run` p99: 9, 10 and 12 ms (millisecond resolution).
+
+### Not yet verified
+
+- Seen by a person: no moving interlaced picture was looked at (the runner presses nothing, and the attract mode's interlaced scenes are still). RetroArch with an interlaced game in play is where to look: Adaptive should show no combing on moving wrestlers and full detail on still parts.
+- Linux, the MinGW cross-build and Wine (`MINGW=1 sh tools/deinterlacer_test.sh`).
+- Speed on a weaker machine; Adaptive at 8x (130 MB).
+
+### Next
+
+1. Try L3 and L4 in RetroArch with games, at 2x to 4x, with Adaptive in an interlaced game.
+2. L2: Linux build in WSL2 once a distribution is installed (EGL path), MinGW cross-build, tests.
+3. L5: Batocera.

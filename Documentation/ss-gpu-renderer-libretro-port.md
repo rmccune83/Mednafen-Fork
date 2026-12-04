@@ -22,8 +22,8 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | What | Where |
 |---|---|
 | This fork (standalone Mednafen with the renderer) | `C:\Code\Mednafen-Fork`, branch `main`. Unmodified base: commit `5496284`. Renderer: `src/ss/vdp1_hwr.cpp`. |
-| libretro core | `C:\Code\beetle-saturn-libretro`, branch `master`. Base: `7126d65` (upstream). Committed by the user: `6cd3e9d` (L1, "Saturn vdp1 renderer ported"), `26887d5` (the "Beetle Saturn HW" rename). |
-| Uncommitted in the libretro tree (as of 2026-12-04) | L3: `libretro.c`, `libretro_core_options.h`, `mednafen/ss/smpc_iodevice.c`, `vdp1_hwr.c`, `vdp1_hwr.h`, `vdp2.c`, `vdp2_render.c`, `vdp2_render.h`, `tools/headless_runner.c`, `tools/vdp1_hwr_test.sh`. Commit them with the user's approval. |
+| libretro core | `C:\Code\beetle-saturn-libretro`, branch `master`. Base: `7126d65` (upstream). Committed by the user: `6cd3e9d` (L1, "Saturn vdp1 renderer ported"), `26887d5` (the "Beetle Saturn HW" rename), `f1ba5b4` (L3, "Port vdp2, set triangles to off by default"). |
+| Uncommitted in the libretro tree (as of 2026-12-04) | L4: `libretro.c`, `libretro_core_options.h`, `mednafen/video/Deinterlacer.c`, `mednafen/video/Deinterlacer.h`, `tools/headless_runner.c`, new `tools/deinterlacer_test.c` and `tools/deinterlacer_test.sh`. Commit them with the user's approval. |
 | Games | `C:\roms\saturn`: Sonic R (USA), Burning Rangers (USA), Choro Q Park (Japan), Zen Nihon Pro Wres featuring Virtua (Japan). |
 | BIOS | `C:\RetroArch-Win64\system` (`sega_101.bin`, `mpr-17933.bin`), also `firmware/` in this fork. |
 | RetroArch | `C:\RetroArch-Win64`. Beetle Saturn HW installed: `cores\mednafen_saturn_hw_libretro.dll`, `info\mednafen_saturn_hw_libretro.info`. |
@@ -42,9 +42,11 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | `mednafen/ss/vdp2_render.c` | Enlarged output (L3): `OutScale`, line buffers 704 x 8 wide under `HAVE_VDP1_HWR`, `DrawLineWide()` (the enlarged mix), `EnlargeLine()`, `MirrorLineScaled()`, row blanking in `EndFrame()`. All under `#ifdef HAVE_VDP1_HWR` and `OutScale > 1`. |
 | `mednafen/ss/vdp2_render.h`, `vdp2.c` | `VDP2Rend_LIB::vdp1_wide_seq`, set per line from `VDP1_HWR_DisplaySeq()`. |
 | `mednafen/ss/smpc_iodevice.c` | Light gun crosshair drawn as N x N blocks at scale N. |
-| `libretro.c`, `libretro_core_options.h`, `libretro_settings.c/.h` | Options `beetle_saturn_vdp1_renderer` (`software`/`opengl`), `_vdp1_scale` (`1x`..`8x`), `_vdp1_fill_gaps`, `_vdp1_triangles` (off by default, labelled experimental: known faults, user's decision 2026-12-04), `_vdp1_mesh_blend`, all read at load. `out_scale` (from `VDP1_HWR_OutScale()`, so 1 if OpenGL failed): surface, geometry and pushed frame N times larger; `LineWidths`/`DisplayRect` stay in original units. Per-sub-row deinterlacing (`deint_process()`, `deint_sub[7]`). No lending of interlaced frames above 1x. |
+| `libretro.c`, `libretro_core_options.h`, `libretro_settings.c/.h` | Options `beetle_saturn_vdp1_renderer` (`software`/`opengl`), `_vdp1_scale` (`1x`..`8x`), `_vdp1_fill_gaps`, `_vdp1_triangles` (off by default, labelled experimental: known faults, user's decision 2026-12-04), `_vdp1_mesh_blend`, all read at load. `out_scale` (from `VDP1_HWR_OutScale()`, so 1 if OpenGL failed): surface, geometry and pushed frame N times larger; `LineWidths`/`DisplayRect` stay in original units. Per-sub-row deinterlacing (`deint_process()`, `deint_sub[7]`); `deint_reserve()` sizes their history (L4); deinterlacer value `adaptive`. No lending of interlaced frames above 1x. |
 | `Makefile`, `Makefile.common` | `HAVE_VDP1_HWR` (default 0): adds the sources and `-DHAVE_VDP1_HWR`, renames the target to `mednafen_saturn_hw`, `-ldl` on Linux. |
-| `tools/vdp1_hwr_test.sh` | The test (see below). |
+| `mednafen/video/Deinterlacer.c`, `.h` | L4: `DEINT_ADAPTIVE` (`deint_adaptive()`, C89 translation of the fork's `Deinterlacer_Adaptive`), `Deinterlacer_Reserve()` (history allocated at load / option change only; `Process` allocates nothing), FastMAD on reserved buffers without the one-million-pixel cap. |
+| `tools/vdp1_hwr_test.sh` | The renderer test (see below). |
+| `tools/deinterlacer_test.c`, `.sh` | The deinterlacer test (Adaptive and FastMAD; see below). |
 | `tools/headless_runner.c` | The tree's minimal frontend. Added for the port: on Windows it pins the core's `time()` imports, so runs are reproducible (the SMPC RTC reads the host clock); `RUNNER_DUMP` writes only the last frame. |
 
 ### How the translation differs from the fork (summary; details in log entry L1)
@@ -59,11 +61,13 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 
 **L1 done**: the renderer runs at 1x (comparison only) in Beetle Saturn HW on Windows. Zero mismatched pixels against the software VDP1 in all four games (10,000 frames of attract mode each) and in the BIOS, also with all write modes forced. Savestates and frames identical to the unmodified core, and between `software` and `opengl`.
 
-**L3 done (uncommitted)**: enlarged output at 2x to 8x through VDP2, with the gap filling, triangles and mesh blend options, interlaced and 704-wide modes, every deinterlacer setting, the lend path. Savestates identical to software; the optimised enlarged mix equals mixing every pixel; stock build identical to upstream. Installed in `C:\RetroArch-Win64` but not yet tried there by hand. Details in log entry L3.
+**L3 done** (committed, `f1ba5b4`): enlarged output at 2x to 8x through VDP2, with the gap filling, triangles and mesh blend options, interlaced and 704-wide modes, every deinterlacer setting, the lend path. Savestates identical to software; the optimised enlarged mix equals mixing every pixel; stock build identical to upstream. Installed in `C:\RetroArch-Win64` but not yet tried there by hand. Details in log entry L3.
+
+**L4 done (uncommitted)**: the adaptive deinterlacer as `beetle_saturn_deinterlacer=adaptive` (default still Weave), FastMAD working at every scale, no deinterlacer allocation during play. Unit test `tools/deinterlacer_test.sh`; exact against software at 2x and 4x on a fade; stock build identical to before. Details in log entry L4.
 
 **L2 skipped for now**: WSL2 had no distribution installed (`wsl -l -v`, 2026-12-04).
 
-Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner), the adaptive deinterlacer, Batocera.
+Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner; no moving interlaced picture looked at), Batocera.
 
 ## Building
 
@@ -90,6 +94,14 @@ MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro &&
 ```
 
 It generates an audio CD (the BIOS intro and CD player), and checks: (1) savestate and frame hashes identical with `software` and `opengl`; (2) zero mismatched pixels at 1x; (3) the same with every write mode forced; (4) savestates at 2x identical to software; (5) frames at 2x exactly twice the software size and identical in a second run; (6) `MDFN_SS_VDP2_WIDE_BRUTE=1` (mix every output pixel) gives identical frames at 2x, 3x, 4x; (7) with the frontend lending its buffer every frame, loans kept and frames the same. Exit 0 = pass, 77 = no OpenGL. Takes about 2.5 minutes. Runs keep stdout (hash lines) and stderr (core log) apart; merged, the log cuts hash lines.
+
+### The deinterlacer test (needs no game)
+
+```sh
+MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro && CC=gcc sh tools/deinterlacer_test.sh"
+```
+
+A few seconds. Compiles `tools/deinterlacer_test.c`, which `#include`s `Deinterlacer.c` with counting `malloc`/`calloc`, under ASan/UBSan where the compiler has them (not MinGW), then again with `-U__SSE2__`, and checks both builds print the same frame hash. `MINGW=1` adds a mingw-w64 build under Wine (Linux). Exit 0 = pass.
 
 ### Looking at frames
 
@@ -143,9 +155,9 @@ Load a game with Beetle Saturn HW, Quick Menu > Core Options > Video > VDP1 Rend
 
 In order. Each one gets an L-entry in the milestone log.
 
-### 1. Try L3 in RetroArch (with the user)
+### 1. Try L3 and L4 in RetroArch (with the user)
 
-The core in `C:\RetroArch-Win64\cores` is the L3 build. Things only a person can check: picture and smoothness at 2x to 4x in real play (menus, gameplay, interlaced games), frontend shaders and filters with the larger frame, the light gun crosshair if a gun game is at hand. Then commit L3 with the user's approval.
+The core in `C:\RetroArch-Win64\cores` is the L3 build. Things only a person can check: picture and smoothness at 2x to 4x in real play (menus, gameplay, interlaced games), frontend shaders and filters with the larger frame, the light gun crosshair if a gun game is at hand; Deinterlace Method: Adaptive in an interlaced game in play (Zen Nihon Pro Wres matches): no combing on moving things, full detail on still parts. Then commit L4 with the user's approval.
 
 ### 2. Linux build in WSL2 (L2)
 
@@ -154,12 +166,7 @@ The core in `C:\RetroArch-Win64\cores` is the L3 build. Things only a person can
 - MinGW cross-build from Linux, and the tree's own tests, per `AGENTS.md` (`tools/check_lockfree.py` needs `--zstd-library`; on Windows it ran from MSYS2 with `C:/msys64/mingw64/bin/libzstd.dll`, in a separate worktree because it does `make clean`).
 - Fallback check: with no libEGL (or `HAVE_VDP1_HWR=1` and a broken driver), the core must log "unavailable" and run in software at 1x.
 
-### 3. Deinterlacing (L4)
-
-- Done in L3: per-sub-row deinterlacing (each existing mode works at scale N).
-- Left: the fork's adaptive deinterlacer (`src/video/Deinterlacer_Adaptive.cpp/.h`, commit `ef356d1`), ported to C as a new type in `mednafen/video/Deinterlacer.c` with an option value for `beetle_saturn_deinterlacer`. FastMAD's history cap (one million pixels per deinterlacer) makes it fall back to weave at 3x and above for 704-wide interlaced pictures; raise or rethink it. FastMAD (and so a new type) allocates during play; `AGENTS.md` wants allocation at load.
-
-### 4. Batocera (L5)
+### 3. Batocera (L5)
 
 - Not researched yet: how Batocera v44 lets a user add a libretro core and its `.info` (it ships the stock `mednafen_saturn`), whether its RetroArch is built with the needed EGL (it runs on Wayland/KMS; the surfaceless platform needs only a render node), and the glibc it ships. Find out before building for it.
 
@@ -168,3 +175,5 @@ The core in `C:\RetroArch-Win64\cores` is the L3 build. Things only a person can
 - Speed on weaker machines: on this one (RX 9070 XT) 4x costs about 8% unthrottled in Sonic R (261 to 240 fps); the fork's laptop was limited by the VDP2 thread at 3x and 4x in Zen Nihon Pro Wres (704 x 480 interlaced). Batocera boxes may be closer to the laptop.
 - Whether to keep `MDFN_SS_VDP1_HWR_FORCEMODES` and `MDFN_SS_VDP2_WIDE_BRUTE` (getenv in a libretro core) for upstream, or move them to a test-only build flag.
 - Memory at 8x: the surface is 5632 x 4608 x 4 bytes (104 MB), plus about 25 MB of output copies; allocated at load, not checked for failure in `alloc_surface()` (as before).
+- FastMAD and Adaptive at scale N work on rows the surface's full width (704 x N) whatever the game's width (`deint_process()` passes `rect.w = view.w`), so a 320-wide game pays for 704; narrowing it to `DisplayRect.w x N` would cut work and memory, but L3 chose the full width for a reason not recorded; check before changing.
+- Deinterlacer memory at 8x: Adaptive about 130 MB, FastMAD about 208 MB (only the chosen one, at load). Whether to cap the scale for those methods, or share one history across sub-rows.
