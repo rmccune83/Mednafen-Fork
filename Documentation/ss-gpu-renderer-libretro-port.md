@@ -5,7 +5,7 @@ Status and working notes for porting the GPU VDP1 renderer, enlarged output and 
 Related documents (all in `Documentation/` of this fork):
 
 - `ss-gpu-renderer-analysis.md`: design of the renderer (M0 to M4).
-- `ss-gpu-renderer-log.md`: milestone log. Entry **L1** has the details and results of the first port step; M3/M4 and the later sections describe the VDP2 and deinterlacer work that still has to be ported.
+- `ss-gpu-renderer-log.md`: milestone log. Entries **L1** (renderer at 1x) and **L3** (enlarged output through VDP2) have the details and results of the port so far; M3/M4 and the later sections describe the fork's own work.
 
 Keep this file current: update "Current state" and "Next steps" whenever a step is done, and add an L-entry to the milestone log for each step (user's standing request: log findings after every milestone).
 
@@ -22,8 +22,8 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | What | Where |
 |---|---|
 | This fork (standalone Mednafen with the renderer) | `C:\Code\Mednafen-Fork`, branch `main`. Unmodified base: commit `5496284`. Renderer: `src/ss/vdp1_hwr.cpp`. |
-| libretro core | `C:\Code\beetle-saturn-libretro`, branch `master`. Base: `7126d65` (upstream). First port step committed by the user as `6cd3e9d` ("Saturn vdp1 renderer ported"). |
-| Uncommitted in the libretro tree (as of 2026-12-03) | The "Beetle Saturn HW" rename: `Makefile`, `libretro.c`, `tools/vdp1_hwr_test.sh`, new `mednafen_saturn_hw_libretro.info`. Commit them with the user's approval. |
+| libretro core | `C:\Code\beetle-saturn-libretro`, branch `master`. Base: `7126d65` (upstream). Committed by the user: `6cd3e9d` (L1, "Saturn vdp1 renderer ported"), `26887d5` (the "Beetle Saturn HW" rename). |
+| Uncommitted in the libretro tree (as of 2026-12-04) | L3: `libretro.c`, `libretro_core_options.h`, `mednafen/ss/smpc_iodevice.c`, `vdp1_hwr.c`, `vdp1_hwr.h`, `vdp2.c`, `vdp2_render.c`, `vdp2_render.h`, `tools/headless_runner.c`, `tools/vdp1_hwr_test.sh`. Commit them with the user's approval. |
 | Games | `C:\roms\saturn`: Sonic R (USA), Burning Rangers (USA), Choro Q Park (Japan), Zen Nihon Pro Wres featuring Virtua (Japan). |
 | BIOS | `C:\RetroArch-Win64\system` (`sega_101.bin`, `mpr-17933.bin`), also `firmware/` in this fork. |
 | RetroArch | `C:\RetroArch-Win64`. Beetle Saturn HW installed: `cores\mednafen_saturn_hw_libretro.dll`, `info\mednafen_saturn_hw_libretro.info`. |
@@ -39,10 +39,13 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | `mednafen/ss/vdp1_hwr_shaders.h` | Generated from the `.glsl` files by `python tools/gen_vdp1_hwr_shaders.py` (one string literal per line); committed. Regenerate after editing a shader. |
 | `mednafen/ss/vdp1.c` | The hooks, as in the fork's `vdp1.cpp`. |
 | `mednafen/ss/ss.c` | `VDP1_HWR_Init`/`Kill`; improved mesh forced off while the renderer is active. |
-| `libretro.c`, `libretro_core_options.h`, `libretro_settings.c/.h` | Option `beetle_saturn_vdp1_renderer` (`software`/`opengl`), read at load. Settings `setting_vdp1_scale` (fixed at 1 for now), `_fill_gaps`, `_triangles`, `_mesh_blend` exist without options. |
+| `mednafen/ss/vdp2_render.c` | Enlarged output (L3): `OutScale`, line buffers 704 x 8 wide under `HAVE_VDP1_HWR`, `DrawLineWide()` (the enlarged mix), `EnlargeLine()`, `MirrorLineScaled()`, row blanking in `EndFrame()`. All under `#ifdef HAVE_VDP1_HWR` and `OutScale > 1`. |
+| `mednafen/ss/vdp2_render.h`, `vdp2.c` | `VDP2Rend_LIB::vdp1_wide_seq`, set per line from `VDP1_HWR_DisplaySeq()`. |
+| `mednafen/ss/smpc_iodevice.c` | Light gun crosshair drawn as N x N blocks at scale N. |
+| `libretro.c`, `libretro_core_options.h`, `libretro_settings.c/.h` | Options `beetle_saturn_vdp1_renderer` (`software`/`opengl`), `_vdp1_scale` (`1x`..`8x`), `_vdp1_fill_gaps`, `_vdp1_triangles` (off by default, labelled experimental: known faults, user's decision 2026-12-04), `_vdp1_mesh_blend`, all read at load. `out_scale` (from `VDP1_HWR_OutScale()`, so 1 if OpenGL failed): surface, geometry and pushed frame N times larger; `LineWidths`/`DisplayRect` stay in original units. Per-sub-row deinterlacing (`deint_process()`, `deint_sub[7]`). No lending of interlaced frames above 1x. |
 | `Makefile`, `Makefile.common` | `HAVE_VDP1_HWR` (default 0): adds the sources and `-DHAVE_VDP1_HWR`, renames the target to `mednafen_saturn_hw`, `-ldl` on Linux. |
 | `tools/vdp1_hwr_test.sh` | The test (see below). |
-| `tools/headless_runner.c` | The tree's minimal frontend. Added for the port: on Windows it pins the core's `time()` imports, so runs are reproducible (the SMPC RTC reads the host clock). |
+| `tools/headless_runner.c` | The tree's minimal frontend. Added for the port: on Windows it pins the core's `time()` imports, so runs are reproducible (the SMPC RTC reads the host clock); `RUNNER_DUMP` writes only the last frame. |
 
 ### How the translation differs from the fork (summary; details in log entry L1)
 
@@ -50,13 +53,17 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 - No timed waits anywhere (the fork had 2 s and 1 s deadlines).
 - The render thread prints the statistics; emulation-side counters travel in the `OP_END` record.
 - Left out: debug dumps (`MDFN_SS_VDP1_HWR_DUMP`, `HWR_DumpRequest`) and the emulation-side `MDFN_SS_PERF` hook timing. Kept: `MDFN_SS_VDP1_HWR_FORCEMODES`.
-- `VDP1_HWR_DisplaySeq()` / `VDP1_HWR_DisplayRows()` (the enlarged output for VDP2) are implemented but nothing calls them yet.
+- VDP2 side (L3): output size follows whether the renderer came up (the fork followed the settings); `DisplayRect`/`LineWidths` stay in original units (the fork scaled them); deinterlacing per sub-row is in `libretro.c` (the fork's was in `MDFNI_Emulate`); no microsecond timing reports.
 
-## Current state (2026-12-03)
+## Current state (2026-12-04)
 
-**L1 done**: the renderer runs at 1x (comparison only) in Beetle Saturn HW on Windows. Zero mismatched pixels against the software VDP1 in all four games (10,000 frames of attract mode each) and in the BIOS, also with all write modes forced. Savestates and frames identical to the unmodified core, and between `software` and `opengl`. Nothing visible changes yet.
+**L1 done**: the renderer runs at 1x (comparison only) in Beetle Saturn HW on Windows. Zero mismatched pixels against the software VDP1 in all four games (10,000 frames of attract mode each) and in the BIOS, also with all write modes forced. Savestates and frames identical to the unmodified core, and between `software` and `opengl`.
 
-Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner), enlarged output, deinterlacing, Batocera.
+**L3 done (uncommitted)**: enlarged output at 2x to 8x through VDP2, with the gap filling, triangles and mesh blend options, interlaced and 704-wide modes, every deinterlacer setting, the lend path. Savestates identical to software; the optimised enlarged mix equals mixing every pixel; stock build identical to upstream. Installed in `C:\RetroArch-Win64` but not yet tried there by hand. Details in log entry L3.
+
+**L2 skipped for now**: WSL2 had no distribution installed (`wsl -l -v`, 2026-12-04).
+
+Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner), the adaptive deinterlacer, Batocera.
 
 ## Building
 
@@ -82,7 +89,15 @@ Linux (WSL2, not done yet): `make HAVE_VDP1_HWR=1 -j$(nproc)` gives `mednafen_sa
 MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro && VDP1_HWR_SYSDIR=/c/RetroArch-Win64/system CC=gcc sh tools/vdp1_hwr_test.sh 3000"
 ```
 
-It generates an audio CD (the BIOS intro and CD player), and checks: (1) savestate and frame hashes identical with `software` and `opengl`; (2) zero mismatched pixels at 1x; (3) the same with every write mode forced. Exit 0 = pass, 77 = no OpenGL. Takes about 30 s. When the enlarged output exists, extend it (for example: frame hashes at scale 2+ stable between runs, and identical to software where nothing is drawn by the GPU).
+It generates an audio CD (the BIOS intro and CD player), and checks: (1) savestate and frame hashes identical with `software` and `opengl`; (2) zero mismatched pixels at 1x; (3) the same with every write mode forced; (4) savestates at 2x identical to software; (5) frames at 2x exactly twice the software size and identical in a second run; (6) `MDFN_SS_VDP2_WIDE_BRUTE=1` (mix every output pixel) gives identical frames at 2x, 3x, 4x; (7) with the frontend lending its buffer every frame, loans kept and frames the same. Exit 0 = pass, 77 = no OpenGL. Takes about 2.5 minutes. Runs keep stdout (hash lines) and stderr (core log) apart; merged, the log cuts hash lines.
+
+### Looking at frames
+
+`RUNNER_DUMP=file.ppm` writes the last frame. No image library is installed (no PIL); a 20-line Python PNG writer (zlib + struct) was used to view dumps, and comparing an Nx frame with the software frame by sampling the top-left pixel of each N x N block shows how much differs. Recreate them as needed (they lived in the session's scratch folder).
+
+### Enlarged output with games
+
+Same runner, add `beetle_saturn_vdp1_scale=4x` (and `beetle_saturn_vdp1_fill_gaps=enabled`, `beetle_saturn_vdp1_mesh_blend=enabled`, `beetle_saturn_deinterlacer=bob` ...). With `RUNNER_VERBOSE=1` the core prints `[VDP2] output scale N: ... lines with enlarged sprite rows, x% ... mixed again` at the end. Useful frames: Sonic R at 6,000 (race demo, mesh shadows); Zen Nihon Pro Wres at 9,000 (interlaced 704-wide title with VDP1 sprites) and 14,500 (fade with no GPU detail: an exact comparison with software for every deinterlacer).
 
 ### Games with the headless runner
 
@@ -114,7 +129,7 @@ git worktree remove --force C:/Code/orig-core
 
 ### In RetroArch
 
-Load a game with Beetle Saturn HW, Quick Menu > Core Options > Video > VDP1 Renderer: OpenGL, close and reload the game. With Settings > Logging > Logging Verbosity on, `[VDP1-HWR]` lines appear every 600 passes. Core options are stored under `C:\RetroArch-Win64\config\Beetle Saturn HW\`.
+Load a game with Beetle Saturn HW, Quick Menu > Core Options > Video > VDP1 Renderer: OpenGL, and VDP1 Resolution: 2x to 4x; close and reload the game (all five options are read at load). With Settings > Logging > Logging Verbosity on, `[VDP1-HWR]` lines appear every 600 passes. Core options are stored under `C:\RetroArch-Win64\config\Beetle Saturn HW\`.
 
 ## Environment notes
 
@@ -128,34 +143,21 @@ Load a game with Beetle Saturn HW, Quick Menu > Core Options > Video > VDP1 Rend
 
 In order. Each one gets an L-entry in the milestone log.
 
-### 1. Linux build in WSL2 (L2)
+### 1. Try L3 in RetroArch (with the user)
 
+The core in `C:\RetroArch-Win64\cores` is the L3 build. Things only a person can check: picture and smoothness at 2x to 4x in real play (menus, gameplay, interlaced games), frontend shaders and filters with the larger frame, the light gun crosshair if a gun game is at hand. Then commit L3 with the user's approval.
+
+### 2. Linux build in WSL2 (L2)
+
+- Needs a distribution first (`wsl --install Ubuntu`; none on 2026-12-04).
 - Build with `HAVE_VDP1_HWR=1`; run `tools/vdp1_hwr_test.sh` (it uses `faketime.so` on Linux). First run of the EGL code in `vdp1_glctx.c`: surfaceless platform on Mesa, device platform on NVIDIA. WSL2's GPU passthrough (Mesa d3d12) should offer GL 3.3; if not, test on real Linux.
-- MinGW cross-build from Linux, and the tree's own tests, per `AGENTS.md`.
-- Fallback check: with no libEGL (or `HAVE_VDP1_HWR=1` and a broken driver), the core must log "unavailable" and run in software.
-
-### 2. Enlarged output through VDP2 (L3): the big one
-
-What the fork changed (diff against `5496284`; described in the log under "M3 and M4, first version" and "Fixes after first use at 4x"):
-
-- `src/ss/vdp2_render.cpp` (+589 lines): `OutScale`; the output surface enlarged in `VDP2REND_SetGetVideoParams`; in `DrawLine`, a line is drawn as before into a temporary row, and where `VDP1_HWR_DisplayRows()` has enlarged sprite rows, each of the N output rows rebuilds the sprite line buffer from them (`T_DrawSpriteData`, hi-res variant for 704-wide modes), applies the window (`ApplyWinWide`) and mixes; a pixel whose enlarged word equals the 1x word is copied from the 1x result, the rest are gathered, mixed in one go and put back, with result reuse across rows; mesh-marked pixels (bitmap after each row) are mixed twice and averaged (`mesh_blend`). Gradation and the 31 kHz exclusive-monitor modes stay at 1x. Also sets `InterlaceLineRows`, and the `MDFN_SS_PERF` / `MDFN_SS_VDP2_SPLIT` aids.
-- `src/ss/vdp2.cpp`, `.h`, `vdp2_render.h`: records `VDP1::HWR_DisplaySeq()` with each line's data (`VDP2Rend_LIB`) for the render thread; passes the output scale on.
-- `src/ss/ss.cpp`: output scale = `ss.vdp1.scale` when the renderer is `opengl`, else 1.
-
-What is different in the libretro tree (check before designing):
-
-- `mednafen/ss/vdp2_render.c` is a restructured C version, about 5,800 lines against the fork base's 3,600. It has the MPEG card layer (`EXBG`), a progressive deinterlace mode using `AltFB`, the improved-mesh overlay (`ApplyMeshOverlay`, reads `MeshFB`), and its own command queue (`WWQ`/`ConsumeCommand`, SPSC with eventcounts). Map each fork hunk onto it by hand.
-- `VDP1_GetLine()` takes extra buffers here (`mesh_buf`, `alt_buf`, `alt_mesh_buf`, `alt_valid`).
-- Output geometry: `libretro.c` defines `MEDNAFEN_CORE_GEOMETRY_MAX_W/H` as 704 x 576 and `FB_WIDTH` from it; at scale N the maximum is 704N x 576N (2816 x 2304 at 4x), reported at `retro_get_system_av_info` and with `SET_GEOMETRY`. The surface must be allocated at load for the chosen scale, not per frame.
-- Frame lend path: `libretro.c` lends the frontend's buffer (`GET_CURRENT_SOFTWARE_FRAMEBUFFER`) to the renderer when it can; it must stay correct with the larger surface (the runner's `RUNNER_LEND=1` checks it).
-- Light gun crosshair and anything else drawing in original coordinates into the surface need scaling (open item in the fork too).
-- Add the options then: `beetle_saturn_vdp1_scale` (1 to 8, restart required), `_fill_gaps`, `_triangles` (default on), `_mesh_blend`. Settings variables already exist.
-- The improved-mesh option is forced off with the renderer active; with scale above 1, `mesh_blend` is its replacement.
+- MinGW cross-build from Linux, and the tree's own tests, per `AGENTS.md` (`tools/check_lockfree.py` needs `--zstd-library`; on Windows it ran from MSYS2 with `C:/msys64/mingw64/bin/libzstd.dll`, in a separate worktree because it does `make clean`).
+- Fallback check: with no libEGL (or `HAVE_VDP1_HWR=1` and a broken driver), the core must log "unavailable" and run in software at 1x.
 
 ### 3. Deinterlacing (L4)
 
-- Fork: `EmulateSpecStruct::InterlaceLineRows` (`src/git.h`) and per-sub-row deinterlacing in `MDFNI_Emulate` (`src/mednafen.cpp`): at scale N each field line is N rows, so each sub-row r is deinterlaced through a view starting at row r with N times the pitch, with one deinterlacer instance per sub-row. Plus a new adaptive deinterlacer (`src/video/Deinterlacer_Adaptive.cpp/.h`, commit `ef356d1`).
-- libretro: deinterlacing is in `libretro.c` with the C `Deinterlacer_*` API (`mednafen/video/Deinterlacer.c`), option `beetle_saturn_deinterlacer` (weave, bob, bob_offset, fastmad, off, progressive). Add the sub-row handling there, and port the adaptive deinterlacer to C as a new type.
+- Done in L3: per-sub-row deinterlacing (each existing mode works at scale N).
+- Left: the fork's adaptive deinterlacer (`src/video/Deinterlacer_Adaptive.cpp/.h`, commit `ef356d1`), ported to C as a new type in `mednafen/video/Deinterlacer.c` with an option value for `beetle_saturn_deinterlacer`. FastMAD's history cap (one million pixels per deinterlacer) makes it fall back to weave at 3x and above for 704-wide interlaced pictures; raise or rethink it. FastMAD (and so a new type) allocates during play; `AGENTS.md` wants allocation at load.
 
 ### 4. Batocera (L5)
 
@@ -163,5 +165,6 @@ What is different in the libretro tree (check before designing):
 
 ## Open questions
 
-- Performance at 4x in the libretro core is unknown; in the fork, Zen Nihon Pro Wres (704 x 480 interlaced) was limited by the VDP2 thread at scale 3 and 4.
-- Whether to keep `MDFN_SS_VDP1_HWR_FORCEMODES` (getenv in a libretro core) for upstream, or move it to a test-only build flag.
+- Speed on weaker machines: on this one (RX 9070 XT) 4x costs about 8% unthrottled in Sonic R (261 to 240 fps); the fork's laptop was limited by the VDP2 thread at 3x and 4x in Zen Nihon Pro Wres (704 x 480 interlaced). Batocera boxes may be closer to the laptop.
+- Whether to keep `MDFN_SS_VDP1_HWR_FORCEMODES` and `MDFN_SS_VDP2_WIDE_BRUTE` (getenv in a libretro core) for upstream, or move them to a test-only build flag.
+- Memory at 8x: the surface is 5632 x 4608 x 4 bytes (104 MB), plus about 25 MB of output copies; allocated at load, not checked for failure in `alloc_surface()` (as before).

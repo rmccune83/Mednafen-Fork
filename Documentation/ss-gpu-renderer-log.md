@@ -18,10 +18,12 @@ Standing requirements:
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Other platforms and GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
-| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons drawn as triangles (`ss.vdp1.triangles`, default on), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
+| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
+| L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Not started: WSL2 had no distribution installed on 2026-12-04. |
+| L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
 
 ---
 
@@ -630,7 +632,7 @@ Noted for the decision (what was built is in the next section, which differs on 
 
 ## Triangle path for opaque sprites and polygons (scale above 1)
 
-New setting `ss.vdp1.triangles` (default on; only has an effect with `opengl` at scale 2 and above). Each opaque sprite or polygon is one GPU instance of two triangles. The fragment shader works out exactly which enlarged pixels belong to it, and what the VDP1 would put in each. Everything else stays on the line method, drawn in the same order. 1x is untouched.
+New setting `ss.vdp1.triangles` (default on at first; off and labelled experimental since 2026-12-04, at the user's request, for known faults; only has an effect with `opengl` at scale 2 and above). Each opaque sprite or polygon is one GPU instance of two triangles. The fragment shader works out exactly which enlarged pixels belong to it, and what the VDP1 would put in each. Everything else stays on the line method, drawn in the same order. 1x is untouched.
 
 ### How a pixel is worked out
 
@@ -864,3 +866,92 @@ Unthrottled, the 3,000 frames take about 8 s with either renderer (370 to 380 fp
 2. Run in RetroArch on Windows with games.
 3. VDP2 enlarged output (M4's VDP2 half) merged into `vdp2_render.c`; output geometry up to 704N x 576N; the frame lend path; then the scale, gap filling, triangles and mesh blend options.
 4. Deinterlacing per sub-row and the adaptive deinterlacer, in the libretro core's own deinterlacer.
+
+---
+
+## L3: libretro port: enlarged output through VDP2
+
+**Date:** 2026-12-04
+**Status:** done on Windows (MSYS2 MINGW64, AMD Radeon RX 9070 XT), in `C:\Code\beetle-saturn-libretro`, uncommitted. With `beetle_saturn_vdp1_renderer=opengl` and `beetle_saturn_vdp1_scale` above 1x, the picture is that many times larger and the VDP1 layer comes from the GPU. Interlaced modes work with every deinterlacer setting (the per-sub-row part of the fork's deinterlacing, planned for L4, was needed here). L2 (Linux) was skipped for now: WSL2 still had no distribution installed.
+
+### What the user sees
+
+- New core options, read when a game is loaded: `beetle_saturn_vdp1_scale` (1x to 8x, default 1x), `beetle_saturn_vdp1_fill_gaps` (default off), `beetle_saturn_vdp1_triangles` (default off and labelled experimental, at the user's request: it has known faults; the fork's `ss.vdp1.triangles` was changed to match the same day), `beetle_saturn_vdp1_mesh_blend` (default off). They only matter with the OpenGL renderer; at 1x it still only compares.
+- The output is N times larger than the original in each direction (base and maximum geometry reported that way); aspect ratio unchanged.
+- Unlike the fork, the size follows whether the renderer came up: if OpenGL fails, the core runs at 1x with the software renderer, rather than showing the software picture enlarged.
+- Horizontal blend is not applied above 1x (as in the fork).
+
+### Changes (all in beetle-saturn-libretro)
+
+| File | Change |
+|---|---|
+| `mednafen/ss/vdp2_render.c` | Line buffers `LB` and `MixIt_NullRow` sized 704 x 8 when built with `HAVE_VDP1_HWR` (704 otherwise). `OutScale`, set in `VDP2REND_SetGetVideoParams()` from `VDP1_HWR_OutScale()`. At scale above 1, `DrawLine()` draws the line at 1x into `ScaleTmp` as before; then `DrawLineWide()` mixes the enlarged sprite rows (the fork's M4 mix: copy where the enlarged word equals the 1x word, per-1x-pixel result reuse across rows, repeats within a row, row reuse when equal to the row above, mesh pairs for `mesh_blend`; `WideGather` specialised per scale and for 704-wide modes as an X-macro, since this file is C); `EnlargeLine()` enlarges the rest; `MirrorLineScaled()` is the "off" deinterlacer's line mirror; `EndFrame()` blanks undrawn lines' rows. Skipped (enlarged 1x line instead) for gradation, the 31 kHz modes, 8bpp framebuffers and the other field's line of the "progressive" deinterlacer. All of it under `#ifdef HAVE_VDP1_HWR` and `OutScale > 1`. Test aid `MDFN_SS_VDP2_WIDE_BRUTE`. Statistics line at `VDP2REND_Kill()`. |
+| `mednafen/ss/vdp2_render.h`, `vdp2.c` | `VDP2Rend_LIB::vdp1_wide_seq`, filled after `VDP1_GetLine()` from `VDP1_HWR_DisplaySeq()` when the renderer is active. |
+| `mednafen/ss/vdp1_hwr.c`, `.h` | `VDP1_HWR_OutScale()`: the scale when the renderer is active, else 1 (macro `1u` in builds without it). |
+| `libretro.c` | `out_scale` taken at `alloc_surface()`; surface 704N x 576N; geometry, pitch, overscan mask and the first scanline scaled when pushing; `input_set_geometry()` keeps original units. Interlaced frames aren't lent at scale above 1 (a bob-folded loan can't hold row blocks). Deinterlacing per sub-row (`deint_process()`): each sub-row r through a view starting at row r with N times the pitch, so the 1x layout and every existing deinterlacer apply unchanged; seven more `Deinterlacer` instances keep each sub-row's previous field. The four options. |
+| `libretro_core_options.h` | The four options (under `HAVE_VDP1_HWR`); the renderer option's text says what scale above 1x does. |
+| `mednafen/ss/smpc_iodevice.c` | Light gun crosshair: each of its pixels drawn as an N x N block. |
+| `tools/headless_runner.c` | `RUNNER_DUMP` writes only the last frame (it wrote every frame, three bytes per `fwrite`, which made timed runs at 4x look slow). |
+| `tools/vdp1_hwr_test.sh` | Checks 4 to 7 (below). All runs now keep the runner's stdout (hash lines) and stderr (the core's log) apart: merged, the log could cut a hash line, which made check 1 count 3,005 hashes instead of 3,006 and, once, failed the new size check. |
+
+### How it differs from the fork
+
+- **Units.** `DisplayRect` and `LineWidths` stay in original units; only the surface is enlarged, and `libretro.c` multiplies what it reports and pushes. (The fork scaled `DisplayRect` and wrote `LineWidths` per output row.) So the deinterlacer, the input mapping and the crosshair maths are untouched.
+- **Deinterlacing.** The fork did it in the frontend (`MDFNI_Emulate`, `InterlaceLineRows`); here in `libretro.c`, same method. The tree's `Deinterlacer.c` has an upscale shift of its own (from beetle-psx, fixed at 0) but it only handles powers of two and its FastMAD only keeps the first row of each block, so it isn't used.
+- **No timing.** The fork's `WideT[]` microsecond timings and `MDFN_SS_PERF` report are left out; the runner's frame rate is the measure.
+- **Dropped:** the call to `ReorderRGB()` after each mix (this tree's `MixIt()` writes the surface format itself), and the fork's padding to an even count for it.
+
+### Results
+
+`sh tools/vdp1_hwr_test.sh 3000`, all passing, about 2.5 minutes:
+
+| Check | Result |
+|---|---|
+| 1. `software` against `opengl` at 1x, savestates and frames | Identical, 3,006 hashes |
+| 2. `opengl` at 1x | 1,581 passes, 0 mismatched pixels |
+| 3. 1x, all write modes forced | 1,148 passes, 0 mismatched pixels |
+| 4. 2x with gap filling and mesh blend: savestates against `software` | Identical |
+| 5. 2x: every frame twice the software size; second run | 3,000 frames, identical; 647,877 lines with enlarged sprite rows |
+| 6. Every output pixel mixed (`MDFN_SS_VDP2_WIDE_BRUTE=1`) against the normal mix, at 2x, 3x (mesh blend) and 4x (triangles) | Identical frames at each scale |
+| 7. 2x with the frontend's buffer lent every frame | 2,999 frames zero-copy, no write outside the loan, frames identical |
+
+Check 6 is the one that tests the mix: the brute-force run mixes every pixel, including the 96 to 99% whose sprite word equals the 1x line's, so it checks the enlarged mix against the 1x `MixIt()` result as well as the copying and reuse. It fails when it should: with the background entries shifted by one pixel in `WideMixEntries()`, 1,144 of 1,500 frames differed.
+
+By hand, with the headless runner:
+
+| Check | Result |
+|---|---|
+| Brute-force against normal mix, Zen Nihon Pro Wres, 9,500 frames at 3x and at 4x, mesh blend on (5,555 frames interlaced 704 x 480, i.e. 2816 x 1920 at 4x) | Identical, 2,374 distinct frames each |
+| The same, Sonic R, 6,000 frames at 2x, mesh blend and gap filling on | Identical, 2,629 distinct frames |
+| Savestates, `software` against 4x with gap filling and mesh blend, audio CD, 3,000 frames | Identical |
+| Each deinterlacer setting (weave, bob, bob offset, FastMAD, off, progressive) at 2x against `software` on a Zen Nihon frame with no GPU-drawn detail (fade of the SEGA logo, interlaced 704 x 480, frame 14,500) | Every 2 x 2 block equals the software pixel, all six; weave shows the same field combing as software |
+| Stock build (no `HAVE_VDP1_HWR`) with these changes, against the unmodified upstream core `7126d65`: audio CD 3,000 frames, Sonic R 6,000 | Identical savestates and frames |
+| Beetle Saturn HW with `software` against upstream, Sonic R 6,000 frames | Identical |
+| `tools/check_lockfree.py` (stock build, in a separate worktree; `--zstd-library` from MSYS2) | All passed, including the VDP2 renderer thread test |
+
+How close the enlarged picture is to the software one, sampling the top-left pixel of each block: CD player at 2x, 0.10% of pixels differ and 0.29% of blocks have detail inside; Sonic R race at 4x, 36% differ and 51% have detail (textures and edges drawn at 4x). Pixels mixed again rather than copied: 0.9% (CD player, 2x), 2.6% (Zen Nihon, 2x), 4.0% (Sonic R, 4x).
+
+Speed, unthrottled, from power-on (so including the BIOS): Sonic R 6,000 frames, `software` 261 fps, 1x 258, 2x 255, 4x with gap filling 240; Zen Nihon Pro Wres 9,000 frames, `software` 275 fps, 2x 256, 2x bob 250. This machine is far faster than the fork's laptop; real-time speed is not a concern here.
+
+Looked at: the CD player at 2x, Sonic R's race demo at 4x (smooth polygon edges, sharp textures, VDP2 background enlarged; mesh shadows as a checkerboard, and half-transparent with mesh blend), Zen Nihon's interlaced 704-wide title at 2x (no scanlines) and with bob (1408 x 480).
+
+### Findings
+
+- The tree's `MixIt()` writes the surface format directly and has no pair requirement, so the enlarged mix calls it as it is.
+- An interlaced frame can't go into a lent buffer at scale above 1: bob folds the loan to half height, and scanout line L's rows (L x N + r) don't fold. Declined; those frames render into the core's surface.
+- FastMAD's history is capped at one million pixels per deinterlacer; per sub-row, a 704-wide interlaced picture exceeds it from 3x, and FastMAD then falls back to weave without saying so. Its buffers are also allocated during play, as at 1x (existing behaviour).
+
+### Not yet verified
+
+- RetroArch itself (installed: `C:\RetroArch-Win64\cores\mednafen_saturn_hw_libretro.dll` updated 2026-12-04; not run by hand).
+- Light gun crosshair (no gun game here).
+- Games past their attract modes; Burning Rangers and Choro Q Park at scale above 1; PAL; games that change resolution mid-frame.
+- Linux (L2), and the MinGW cross-build.
+- Scales 5 to 8 (built and specialised, not run).
+
+### Next
+
+1. Try it in RetroArch with games, at 2x to 4x.
+2. L2: Linux build in WSL2 once a distribution is installed (EGL path), MinGW cross-build, tests.
+3. L4: the adaptive deinterlacer (`ef356d1`) as a new `Deinterlacer` type; FastMAD's cap at scale above 1.
+4. L5: Batocera.
