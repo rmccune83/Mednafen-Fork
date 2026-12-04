@@ -2,7 +2,7 @@
 
 A running record of what was changed and what was found at each milestone of the GPU-accelerated VDP1 renderer project. One entry per milestone, newest last. Each entry is updated when the milestone's status changes (for example, when it is first compiled or first run).
 
-Design and roadmap: `Documentation/ss-gpu-renderer-analysis.md`.
+Design and roadmap: `Documentation/ss-gpu-renderer-analysis.md`. Port to the libretro core (L-entries): handoff notes, build and test commands, and next steps in `Documentation/ss-gpu-renderer-libretro-port.md`.
 
 Standing requirements:
 
@@ -21,7 +21,7 @@ Standing requirements:
 | M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons drawn as triangles (`ss.vdp1.triangles`, default on), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
-| L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT): exact match against the software VDP1 in the BIOS intro and CD player, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
+| L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
 
 ---
 
@@ -803,7 +803,7 @@ Not the stock beetle-saturn: the Saturn core has been converted to C (`vdp1.c`, 
 | `mednafen/ss/vdp1.c` | The same hooks as the fork's `vdp1.cpp`, each `if(MDFN_UNLIKELY(VDP1_HWR_Active))`. The C port has no "drawing interrupted" block in `StartDrawing()`, so the abort check is added there. |
 | `mednafen/ss/ss.c` | `VDP1_HWR_Init()` after `VDP1_Init()`, `VDP1_HWR_Kill()` before `VDP1_Kill()`; improved mesh forced off while the renderer is active. |
 | `libretro.c`, `libretro_core_options.h`, `libretro_settings.c`, `.h` | Core option `beetle_saturn_vdp1_renderer` (`software`/`opengl`), read at load. Scale, gap filling, triangles and mesh blend exist as settings (default 1/off/on/off) but have no options until the VDP2 part is ported. |
-| `Makefile`, `Makefile.common` | `HAVE_VDP1_HWR`: on by default for Linux and MinGW Windows when threading is on, off elsewhere (MSVC, mobile, consoles keep their builds). `-ldl` on Linux. |
+| `Makefile`, `Makefile.common`, `mednafen_saturn_hw_libretro.info` (new) | `make HAVE_VDP1_HWR=1` (off by default) builds the renderer in, as a core of its own: `mednafen_saturn_hw_libretro`, library name "Beetle Saturn HW" (user's choice, so it installs beside the plain core; the Makefile already named `HAVE_OPENGL` builds `mednafen_saturn_hw`). The default build is the stock core, without the renderer's code. `-ldl` on Linux. The `.info` file is the stock one with the new names, for RetroArch's `info` folder. |
 | `tools/headless_runner.c` | Windows: pins the core's `time()` imports (an import table patch) to the clock `faketime.c` gives, so runs are reproducible there too; `RUNNER_REALTIME=1` turns it off. |
 | `tools/vdp1_hwr_test.sh` (new) | The test; see Results. |
 
@@ -822,7 +822,7 @@ Not the stock beetle-saturn: the Saturn core has been converted to C (`vdp1.c`, 
 - **Every VDP1 write in the C port goes through `VDP1_Write8_DB`/`VDP1_Write16_DB`** (checked: no direct DMA path into VRAM), so the VRAM mirror stays exact.
 - **First run on an AMD GPU.** No driver issue was seen; in particular not the Intel two-render-target ordering fault (the renderer still uses one target).
 - **Runs on Windows weren't reproducible**: the SMPC auto-RTC reads `time()`, and the tree's `faketime.so` is an `LD_PRELOAD` shim. With the import pinned, two runs of the unmodified core agree on every savestate and frame hash.
-- **No game images on this machine**, so the tests boot a generated audio CD: the BIOS intro (polygons, Gouraud polygons and distorted sprites, scaled sprites) and the CD player (half-transparent normal and scaled sprites, the clock).
+- **The test script boots a generated audio CD**, so it needs no game: the BIOS intro (polygons, Gouraud polygons and distorted sprites, scaled sprites) and the CD player (half-transparent normal and scaled sprites, the clock). The games are in `C:\roms\saturn` on this machine; RetroArch is in `C:\RetroArch-Win64`, whose `system` folder lacked `mpr-17933.bin` (copied from "Sega Saturn BIOS (EUR).bin", same MD5).
 
 ### Results
 
@@ -834,6 +834,17 @@ Not the stock beetle-saturn: the Saturn core has been converted to C (`vdp1.c`, 
 | `opengl` at 1x | 1,581 passes compared, 311,323 primitives (3.2 million lines), 0 mismatched pixels, 0 dropped |
 | `opengl` at 1x with `MDFN_SS_VDP1_HWR_FORCEMODES=1` | 0 mismatched pixels (1,154 passes in 3,000 frames; 2,325 passes and 489,099 primitives in a 6,000-frame run, every category including Gouraud polygons that read the framebuffer) |
 
+Games, `opengl` at 1x, 10,000 frames each from power-on with no input (BIOS, title, attract mode), headless runner:
+
+| Game | Passes compared | GPU primitives (lines) | Software copies | Mismatched pixels |
+|---|---|---|---|---|
+| Sonic R (USA) | 4,665 | 1,660,505 (14.9 million) | 0 | 0 |
+| Burning Rangers (USA) | 1,696 | 331,756 (3.4 million) | 980 (coordinates out of range) | 0 |
+| Choro Q Park (Japan) | 9,656 | 108,661 (1.0 million) | 0 | 0 |
+| Zen Nihon Pro Wres featuring Virtua (Japan) | 9,656 | 638,249 (5.3 million) | 904 (framebuffer mode) | 0 |
+
+Sonic R's attract mode has half-transparent normal and scaled sprites (2,910), Gouraud polygons that read the framebuffer (83) and mesh sprites (4,197); Burning Rangers and Zen Nihon Pro Wres have mesh distorted sprites. Sonic R, 6,000 frames: savestate and frame hashes identical with `software` and `opengl` (6,012 hashes).
+
 Also checked once by hand: savestate and frame hashes of the unmodified core (built from the tree's `HEAD` in a separate worktree) against the modified core with `software`: identical. The hooked files compile with `HAVE_VDP1_HWR` off. The new files compile without warnings with `-Wall -Wextra`, and with `-std=c89 -pedantic` apart from `long long`, which the tree uses throughout.
 
 The test fails when it should: with each line made one pixel longer (`IN_X1`), check 2 reported 200,732 mismatched pixels and check 3 380,353, and check 1 still passed (the GPU never touches emulated state).
@@ -843,8 +854,8 @@ Unthrottled, the 3,000 frames take about 8 s with either renderer (370 to 380 fp
 ### Not yet verified
 
 - Linux: not built; the EGL path has never run. MinGW cross-build from Linux not done.
-- RetroArch itself (only the tree's headless runner so far), and Batocera.
-- Any game. Scenes with 8bpp or rotated framebuffers, double-interlace, mid-sprite VRAM writes and high-speed shrink did not occur in the BIOS.
+- RetroArch itself (installed in `C:\RetroArch-Win64`, not yet run with the core; only the headless runner so far), and Batocera.
+- Games beyond their attract modes (no input yet). Whether mid-sprite VRAM writes and high-speed shrink occurred is not known (the statistics don't count them).
 - Fallback when OpenGL can't be had (no machine without it to hand); the path logs a warning and leaves the software renderer.
 
 ### Next
