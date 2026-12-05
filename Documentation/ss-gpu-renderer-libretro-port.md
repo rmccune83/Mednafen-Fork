@@ -6,6 +6,7 @@ Related documents (all in `Documentation/` of this fork):
 
 - `ss-gpu-renderer-analysis.md`: design of the renderer (M0 to M4).
 - `ss-gpu-renderer-log.md`: milestone log. Entries **L1** (renderer at 1x) and **L3** (enlarged output through VDP2) have the details and results of the port so far; M3/M4 and the later sections describe the fork's own work.
+- `ss-gpu-renderer-batocera.md`: plan for the Batocera install (step 3 below): findings, the proposed curl install, tests and open decisions. Research only so far.
 
 Keep this file current: update "Current state" and "Next steps" whenever a step is done, and add an L-entry to the milestone log for each step (user's standing request: log findings after every milestone).
 
@@ -23,7 +24,7 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 |---|---|
 | This fork (standalone Mednafen with the renderer) | `C:\Code\Mednafen-Fork`, branch `main`. Unmodified base: commit `5496284`. Renderer: `src/ss/vdp1_hwr.cpp`. |
 | libretro core | `C:\Code\beetle-saturn-libretro`, branch `master`. Base: `7126d65` (upstream). Committed by the user: `6cd3e9d` (L1, "Saturn vdp1 renderer ported"), `26887d5` (the "Beetle Saturn HW" rename), `f1ba5b4` (L3, "Port vdp2, set triangles to off by default"), `45aafcf` (L4, "Port adaptive deinterlacer"). |
-| Uncommitted in the libretro tree (as of 2026-12-04) | L4 continued: `libretro.c`, `mednafen/ss/vdp2.c`, `mednafen/ss/vdp2_deinterlace.h`, `mednafen/ss/vdp2_render.c`, `mednafen/video/Deinterlacer.c`, `mednafen/video/Deinterlacer.h`, `tools/deinterlacer_test.c`, `tools/headless_runner.c` (`RUNNER_PRESS` list), `tools/vdp1_hwr_test.sh` (check 8). Commit them with the user's approval. |
+| Libretro tree (as of 2026-12-04: clean, in sync with `origin/master` at `c787447`; the L4 continuation is in `54e09a5`) | L4 continued: `libretro.c`, `mednafen/ss/vdp2.c`, `mednafen/ss/vdp2_deinterlace.h`, `mednafen/ss/vdp2_render.c`, `mednafen/video/Deinterlacer.c`, `mednafen/video/Deinterlacer.h`, `tools/deinterlacer_test.c`, `tools/headless_runner.c` (`RUNNER_PRESS` list), `tools/vdp1_hwr_test.sh` (check 8). Nothing outstanding. |
 | Games | `C:\roms\saturn`: Sonic R (USA), Burning Rangers (USA), Choro Q Park (Japan), Zen Nihon Pro Wres featuring Virtua (Japan). |
 | BIOS | `C:\RetroArch-Win64\system` (`sega_101.bin`, `mpr-17933.bin`), also `firmware/` in this fork. |
 | RetroArch | `C:\RetroArch-Win64`. Beetle Saturn HW installed: `cores\mednafen_saturn_hw_libretro.dll`, `info\mednafen_saturn_hw_libretro.info`. |
@@ -65,11 +66,11 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 
 **L4 done** (committed, `45aafcf`): the adaptive deinterlacer as `beetle_saturn_deinterlacer=adaptive` (default still Weave), FastMAD working at every scale, no deinterlacer allocation during play. Unit test `tools/deinterlacer_test.sh`; exact against software at 2x and 4x on a fade; stock build identical to before. Details in log entry L4.
 
-**L4 continued (uncommitted)**: VDP1 rows spread over double-density line pairs at scale above 1 (the hairlines at moving edges in interlaced games are gone; Progressive and Off now clean at 4x), Adaptive deinterlacing a line's rows together. Tests: `deinterlacer_test.sh` (rows checks), `vdp1_hwr_test.sh` check 8 with an interlaced game. Details in the log entry "L4, continued".
+**L4 continued**: VDP1 rows spread over double-density line pairs at scale above 1 (the hairlines at moving edges in interlaced games are gone; Progressive and Off now clean at 4x), Adaptive deinterlacing a line's rows together. Tests: `deinterlacer_test.sh` (rows checks), `vdp1_hwr_test.sh` check 8 with an interlaced game. Details in the log entry "L4, continued".
 
 **L2 skipped for now**: WSL2 had no distribution installed (`wsl -l -v`, 2026-12-04).
 
-Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner; no moving interlaced picture looked at), Batocera.
+Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner; no moving interlaced picture looked at), Batocera (researched 2026-12-04, nothing built; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md)).
 
 ## Building
 
@@ -85,7 +86,7 @@ MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro &&
 - Strict check for new C files: `gcc -std=c89 -pedantic -fsyntax-only -DHAVE_VDP1_HWR -DWANT_THREADING -DHAVE_THREADS -I. -I./mednafen -I./mednafen/include -I./libretro-common/include -D__LIBRETRO__ file.c` (only `long long` warnings are acceptable; the tree uses it throughout).
 - Install for RetroArch: copy the DLL to `C:\RetroArch-Win64\cores\` and `mednafen_saturn_hw_libretro.info` to `C:\RetroArch-Win64\info\`. RetroArch must not be running (the DLL is locked).
 
-Linux (WSL2, not done yet): `make HAVE_VDP1_HWR=1 -j$(nproc)` gives `mednafen_saturn_hw_libretro.so`; `AGENTS.md` also wants the MinGW-w64 cross-build (`make platform=win CC=x86_64-w64-mingw32-gcc ...`) and the tree's own tests (`python3 tools/check_lockfree.py`, `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`). For Batocera, build against an old enough glibc (Ubuntu 22.04 or older is a safe start) or in Batocera's own buildroot; not researched yet.
+Linux (WSL2, not done yet): `make HAVE_VDP1_HWR=1 -j$(nproc)` gives `mednafen_saturn_hw_libretro.so`; `AGENTS.md` also wants the MinGW-w64 cross-build (`make platform=win CC=x86_64-w64-mingw32-gcc ...`) and the tree's own tests (`python3 tools/check_lockfree.py`, `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`). For Batocera, build against an old enough glibc (Ubuntu 22.04 or older is a safe start) or in Batocera's own buildroot; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
 
 ## Testing
 
@@ -167,7 +168,7 @@ In order. Each one gets an L-entry in the milestone log.
 
 ### 1. Try L3 and L4 in RetroArch (with the user)
 
-The core in `C:\RetroArch-Win64\cores` is the build with the L4 continuation (installed 2026-12-04). Things only a person can check: picture and smoothness at 2x to 4x in real play (menus, gameplay, interlaced games), frontend shaders and filters with the larger frame, the light gun crosshair if a gun game is at hand; in an interlaced game in play (Zen Nihon Pro Wres matches) at 2x to 4x, Deinterlace Method Progressive, Adaptive and Bob: smooth slanted edges, no combing; Progressive the cleanest, Adaptive soft on motion, Bob's still text jumping a line. Then commit the continuation with the user's approval.
+The core in `C:\RetroArch-Win64\cores` is the build with the L4 continuation (installed 2026-12-04). Things only a person can check: picture and smoothness at 2x to 4x in real play (menus, gameplay, interlaced games), frontend shaders and filters with the larger frame, the light gun crosshair if a gun game is at hand; in an interlaced game in play (Zen Nihon Pro Wres matches) at 2x to 4x, Deinterlace Method Progressive, Adaptive and Bob: smooth slanted edges, no combing; Progressive the cleanest, Adaptive soft on motion, Bob's still text jumping a line. The L4 continuation is already committed (`54e09a5`).
 
 ### 2. Linux build in WSL2 (L2)
 
@@ -178,7 +179,8 @@ The core in `C:\RetroArch-Win64\cores` is the build with the L4 continuation (in
 
 ### 3. Batocera (L5)
 
-- Not researched yet: how Batocera v44 lets a user add a libretro core and its `.info` (it ships the stock `mednafen_saturn`), whether its RetroArch is built with the needed EGL (it runs on Wayland/KMS; the surfaceless platform needs only a render node), and the glibc it ships. Find out before building for it.
+- Researched 2026-12-04; nothing built or installed. The findings and the proposed plan (a curl install writing to `/userdata` and to links in `/usr`, with a custom image as the fallback) are in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). It needs step 2 first (no Linux build yet), then the box checks listed there.
+- Correction: Batocera's Saturn core is `beetle-saturn` (`/usr/lib/libretro/beetle-saturn_libretro.so`), not `mednafen_saturn`.
 
 ## Open questions
 

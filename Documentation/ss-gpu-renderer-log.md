@@ -25,6 +25,7 @@ Standing requirements:
 | L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Not started: WSL2 had no distribution installed on 2026-12-04. |
 | L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
 | L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. | Continued: VDP1 rows spread over double-density line pairs at scale above 1 (hairlines at moving edges gone), Adaptive deinterlacing a line's rows together; uncommitted.
+| L5 | libretro port: Batocera v44 install (curl one-liner writing a userdata core and links into `/usr`; fallback: custom image) | Planned, not started: research done 2026-12-04, see `ss-gpu-renderer-batocera.md`. Waits for L2 (Linux build). |
 
 ---
 
