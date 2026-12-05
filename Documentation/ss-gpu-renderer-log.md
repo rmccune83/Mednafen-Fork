@@ -1085,8 +1085,8 @@ With the runner, Zen Nihon Pro Wres through a match (11,000 frames, `RUNNER_PRES
 | Every pixel mixed against the normal mix: Weave, Progressive and Off at 2x; Weave and Off at 3x; Off, Progressive, Adaptive and Bob at 4x | Identical frames, all (8,927 interlaced frames at 2x and 3x, 10,324 at 4x) |
 | Savestates: `software` against 4x Adaptive and 4x Off | Identical (22 hashes) |
 | Stock build against the stock build of `45aafcf`: Weave, Bob, Bob (Offset), FastMAD, Adaptive | Identical frames and savestates |
-| `tools/check_lockfree.py` (stock build, separate worktree) | 17 checks, 0 failures |
-
+| `tools/check_lockfree.py` (stock build, separate worktree) | 17 checks, 0 failures |
+
 All four games against the HW core of `45aafcf` (10,000 frames of attract mode each; Zen Nihon 11,000 through the match), at 4x with Weave and at 3x with Adaptive, mesh blend and gap filling:
 
 | Game | Interlaced frames | Non-interlaced frames changed | Interlaced frames changed | Every pixel mixed (3x) | Savestates against `software` |
@@ -1116,24 +1116,50 @@ L4's check "Adaptive at 2x and 4x equals software at 1x on the fade" no longer h
 - RetroArch by hand.
 - FastMAD could take the same per-line treatment (one deinterlacer for a line's rows); not done.
 
-## L2: libretro port: Windows-side checks before the Linux build (no WSL2 distribution yet)
+## L2: libretro port: Linux build in WSL2, MinGW cross-build, EGL path
 
 ### Status
 
-Not started on Linux. On 2026-12-04 `wsl -l -v` and `wsl --list --all` both report that no distributions are installed, and there is no Ubuntu package under `AppData\Local\Packages`. The user had said Ubuntu was installed; it was not, so nothing was installed from here.
+Done on 2026-12-05 in WSL2 Ubuntu 26.04.1 (kernel 6.18, gcc 15.2, mingw-w64 gcc 13, Mesa 26.2.4, Wine 10.0). The Linux core builds clean, the EGL path runs, every test of the tree passes on Linux, and the MinGW cross-build works on this PC's Radeon. Running it on Mesa's d3d12 driver turned up one fault, a crash on exit, which is fixed (uncommitted, in the libretro tree; see below).
 
-### Done on Windows (`beetle-saturn-libretro`, HEAD `c787447`, clean tree)
+### Setup
 
-- `tools/check_lockfree.py --zstd-library C:/msys64/mingw64/bin/libzstd.dll` ran from a detached worktree at HEAD (so its `make clean` did not touch the working tree; the worktree was removed afterwards). MSYS2 MINGW64: gcc 16.2.0, GNU make 4.4.1, mingw-w64, platform `win`. Result: "All thread/codec checks passed": CD reader, eventcount (WaitOnAddress and timed sleep), renderer back-pressure, 12 CHD fixtures read local and mapped with 7-byte frontend reads, ZIP CRCs, truncated CHD ranges rejected. The build printed two `git: command not found` lines (MINGW64's PATH has no git); the build and the tests went on.
-- Strict C89 (`gcc -std=c89 -pedantic -Wall -Wextra -fsyntax-only`) on `vdp1_hwr.c`, `vdp1_glctx.c`, `Deinterlacer.c` and `deinterlacer_test.c`: no diagnostic points into the port's files. Every error comes from a shared header that is unchanged since upstream `7126d65`: `//` comments in `mednafen-types.h`, `math_ops.h`, `ss/ss.h`, `state.h` and `video/surface.h`. The handoff had said only `long long` warnings were expected; that was wrong for this compiler. Left alone: they are upstream's, not the port's.
-- `tools/gen_vdp1_hwr_shaders.py`, run on a copy of the shaders in a scratch folder: its output is byte-identical to the committed `mednafen/ss/vdp1_hwr_shaders.h`.
+- `wsl -l -v` lists `Ubuntu` (WSL 2). Packages installed as root through `wsl -d Ubuntu -u root` (no sudo password needed): `build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libegl1 libgl1 libgl1-mesa-dri mesa-utils libzstd1 wine gdb`. The MinGW link step needs `g++-mingw-w64-x86-64` (the core links with `$(CXX)`).
+- Builds run in clones in the Linux file system (`~/bsl` for the Linux core, `~/bsl-win` for the cross-build, `~/bsl-t` for `check_lockfree.py`, which does `make clean`), cloned from `/mnt/c/Code/beetle-saturn-libretro`, so no Linux object lands in the Windows tree. A clone builds in 27 s with `-j16`.
+- OpenGL in WSL2: by default Mesa gives **llvmpipe** (software, OpenGL 4.6 core) on every EGL platform, surfaceless included. **`GALLIUM_DRIVER=d3d12`** gives the GPU: "D3D12 (AMD Radeon RX 9070 XT)", OpenGL 4.6 core, through `/dev/dxg`. Both work with the core.
 
-### Not run (needs Linux)
+### Results (libretro tree at `c787447`)
 
-- `tools/mapped_readahead_test.sh` and `tools/save_writer_test.sh`: ASan, UBSan and TSan, `setarch`, and Wine for their `MINGW=1` cases. Neither runs on Windows.
-- `tools/vdp1_hwr_test.sh`, including the EGL path (`vdp1_glctx.c`, never run) and `faketime.so`.
-- The Linux build with `HAVE_VDP1_HWR=1`, and the MinGW cross-build from Linux.
+- `make HAVE_VDP1_HWR=1`: `mednafen_saturn_hw_libretro.so`, one warning (upstream's `sh7095_jit_x86.c:2250`). `NEEDED`: `libc.so.6` only (no libstdc++, no libGL/libEGL: loaded at run time). Newest glibc symbol: `GLIBC_2.38`, only from `__isoc23_strtol`/`strtoul`/`strtoull`, which Ubuntu 26.04's headers bring in; the rest is at most 2.34 (`dlopen`, `pthread_create`). Batocera 44 ships glibc 2.43 (found later, 2026-12-05: Batocera's Buildroot fork at tag `batocera-44` pins `2.43-27-g4070d808`), so this `.so` loads there without a rebuild. The stack is not executable (`GNU_STACK` is `RW`), which glibc 2.41 and newer require of a library loaded with `dlopen`.
+- `tools/vdp1_hwr_test.sh 3000` on llvmpipe: checks 1 to 7 pass (1: 3006 identical hashes; 2: 435 passes, 0 mismatched pixels; 3: 82 passes with every write mode forced, 0 mismatched; 4 to 7 as on Windows). 19 minutes (llvmpipe). First run of the EGL code: the surfaceless platform came up first time.
+- With check 8 (Zen Nihon Pro Wres, interlaced, frame 10,500), a second full run on llvmpipe, on the core before the crash fix: checks 1 to 8 all pass (8: at 4x progressive 2816 x 1920, every line's rows in identical pairs, 297 lines with detail; 2x rows of a line the same; 4x bob 151 lines with all their rows; every pixel mixed identical at 4x off and progressive, 10,500 frames each). 58 minutes, part of it with d3d12 runs alongside.
+- Fallback: with libglvnd given no EGL vendor (`__EGL_VENDOR_LIBRARY_FILENAMES=/nonexistent.json`) the core logs "VDP1 hardware renderer unavailable, using the software renderer: no EGL display"; with `libEGL.so.1` hidden (bind mount of `/dev/null` in a mount namespace), "... could not load libEGL". Asked for 2x, both run at 1x (330 x 240 in Sonic R), and their savestate at frame 600 equals the software renderer's and the working OpenGL run's (time pinned with `faketime.so`).
+- Tree's own tests on Linux: `check_lockfree.py --zstd-library /usr/lib/x86_64-linux-gnu/libzstd.so.1` ("All thread/codec checks passed", 12 CHD fixtures), `mapped_readahead_test.sh` and `save_writer_test.sh` (ASan, UBSan, TSan, `setarch -R`), `deinterlacer_test.sh` (ASan/UBSan, SSE2 and plain C): all pass, also with `MINGW=1` (mingw-w64 builds run under Wine).
+- MinGW cross-build from Linux (`make platform=win CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ HAVE_VDP1_HWR=1`): links; imports `KERNEL32`, `msvcrt`, `USER32` only. That DLL, run natively on Windows (Sonic R, 6,000 frames, renderer at 1x on the RX 9070 XT): 2,937 passes compared, 0 mismatched pixels.
+- Linux core on the GPU (`GALLIUM_DRIVER=d3d12`), Sonic R 6,000 frames at 1x: 0 mismatched pixels, 92.8 fps, but **a segfault on exit**.
 
-### Next
+### The crash on exit with Mesa d3d12
 
-Install Ubuntu (`wsl --install Ubuntu`, then `wsl -l -v` must list it), then the Linux build and the tests above.
+gdb: the render thread, as it exits, in glibc's `__nptl_deallocate_tsd`, jumps to an address that is no longer mapped; the emulation thread is in `VDP1_HWR_Kill` → `sthread_join`. So a thread-specific-data destructor registered on the render thread belonged to a library unloaded before the thread ended. Experiments: without the core's two `dlclose` calls it still crashed (3 of 3 runs); without `eglTerminate` as well, it didn't (3 of 3). Mesa's d3d12 driver unloads WSL's `libd3d12`/`libdxcore` in `eglTerminate`, and those had registered a destructor for the calling thread. llvmpipe registers none, which is why the tests on llvmpipe never saw it.
+
+Fix (`mednafen/ss/vdp1_glctx.c`, EGL part only): libEGL and libGL are loaded once and kept (static handles, set by the render thread; the next render thread starts after the previous one was joined), and the display is never terminated. Destroying a context releases it, destroys the context and the pbuffer (GPU memory given back), and calls `eglReleaseThread`. A second reason not to terminate: a display is shared by the whole process, and on the last-resort path `eglGetDisplay(NULL)` returns the frontend's own default display, which `eglTerminate` would have pulled from under it. The WGL part is unchanged (it ran clean on Windows throughout).
+
+Tests (`tools/vdp1_hwr_test.sh`, `tools/headless_runner.c`):
+
+- Runner option `RUNNER_RELOAD=N`: after the run, unload the game, deinit, init, load it again and run N frames in the same process (a frontend opening a second game).
+- Check 9: the game loaded twice in one process; OpenGL comes up both times and the second load compares with zero mismatched pixels (covers the kept display and libraries).
+- Check 10, last: every run of the script exited 0 (until now only check 7 looked at the exit status; check 8's runs now record it too).
+- On d3d12 (Sonic R, 600 frames at 1x): the committed core exits with SIGSEGV in 3 of 3 runs, and with `RUNNER_RELOAD` dies at the first unload; the fixed core exits 0 in 3 of 3 (342 passes compared, 0 mismatched pixels), and with `RUNNER_RELOAD=1500` gets OpenGL twice, compares clean (389 passes, 0 mismatched) and exits 0. So check 10 fails on the committed core and passes on the fix there; check 9 guards the new path (display and libraries kept, reused by the second load).
+- The whole script on d3d12 can't be used as that proof: on the generated audio CD, d3d12 deadlocks (next section) with both cores. On llvmpipe with the fix: checks 1 to 7, 9 and 10 pass (`vdp1_hwr_test.sh 1000`, 3.5 minutes; 9: 380 passes compared on the second load, 0 mismatched; 10: 12 runs, all exit 0). Then the full script with the fix and check 8 (`vdp1_hwr_test.sh 3000` with `VDP1_HWR_INTERLACED_GAME`, Zen Nihon Pro Wres, llvmpipe, 37 minutes): checks 1 to 10 all pass, no FAIL or SKIP (1: 3006 identical hashes; 2: 444 passes, 0 mismatched; 3: 87 passes with every write mode forced, 0 mismatched; 5: 647,877 lines with enlarged sprite rows; 8: 297 lines with detail at 4x progressive, 151 bob lines, every pixel mixed identical at 4x off and progressive over 10,500 frames each; 9: 380 passes, 0 mismatched; 10: 19 runs, all exit 0). This is the run to cite for the fixed core.
+- Windows (MSYS2 build of the libretro tree with the fix): `RUNNER_RELOAD=1500` on Sonic R, OpenGL up twice (WGL), 0 mismatched pixels, exit 0.
+- Strict C89 (`gcc` and `x86_64-w64-mingw32-gcc`, `-std=c89 -pedantic -Wall`): no diagnostic in `vdp1_glctx.c`.
+
+### Mesa d3d12 can also deadlock (driver bug, not the core's)
+
+On the test script's generated audio CD (BIOS intro and CD player), the renderer at 1x on d3d12 hangs every time, old core and fixed alike (4 of 4 runs; the emulation thread runs its 1,000 frames in under 3 s, dropping passes as at 1x it may, then waits in `VDP1_HWR_Kill` forever). gdb: the render thread in `RT_ApplyVRAM` → `glTexSubImage2D` (client memory into the R16UI VRAM texture), about 15 frames deep in `libgallium`, waiting on a `pthread_mutex` whose `__owner` is the render thread itself: the driver relocks a non-recursive lock it holds. Once also in `RT_Flush` (a draw). Ubuntu's debuginfod gave no symbols for `libgallium`, so the Mesa function is unnamed; no matching Mesa or WSL report found. Sonic R never hung on d3d12 (about 15 runs). Batocera never uses d3d12 (native Mesa or NVIDIA), so it is left alone: d3d12 is good for speed and for catching teardown faults, llvmpipe is the reference. Worth a look if the same hang ever shows on a native driver: an upload into a texture that queued draws of the same pass still sample may be what sends d3d12 down that path.
+
+### Not done
+
+- Real Linux on real hardware (WSL2 gives llvmpipe or d3d12, not a native Mesa or NVIDIA driver; the EGL device platform for NVIDIA is still unrun).
+- RetroArch by hand: done by the user on 2026-12-05 (Windows DLL); reported as looking good.
+- Batocera (step 3): not started. glibc is no obstacle: Batocera 44 has 2.43 and the core needs 2.38.

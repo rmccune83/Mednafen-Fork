@@ -1,6 +1,6 @@
 # Saturn GPU renderer: Batocera install plan (L5)
 
-Status: research only, 2026-12-04. Nothing has been built, installed or changed in either repo. Read the handoff first: [ss-gpu-renderer-libretro-port.md](ss-gpu-renderer-libretro-port.md). This file is the plan for its step 3.
+Status, 2026-12-05: installer written (`tools/batocera/` in the libretro tree, uncommitted) and tested against a fake Batocera root; not yet run on a Batocera box. Research 2026-12-04, rechecked against the `batocera-44` tag on 2026-12-05. Read the handoff first: [ss-gpu-renderer-libretro-port.md](ss-gpu-renderer-libretro-port.md). This file is the plan for its step 3.
 
 ## Goal
 
@@ -9,6 +9,17 @@ Install the "Beetle Saturn HW" core (`mednafen_saturn_hw_libretro`) on Batocera 
 ## Findings
 
 Batocera v44 itself has not been checked on a box yet. The findings come from Batocera's `master` branch (as read on 2026-12-04), the batocera-switch repo, and the Batocera wiki. Each one needs confirming on a v44 box (see "Box checks").
+
+Rechecked on 2026-12-05 against the `batocera-44` tag (17 Nov 2026) and the EmulationStation commit it pins (`04b2a9e6`). Everything below still holds, and these were added:
+
+- **The fallback also deletes the setting.** When the chosen core's `.so` or `.info` is missing, the launcher logs `libretro core <core> is not installed, using <default> instead` to `/userdata/system/logs/batocera-launch.log` (overwritten at each launch), and removes the matching `saturn.core=` line from `/userdata/system/batocera.conf`.
+- **Overlays replace whole elements.** For a system with the same `<name>`, each child element in an `es_systems_*.cfg` overlay replaces the stock one; `<emulators>` is replaced as a block, not merged. So the overlay must carry the whole stock Saturn emulator list. A user `es_systems_custom.cfg` or `es_systems.cfg` becomes the base list and hides the stock one: never write those. The stock list is generated as `<emulators><emulator name="libretro"><cores><core default="true">beetle-saturn</core>...`; the stock file is `/usr/share/emulationstation/es_systems.cfg`.
+- **No allow-list.** The launcher checks only that the `.so` and `.info` exist, and reads `savestate` and `savestate_features` from the `.info`. A core id with no entry point gets the base `Core` class (no Saturn pad, crosshair or wheel handling, RetroAchievements off).
+- **Core options survive.** The launcher rewrites `/userdata/system/configs/retroarch/cores/retroarch-core-options.cfg` at each launch from what it read, so options set in RetroArch's Quick Menu stay. `batocera.conf` can also set them: `saturn.retroarchcore.<key>=<value>`, per game `saturn["<rom file>"].retroarchcore.<key>=...`.
+- **`curl http://127.0.0.1:1234/reloadgames`** makes EmulationStation re-read `es_systems.cfg` and the overlays (batocera-switch uses it too).
+- **Services.** `/userdata/system/services/<name>`, called with `start`, `stop` or `status`; the name must match `^[_[:alpha:]][_[:alpha:][:digit:]]*$` (no hyphens), so the service is `mednafen_saturn_hw`. `batocera-services enable <name>` adds it to `system.services`; the code that starts enabled services at boot was not found in the source, so the reboot test matters.
+- **The stock package already builds `mednafen_saturn_hw_libretro.so`** (upstream's GL build name) and installs it as `beetle-saturn_libretro.so`, so our id does not collide on the box. The installer refuses if anything else is at our paths.
+- batocera-switch (for ideas): version from `batocera-es-swissknife --version | grep -oE '^[0-9]+'`, `dialog` for its UI, one link into `/usr/bin` recreated by a boot service, no `batocera-save-overlay`, no checksums, no uninstaller.
 
 - **Core files are looked up at fixed paths.** Batocera loads `/usr/lib/libretro/<core>_libretro.so` and requires `/usr/share/libretro/info/<core>_libretro.info`. Both must exist. Sources: [core.py](https://github.com/batocera-linux/batocera.linux/blob/master/python-src/batocera-launch-libretro/batocera_launch_libretro/core.py), [libretro_info.py](https://github.com/batocera-linux/batocera.linux/blob/master/python-src/batocera-launch-libretro/batocera_launch_libretro/libretro_info.py).
 - **A missing core falls back silently.** If the chosen libretro core is not installed, Batocera logs a warning and runs its default core instead ([emulator.py](https://github.com/batocera-linux/batocera.linux/blob/master/python-src/batocera-launch-libretro/batocera_launch_libretro/emulator.py), lines 154 to 162). A broken install looks like it works and runs stock Saturn. Every test must check which core actually ran.
@@ -21,19 +32,36 @@ Batocera v44 itself has not been checked on a box yet. The findings come from Ba
 ## Plan A: curl install (proposed first)
 
 1. **Box checks** (below) and the core id decision.
-2. **Linux core build (L2).** Needs a WSL2 distribution; none was installed on 2026-12-04. Build with `make HAVE_VDP1_HWR=1`. Check the newest `GLIBC_` symbol (`objdump -T`) and the `libstdc++` dependency against Batocera's glibc. Run the EGL path. If EGL is unavailable the core must log "unavailable" and run in software at 1x.
+2. **Linux core build (L2).** Done 2026-12-05 in WSL2 Ubuntu 26.04 (log entry L2): EGL path runs, fallback without EGL works. Built there, the `.so` needs only `libc.so.6` (no libstdc++) but `GLIBC_2.38` (only `__isoc23_strto*`, from 26.04's headers; everything else is at most 2.34). Batocera 44 ships glibc 2.43 (tag `batocera-44`, Batocera's Buildroot fork at `5054e58`: `GLIBC_VERSION = 2.43-27-g4070d808`, the same as Buildroot 2026.05; Batocera does not override it), so a build from Ubuntu 26.04 (glibc 2.43) loads there as it is. The stack is not executable (`GNU_STACK` is `RW`), which glibc 2.41 and newer require of a library loaded with `dlopen`. `ldd --version` in the box checks confirms it on the box.
 3. **Core id `mednafen_saturn_hw`.** The Makefile already produces `mednafen_saturn_hw_libretro.so` and `mednafen_saturn_hw_libretro.info`, which match Batocera's lookup. The stock `beetle-saturn` is untouched.
 4. **Release.** A GitHub release on the beetle-saturn-libretro repo, from a tag, with the `.so`, the `.info` and SHA-256 sums. `origin/master` is `c787447` on 2026-12-04; the tag should point at a commit that is pushed.
 5. **Installer** (bash, same shape as switch-install):
    - a. Refuse unless the box is Batocera 44 on x86_64 (`batocera-info`, `batocera-es-swissknife --version`).
-   - b. Download the release and check the SHA-256. No BIOS in the payload.
+   - b. Download the release and check the SHA-256. No BIOS in the payload. (First version: the user copies the `saturn-hw` folder over the network share; the SHA-256 sums are checked the same way. Download comes with the release.)
    - c. Install the files under `/userdata/system/mednafen-saturn-hw/`.
    - d. Link `/usr/lib/libretro/mednafen_saturn_hw_libretro.so` and `/usr/share/libretro/info/mednafen_saturn_hw_libretro.info` to those copies.
    - e. Write `/userdata/system/configs/emulationstation/es_systems_saturn_hw.cfg`. Take the Saturn `<system>` block from the stock `es_systems.cfg`, found by path rather than hard-coded, and add `<core>mednafen_saturn_hw</core>` to the libretro emulator's cores. Leave out `<command>` and change no defaults. Use `python3` for the XML.
-   - f. Add a boot service at `/userdata/system/services/mednafen-saturn-hw` that repeats step d, and enable it with `batocera-services`.
-   - g. Restart EmulationStation.
-   - An uninstall script removes the overlay, the service, the links and the folder.
+   - f. Add a boot service at `/userdata/system/services/mednafen_saturn_hw` (no hyphens allowed) that repeats steps d and e, and enable it with `batocera-services`. Rewriting the overlay at each boot picks up a Batocera update's Saturn list.
+   - g. Ask EmulationStation to reload (`/reloadgames`).
+   - An uninstall script removes the overlay, the service, the links, this core's lines in `batocera.conf` and the folder.
+   - Written 2026-12-05: see "Installer (written)" below.
 6. **Tests** (below).
+
+## Installer (written)
+
+In the libretro tree, `tools/batocera/` (uncommitted; `.gitattributes` keeps it LF):
+
+- `install.sh`: checks root, x86_64, Batocera 44 (`SATURN_HW_ANY_VERSION=1` skips this), the files against `SHA256SUMS`, the shape of the stock Saturn entry, and that nothing else is at the two `/usr` paths. Nothing is changed until they all pass. Then it copies the files to `/userdata/system/mednafen-saturn-hw/`, makes the links, loads the core once through its link (`python3` ctypes, `retro_api_version()`; this catches glibc or a `noexec` userdata), writes the overlay, installs and enables the service, and calls `/reloadgames`. Any failure after copying runs the uninstaller. No questions asked, so it also works piped from `curl` later.
+- `uninstall.sh` (also copied to the install folder): removes our links only, disables and removes the service, removes the overlay, the `saturn...core=mednafen_saturn_hw` lines and `retroarchcore.beetle_saturn_vdp1_*` lines in `batocera.conf`, and the folder.
+- `saturn-hw-ctl` (`link`, `unlink`, `overlay`, `loadtest`, `status`), `mednafen_saturn_hw.service`, `es_overlay.py` (the overlay: name + the stock `<emulators>` with `<core>mednafen_saturn_hw</core>` added to libretro; written only when it changes).
+- `make_payload.sh [CORE_SO] [OUTDIR]`: makes `batocera-payload/saturn-hw/` (stripped core, `.info`, scripts, `SHA256SUMS`) and `saturn-hw.tar.gz`; strips CR. `batocera-payload/` is in `.gitignore`.
+- `install_test.sh [CORE_SO]`: 39 checks against a fake Batocera 44 root (`SATURN_HW_ROOT`, fake `batocera-es-swissknife`, `batocera-services` and `curl`): install, reinstall, the service after a "reboot" and after the stock list changes, uninstall, `batocera.conf` cleanup, and refusals (Batocera 43, a foreign file at the core path, a damaged copy, a Saturn entry without libretro, a core that does not load, CRLF sources). All pass in WSL2 with a stub core and with the real core (2026-12-05). The CRLF check fails without the CR stripping.
+
+First install on a box (built 2026-12-05 from `c787447` plus the uncommitted EGL crash fix; core SHA-256 `6949c663...`):
+
+1. Copy `C:\Code\beetle-saturn-libretro\batocera-payload\saturn-hw` to `\\BATOCERA\share\` (that is `/userdata`).
+2. In Batocera's xterm: `bash /userdata/saturn-hw/install.sh`.
+3. Then the tests below; `bash /userdata/system/mednafen-saturn-hw/saturn-hw-ctl status` shows what is in place.
 
 ## Plan B: custom Batocera image (fallback)
 
@@ -72,8 +100,8 @@ Also check:
 
 - **Silent fallback** to the stock core (see Findings). Every test checks the core name.
 - **Generic launcher.** A core with a new name has no 3D pad, crosshair or wheel mapping in v1. Fixing it means registering the entry point, which is a `.dist-info` in Batocera's Python site-packages. That is another `/usr` write and is untested.
-- **EGL.** The EGL path has never run, on Linux or on Batocera's Mesa. The core needs GL 3.3 core profile.
-- **glibc and libstdc++.** Unknown until the box checks.
+- **EGL.** The EGL path ran in WSL2 (Mesa llvmpipe and d3d12, log entry L2), not yet on Batocera's Mesa. The core needs GL 3.3 core profile.
+- **glibc and libstdc++.** The core needs no libstdc++. The WSL2 build needs glibc 2.38 (2.34 without the C23 `strto*` names). Batocera 44 has 2.43, so this is settled; `ldd --version` on the box is the last check.
 - **Batocera updates.** The stock `es_systems.cfg` location has moved between versions: the wiki says `/usr/share/emulationstation`, an old forum post says `/etc/emulationstation`. The installer must refuse unknown versions.
 - **Sources.** The findings come from Batocera `master` and a 2022 wiki page, not from v44.
 - **`curl | bash` runs remote code.** Pin a tag and check the SHA-256 in the one-liner.

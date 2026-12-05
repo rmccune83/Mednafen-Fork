@@ -16,7 +16,7 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 - **Upstream quality**: follow that tree's `AGENTS.md` strictly. In short: new files are C89 that MSVC compiles (`/* */` comments, declarations at the top of blocks); no mutexes, no sleeps, no wall-clock polling (threads hand over through `retro_atomic`, SPSC rings and eventcounts); nothing allocated during play; every change ships with a test; built on Linux and cross-compiled with MinGW-w64; files in `libretro-common/` are never edited.
 - **Separate core**: the GPU build is "Beetle Saturn HW", `mednafen_saturn_hw_libretro`, built with `make HAVE_VDP1_HWR=1`. It installs beside the stock "Beetle Saturn". The default build (no flag) is the stock core without any renderer code.
 - **GL context**: the core makes its own offscreen OpenGL 3.3 core context (WGL on a hidden window on Windows, EGL surfaceless/device/default on Linux), loaded at run time. Not libretro's HW render interface: the GPU only draws offscreen, the result is read back and mixed by the CPU VDP2 renderer, and the frame goes to the frontend as a normal software frame.
-- **Dev loop**: Windows (MSYS2 MinGW64 build, RetroArch at `C:\RetroArch-Win64`) first; Linux builds in WSL2 Ubuntu (user was installing it on 2026-12-03; check `wsl -l -v`).
+- **Dev loop**: Windows (MSYS2 MinGW64 build, RetroArch at `C:\RetroArch-Win64`) first; Linux builds in WSL2 Ubuntu 26.04 (installed 2026-12-05; see "Linux (WSL2)" under Building).
 
 ## Where things are
 
@@ -24,7 +24,7 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 |---|---|
 | This fork (standalone Mednafen with the renderer) | `C:\Code\Mednafen-Fork`, branch `main`. Unmodified base: commit `5496284`. Renderer: `src/ss/vdp1_hwr.cpp`. |
 | libretro core | `C:\Code\beetle-saturn-libretro`, branch `master`. Base: `7126d65` (upstream). Committed by the user: `6cd3e9d` (L1, "Saturn vdp1 renderer ported"), `26887d5` (the "Beetle Saturn HW" rename), `f1ba5b4` (L3, "Port vdp2, set triangles to off by default"), `45aafcf` (L4, "Port adaptive deinterlacer"). |
-| Libretro tree (as of 2026-12-04: clean, in sync with `origin/master` at `c787447`; the L4 continuation is in `54e09a5`) | L4 continued: `libretro.c`, `mednafen/ss/vdp2.c`, `mednafen/ss/vdp2_deinterlace.h`, `mednafen/ss/vdp2_render.c`, `mednafen/video/Deinterlacer.c`, `mednafen/video/Deinterlacer.h`, `tools/deinterlacer_test.c`, `tools/headless_runner.c` (`RUNNER_PRESS` list), `tools/vdp1_hwr_test.sh` (check 8). Nothing outstanding. |
+| Libretro tree (as of 2026-12-05: HEAD `c787447`, in sync with `origin/master`; uncommitted: the L2 fix in `mednafen/ss/vdp1_glctx.c`, `tools/headless_runner.c`, `tools/vdp1_hwr_test.sh`; the Batocera installer `tools/batocera/`, `.gitattributes`, `.gitignore`) | L4 continued: `libretro.c`, `mednafen/ss/vdp2.c`, `mednafen/ss/vdp2_deinterlace.h`, `mednafen/ss/vdp2_render.c`, `mednafen/video/Deinterlacer.c`, `mednafen/video/Deinterlacer.h`, `tools/deinterlacer_test.c`, `tools/headless_runner.c` (`RUNNER_PRESS` list), `tools/vdp1_hwr_test.sh` (check 8). Nothing outstanding. |
 | Games | `C:\roms\saturn`: Sonic R (USA), Burning Rangers (USA), Choro Q Park (Japan), Zen Nihon Pro Wres featuring Virtua (Japan). |
 | BIOS | `C:\RetroArch-Win64\system` (`sega_101.bin`, `mpr-17933.bin`), also `firmware/` in this fork. |
 | RetroArch | `C:\RetroArch-Win64`. Beetle Saturn HW installed: `cores\mednafen_saturn_hw_libretro.dll`, `info\mednafen_saturn_hw_libretro.info`. |
@@ -35,7 +35,7 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | File | Role |
 |---|---|
 | `mednafen/ss/vdp1_hwr.c`, `.h` | The renderer, C89 translation of the fork's `vdp1_hwr.cpp`. API `VDP1_HWR_*`; stubs as macros when `HAVE_VDP1_HWR` is off. |
-| `mednafen/ss/vdp1_glctx.c`, `.h` | Offscreen GL context (WGL / EGL), libraries loaded with `LoadLibrary`/`dlopen`. |
+| `mednafen/ss/vdp1_glctx.c`, `.h` | Offscreen GL context (WGL / EGL), libraries loaded with `LoadLibrary`/`dlopen`. EGL: libEGL/libGL stay loaded and the display initialized for the life of the process (no `eglTerminate`, no `dlclose`; L2). |
 | `mednafen/ss/shaders/*.glsl` | The six shaders, unchanged from the fork. |
 | `mednafen/ss/vdp1_hwr_shaders.h` | Generated from the `.glsl` files by `python tools/gen_vdp1_hwr_shaders.py` (one string literal per line); committed. Regenerate after editing a shader. |
 | `mednafen/ss/vdp1.c` | The hooks, as in the fork's `vdp1.cpp`. |
@@ -48,7 +48,8 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | `mednafen/video/Deinterlacer.c`, `.h` | L4: `DEINT_ADAPTIVE` (`deint_adaptive()`, C89 translation of the fork's `Deinterlacer_Adaptive`), `Deinterlacer_Reserve()` (history allocated at load / option change only; `Process` allocates nothing), FastMAD on reserved buffers without the one-million-pixel cap. `Deinterlacer_ProcessRows()`: Adaptive at scale N takes a line's N rows together (one motion decision per line, widened by one original pixel, moving pixels interpolated between the neighbouring lines; 1x unchanged). |
 | `tools/vdp1_hwr_test.sh` | The renderer test (see below). |
 | `tools/deinterlacer_test.c`, `.sh` | The deinterlacer test (Adaptive and FastMAD; see below). |
-| `tools/headless_runner.c` | The tree's minimal frontend. Added for the port: on Windows it pins the core's `time()` imports, so runs are reproducible (the SMPC RTC reads the host clock); `RUNNER_DUMP` writes only the last frame. |
+| `tools/batocera/` | The Batocera installer (step 3): `install.sh`, `uninstall.sh`, `saturn-hw-ctl`, `es_overlay.py`, `mednafen_saturn_hw.service`; `make_payload.sh` builds the folder to copy to the box, `install_test.sh` tests it all against a fake Batocera root. See [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). |
+| `tools/headless_runner.c` | The tree's minimal frontend. Added for the port: on Windows it pins the core's `time()` imports, so runs are reproducible (the SMPC RTC reads the host clock); `RUNNER_DUMP` writes only the last frame; `RUNNER_RELOAD=N` loads the game a second time in the same process (L2). |
 
 ### How the translation differs from the fork (summary; details in log entry L1)
 
@@ -68,9 +69,9 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 
 **L4 continued**: VDP1 rows spread over double-density line pairs at scale above 1 (the hairlines at moving edges in interlaced games are gone; Progressive and Off now clean at 4x), Adaptive deinterlacing a line's rows together. Tests: `deinterlacer_test.sh` (rows checks), `vdp1_hwr_test.sh` check 8 with an interlaced game. Details in the log entry "L4, continued".
 
-**L2 not done (Linux)**: WSL2 still had no distribution on 2026-12-04, also after the user said Ubuntu was installed (`wsl -l -v`, `wsl --list --all`). On Windows the tree's `check_lockfree.py` passes under MSYS2 and the strict C89 check of the new files is clean; see log entry L2.
+**L2 done (Linux, 2026-12-05)**: in WSL2 Ubuntu 26.04 the core builds clean, the EGL path runs (llvmpipe and, with `GALLIUM_DRIVER=d3d12`, the Radeon), `vdp1_hwr_test.sh` and every test of the tree pass on Linux (also their `MINGW=1` cases under Wine), the fallback without EGL works, and the MinGW cross-build runs clean on Windows. One fault found and fixed: a crash on exit with Mesa d3d12, caused by `eglTerminate` (fix in `vdp1_glctx.c`, tests: runner option `RUNNER_RELOAD`, checks 9 and 10 of `vdp1_hwr_test.sh`). **The fix is not committed yet** (libretro tree: `mednafen/ss/vdp1_glctx.c`, `tools/headless_runner.c`, `tools/vdp1_hwr_test.sh`). Details in log entry L2.
 
-Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner; no moving interlaced picture looked at), Batocera (researched 2026-12-04, nothing built; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md)).
+Tried by the user in RetroArch on 2026-12-05: looked good (no details recorded). Not done: Linux on real hardware (WSL2 only), Batocera (researched 2026-12-04, nothing built; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md)).
 
 ## Building
 
@@ -86,7 +87,16 @@ MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro &&
 - Strict check for new C files: `gcc -std=c89 -pedantic -fsyntax-only -DHAVE_VDP1_HWR -DWANT_THREADING -DHAVE_THREADS -I. -I./mednafen -I./mednafen/include -I./libretro-common/include -D__LIBRETRO__ file.c` (checked 2026-12-04: no diagnostic points into the new files; the errors come from upstream's shared headers, `//` comments in `mednafen-types.h`, `math_ops.h`, `ss/ss.h`, `state.h` and `video/surface.h`, unchanged since `7126d65`. Read only the diagnostics for the new files).
 - Install for RetroArch: copy the DLL to `C:\RetroArch-Win64\cores\` and `mednafen_saturn_hw_libretro.info` to `C:\RetroArch-Win64\info\`. RetroArch must not be running (the DLL is locked).
 
-Linux (WSL2, not done yet): `make HAVE_VDP1_HWR=1 -j$(nproc)` gives `mednafen_saturn_hw_libretro.so`; `AGENTS.md` also wants the MinGW-w64 cross-build (`make platform=win CC=x86_64-w64-mingw32-gcc ...`) and the tree's own tests (`python3 tools/check_lockfree.py`, `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`). For Batocera, build against an old enough glibc (Ubuntu 22.04 or older is a safe start) or in Batocera's own buildroot; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
+### Linux (WSL2)
+
+- Distribution `Ubuntu` (26.04.1, WSL 2; user `ryan`). Commands go through `wsl -d Ubuntu -- bash -c "..."` from PowerShell; for anything with quotes, `$` or awk, write a script to the scratch folder and run `wsl -d Ubuntu -- bash /mnt/c/.../script.sh` (inline quoting through PowerShell broke several times). Root without a password: `wsl -d Ubuntu -u root -- ...` (for `apt-get`).
+- Installed: `build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libegl1 libgl1 libgl1-mesa-dri mesa-utils libzstd1 wine gdb`.
+- Build in a clone in the Linux file system, not in `/mnt/c` (objects are built in the source tree): `git clone /mnt/c/Code/beetle-saturn-libretro ~/bsl && cd ~/bsl && make HAVE_VDP1_HWR=1 -j16` (27 s) gives `mednafen_saturn_hw_libretro.so`. Uncommitted changes don't travel with the clone; copy the files over (strip CR: `tr -d '\r'`).
+- Cross-build (another clone): `make platform=win CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ HAVE_VDP1_HWR=1 -j8`.
+- The tree's tests: `python3 tools/check_lockfree.py --zstd-library /usr/lib/x86_64-linux-gnu/libzstd.so.1` (in its own clone: it runs `make clean`), `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`, `CC=gcc sh tools/deinterlacer_test.sh`; each also with `MINGW=1`.
+- OpenGL: Mesa uses llvmpipe by default (slow: `vdp1_hwr_test.sh 3000` takes 19 minutes); `GALLIUM_DRIVER=d3d12` puts it on the Radeon. Run `vdp1_hwr_test.sh` both ways: d3d12 is the driver that found the crash on exit. But Mesa 26.2.4's d3d12 driver deadlocks on itself inside `glTexSubImage2D` on the test script's generated disc, every time (see L2), so the whole script can't run on d3d12; use games (Sonic R never hung) and `RUNNER_RELOAD` there. A d3d12 run that stops using CPU is that, not the core.
+- BIOS and games straight from Windows: `VDP1_HWR_SYSDIR=/mnt/c/RetroArch-Win64/system`, `/mnt/c/roms/saturn/...`. The runner on Linux: `gcc -O2 -I libretro-common/include tools/headless_runner.c -o ~/runner -ldl`; pin the clock with `LD_PRELOAD` of `tools/faketime.c` built with `gcc -O2 -shared -fPIC`.
+- The `.so` needs `GLIBC_2.38` when built on 26.04 (only `__isoc23_strto*`); Batocera 44 ships glibc 2.43 (tag `batocera-44`, Batocera's Buildroot fork at `5054e58`: `GLIBC_VERSION = 2.43-27-g4070d808`, the same as Buildroot 2026.05; Batocera does not override it), so a build from Ubuntu 26.04 (glibc 2.43) loads there as it is. The stack is not executable (`GNU_STACK` is `RW`), which glibc 2.41 and newer require of a library loaded with `dlopen`. See [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
 
 ## Testing
 
@@ -96,7 +106,7 @@ Linux (WSL2, not done yet): `make HAVE_VDP1_HWR=1 -j$(nproc)` gives `mednafen_sa
 MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro && VDP1_HWR_SYSDIR=/c/RetroArch-Win64/system CC=gcc sh tools/vdp1_hwr_test.sh 3000"
 ```
 
-It generates an audio CD (the BIOS intro and CD player), and checks: (1) savestate and frame hashes identical with `software` and `opengl`; (2) zero mismatched pixels at 1x; (3) the same with every write mode forced; (4) savestates at 2x identical to software; (5) frames at 2x exactly twice the software size and identical in a second run; (6) `MDFN_SS_VDP2_WIDE_BRUTE=1` (mix every output pixel) gives identical frames at 2x, 3x, 4x; (7) with the frontend lending its buffer every frame, loans kept and frames the same. Exit 0 = pass, 77 = no OpenGL. Takes about 2.5 minutes. Runs keep stdout (hash lines) and stderr (core log) apart; merged, the log cuts hash lines.
+It generates an audio CD (the BIOS intro and CD player), and checks: (1) savestate and frame hashes identical with `software` and `opengl`; (2) zero mismatched pixels at 1x; (3) the same with every write mode forced; (4) savestates at 2x identical to software; (5) frames at 2x exactly twice the software size and identical in a second run; (6) `MDFN_SS_VDP2_WIDE_BRUTE=1` (mix every output pixel) gives identical frames at 2x, 3x, 4x; (7) with the frontend lending its buffer every frame, loans kept and frames the same; (9) the game unloaded and loaded again in one process (`RUNNER_RELOAD`), OpenGL up twice and zero mismatched pixels; (10, last) every run exited 0. Exit 0 = pass, 77 = no OpenGL. Takes about 2.5 minutes. Runs keep stdout (hash lines) and stderr (core log) apart; merged, the log cuts hash lines.
 
 ### Check 8 of the renderer test (needs an interlaced game)
 
@@ -166,20 +176,20 @@ Load a game with Beetle Saturn HW, Quick Menu > Core Options > Video > VDP1 Rend
 
 In order. Each one gets an L-entry in the milestone log.
 
-### 1. Try L3 and L4 in RetroArch (with the user)
+### 1. Try L3 and L4 in RetroArch (with the user): done 2026-12-05
+
+The user tried the core by hand and reported that it looked good. What follows is the checklist, kept for later builds.
 
 The core in `C:\RetroArch-Win64\cores` is the build with the L4 continuation (installed 2026-12-04). Things only a person can check: picture and smoothness at 2x to 4x in real play (menus, gameplay, interlaced games), frontend shaders and filters with the larger frame, the light gun crosshair if a gun game is at hand; in an interlaced game in play (Zen Nihon Pro Wres matches) at 2x to 4x, Deinterlace Method Progressive, Adaptive and Bob: smooth slanted edges, no combing; Progressive the cleanest, Adaptive soft on motion, Bob's still text jumping a line. The L4 continuation is already committed (`54e09a5`).
 
-### 2. Linux build in WSL2 (L2)
+### 2. Linux build in WSL2 (L2): done 2026-12-05
 
-- Needs a distribution first: none on 2026-12-04 (`wsl -l -v`: no installed distributions). Install with `wsl --install Ubuntu`, then check that `wsl -l -v` lists it. The Windows part is done (`check_lockfree.py` passes; see L2).
-- Build with `HAVE_VDP1_HWR=1`; run `tools/vdp1_hwr_test.sh` (it uses `faketime.so` on Linux). First run of the EGL code in `vdp1_glctx.c`: surfaceless platform on Mesa, device platform on NVIDIA. WSL2's GPU passthrough (Mesa d3d12) should offer GL 3.3; if not, test on real Linux.
-- MinGW cross-build from Linux, and the tree's own tests, per `AGENTS.md` (`tools/check_lockfree.py` needs `--zstd-library`; on Windows it ran from MSYS2 with `C:/msys64/mingw64/bin/libzstd.dll`, in a separate worktree because it does `make clean`).
-- Fallback check: with no libEGL (or `HAVE_VDP1_HWR=1` and a broken driver), the core must log "unavailable" and run in software at 1x.
+Done (log entry L2). Left for the user: commit the crash-on-exit fix in the libretro tree (`mednafen/ss/vdp1_glctx.c`, `tools/headless_runner.c`, `tools/vdp1_hwr_test.sh`). Not covered by WSL2: a native Linux driver (Mesa on real hardware, NVIDIA's EGL device platform); Batocera will be the first.
 
 ### 3. Batocera (L5)
 
-- Researched 2026-12-04; nothing built or installed. The findings and the proposed plan (a curl install writing to `/userdata` and to links in `/usr`, with a custom image as the fallback) are in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). It needs step 2 first (no Linux build yet), then the box checks listed there.
+- 2026-12-05: installer written and tested against a fake Batocera root (`sh tools/batocera/install_test.sh [CORE_SO]` on Linux), payload built in `batocera-payload/saturn-hw/` (not committed); next is the first install on the box and the tests, both in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). Rebuild the payload in WSL2 after any core change: `sh tools/batocera/make_payload.sh ~/bsl-x/mednafen_saturn_hw_libretro.so batocera-payload` (from the Windows tree under `/mnt/c`).
+- Researched 2026-12-04; then nothing built or installed. The findings and the proposed plan (a curl install writing to `/userdata` and to links in `/usr`, with a custom image as the fallback) are in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). Step 2 is done; next are the box checks listed there (Batocera 44's glibc is 2.43, newer than the 2.38 the WSL2 build needs, so the WSL2 `.so` can be used).
 - Correction: Batocera's Saturn core is `beetle-saturn` (`/usr/lib/libretro/beetle-saturn_libretro.so`), not `mednafen_saturn`.
 
 ## Open questions
