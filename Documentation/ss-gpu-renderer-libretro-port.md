@@ -68,7 +68,7 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 
 **L4 continued**: VDP1 rows spread over double-density line pairs at scale above 1 (the hairlines at moving edges in interlaced games are gone; Progressive and Off now clean at 4x), Adaptive deinterlacing a line's rows together. Tests: `deinterlacer_test.sh` (rows checks), `vdp1_hwr_test.sh` check 8 with an interlaced game. Details in the log entry "L4, continued".
 
-**L2 skipped for now**: WSL2 had no distribution installed (`wsl -l -v`, 2026-12-04).
+**L2 not done (Linux)**: WSL2 still had no distribution on 2026-12-04, also after the user said Ubuntu was installed (`wsl -l -v`, `wsl --list --all`). On Windows the tree's `check_lockfree.py` passes under MSYS2 and the strict C89 check of the new files is clean; see log entry L2.
 
 Not done: Linux build (EGL path never run), RetroArch run by hand (only the headless runner; no moving interlaced picture looked at), Batocera (researched 2026-12-04, nothing built; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md)).
 
@@ -83,7 +83,7 @@ MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro &&
 - Output: `mednafen_saturn_hw_libretro.dll` in the repository root. Without the flag: `mednafen_saturn_libretro.dll`, the stock core.
 - **Run `make platform=win clean` when switching between the two builds**: objects are built in the source tree and make doesn't notice the flag changed.
 - A clean build takes about 2 to 3 minutes. The one warning (`sh7095_jit_x86.c:2250`, `-Wparentheses`) is upstream's.
-- Strict check for new C files: `gcc -std=c89 -pedantic -fsyntax-only -DHAVE_VDP1_HWR -DWANT_THREADING -DHAVE_THREADS -I. -I./mednafen -I./mednafen/include -I./libretro-common/include -D__LIBRETRO__ file.c` (only `long long` warnings are acceptable; the tree uses it throughout).
+- Strict check for new C files: `gcc -std=c89 -pedantic -fsyntax-only -DHAVE_VDP1_HWR -DWANT_THREADING -DHAVE_THREADS -I. -I./mednafen -I./mednafen/include -I./libretro-common/include -D__LIBRETRO__ file.c` (checked 2026-12-04: no diagnostic points into the new files; the errors come from upstream's shared headers, `//` comments in `mednafen-types.h`, `math_ops.h`, `ss/ss.h`, `state.h` and `video/surface.h`, unchanged since `7126d65`. Read only the diagnostics for the new files).
 - Install for RetroArch: copy the DLL to `C:\RetroArch-Win64\cores\` and `mednafen_saturn_hw_libretro.info` to `C:\RetroArch-Win64\info\`. RetroArch must not be running (the DLL is locked).
 
 Linux (WSL2, not done yet): `make HAVE_VDP1_HWR=1 -j$(nproc)` gives `mednafen_saturn_hw_libretro.so`; `AGENTS.md` also wants the MinGW-w64 cross-build (`make platform=win CC=x86_64-w64-mingw32-gcc ...`) and the tree's own tests (`python3 tools/check_lockfree.py`, `sh tools/mapped_readahead_test.sh`, `sh tools/save_writer_test.sh`). For Batocera, build against an old enough glibc (Ubuntu 22.04 or older is a safe start) or in Batocera's own buildroot; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
@@ -172,7 +172,7 @@ The core in `C:\RetroArch-Win64\cores` is the build with the L4 continuation (in
 
 ### 2. Linux build in WSL2 (L2)
 
-- Needs a distribution first (`wsl --install Ubuntu`; none on 2026-12-04).
+- Needs a distribution first: none on 2026-12-04 (`wsl -l -v`: no installed distributions). Install with `wsl --install Ubuntu`, then check that `wsl -l -v` lists it. The Windows part is done (`check_lockfree.py` passes; see L2).
 - Build with `HAVE_VDP1_HWR=1`; run `tools/vdp1_hwr_test.sh` (it uses `faketime.so` on Linux). First run of the EGL code in `vdp1_glctx.c`: surfaceless platform on Mesa, device platform on NVIDIA. WSL2's GPU passthrough (Mesa d3d12) should offer GL 3.3; if not, test on real Linux.
 - MinGW cross-build from Linux, and the tree's own tests, per `AGENTS.md` (`tools/check_lockfree.py` needs `--zstd-library`; on Windows it ran from MSYS2 with `C:/msys64/mingw64/bin/libzstd.dll`, in a separate worktree because it does `make clean`).
 - Fallback check: with no libEGL (or `HAVE_VDP1_HWR=1` and a broken driver), the core must log "unavailable" and run in software at 1x.

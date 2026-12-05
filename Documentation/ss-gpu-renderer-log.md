@@ -22,9 +22,9 @@ Standing requirements:
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
-| L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Not started: WSL2 had no distribution installed on 2026-12-04. |
+| L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Partly done on Windows (2026-12-04): the tree's `check_lockfree.py` passes under MSYS2, the strict C89 check of the new files is clean, the shader header is current. Not started on Linux: no WSL2 distribution is installed (`wsl -l -v`, checked again on 2026-12-04 after the user said Ubuntu was installed). |
 | L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
-| L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. | Continued: VDP1 rows spread over double-density line pairs at scale above 1 (hairlines at moving edges gone), Adaptive deinterlacing a line's rows together; uncommitted.
+| L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. Continued (committed `54e09a5`): VDP1 rows spread over double-density line pairs at scale above 1 (hairlines at moving edges gone), Adaptive deinterlacing a line's rows together. |
 | L5 | libretro port: Batocera v44 install (curl one-liner writing a userdata core and links into `/usr`; fallback: custom image) | Planned, not started: research done 2026-12-04, see `ss-gpu-renderer-batocera.md`. Waits for L2 (Linux build). |
 
 ---
@@ -1115,3 +1115,25 @@ L4's check "Adaptive at 2x and 4x equals software at 1x on the fade" no longer h
 - Double-density interlaced games other than Zen Nihon Pro Wres and Burning Rangers' title screen; a double-interlace VDP1 game; PAL.
 - RetroArch by hand.
 - FastMAD could take the same per-line treatment (one deinterlacer for a line's rows); not done.
+
+## L2: libretro port: Windows-side checks before the Linux build (no WSL2 distribution yet)
+
+### Status
+
+Not started on Linux. On 2026-12-04 `wsl -l -v` and `wsl --list --all` both report that no distributions are installed, and there is no Ubuntu package under `AppData\Local\Packages`. The user had said Ubuntu was installed; it was not, so nothing was installed from here.
+
+### Done on Windows (`beetle-saturn-libretro`, HEAD `c787447`, clean tree)
+
+- `tools/check_lockfree.py --zstd-library C:/msys64/mingw64/bin/libzstd.dll` ran from a detached worktree at HEAD (so its `make clean` did not touch the working tree; the worktree was removed afterwards). MSYS2 MINGW64: gcc 16.2.0, GNU make 4.4.1, mingw-w64, platform `win`. Result: "All thread/codec checks passed": CD reader, eventcount (WaitOnAddress and timed sleep), renderer back-pressure, 12 CHD fixtures read local and mapped with 7-byte frontend reads, ZIP CRCs, truncated CHD ranges rejected. The build printed two `git: command not found` lines (MINGW64's PATH has no git); the build and the tests went on.
+- Strict C89 (`gcc -std=c89 -pedantic -Wall -Wextra -fsyntax-only`) on `vdp1_hwr.c`, `vdp1_glctx.c`, `Deinterlacer.c` and `deinterlacer_test.c`: no diagnostic points into the port's files. Every error comes from a shared header that is unchanged since upstream `7126d65`: `//` comments in `mednafen-types.h`, `math_ops.h`, `ss/ss.h`, `state.h` and `video/surface.h`. The handoff had said only `long long` warnings were expected; that was wrong for this compiler. Left alone: they are upstream's, not the port's.
+- `tools/gen_vdp1_hwr_shaders.py`, run on a copy of the shaders in a scratch folder: its output is byte-identical to the committed `mednafen/ss/vdp1_hwr_shaders.h`.
+
+### Not run (needs Linux)
+
+- `tools/mapped_readahead_test.sh` and `tools/save_writer_test.sh`: ASan, UBSan and TSan, `setarch`, and Wine for their `MINGW=1` cases. Neither runs on Windows.
+- `tools/vdp1_hwr_test.sh`, including the EGL path (`vdp1_glctx.c`, never run) and `faketime.so`.
+- The Linux build with `HAVE_VDP1_HWR=1`, and the MinGW cross-build from Linux.
+
+### Next
+
+Install Ubuntu (`wsl --install Ubuntu`, then `wsl -l -v` must list it), then the Linux build and the tests above.
