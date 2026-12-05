@@ -1162,4 +1162,54 @@ On the test script's generated audio CD (BIOS intro and CD player), the renderer
 
 - Real Linux on real hardware (WSL2 gives llvmpipe or d3d12, not a native Mesa or NVIDIA driver; the EGL device platform for NVIDIA is still unrun).
 - RetroArch by hand: done by the user on 2026-12-05 (Windows DLL); reported as looking good.
-- Batocera (step 3): not started. glibc is no obstacle: Batocera 44 has 2.43 and the core needs 2.38.
+- Batocera (step 3): started later the same day, see L5. glibc is no obstacle: Batocera 44 has 2.43 and the core needs 2.38.
+
+## L5: libretro port: Batocera installer, first install on a box
+
+### Status
+
+Started 2026-12-05. The installer is in the libretro tree under `tools/batocera/` (uncommitted): `install.sh`, `uninstall.sh`, `saturn-hw-ctl`, `es_overlay.py`, the boot service `mednafen_saturn_hw.service`, `make_payload.sh` (builds `batocera-payload/saturn-hw/`, not committed) and `install_test.sh` (a fake Batocera 44 root in WSL2: all checks pass with a stub core and with the real one). Design, findings and the test list: [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
+
+### On the box
+
+- The user copied the payload to the box, ran `bash /userdata/saturn-hw/install.sh` from xterm, and played several games on Beetle Saturn HW, upscaled; they looked good.
+- Not recorded: the Batocera version string, which tests from the list were run (reboot persistence of the links and overlay, uninstall, save states, the fallback without EGL), and the GPU and driver.
+- One visual limit found while playing; it is not specific to Batocera (next entry).
+
+### Not done
+
+- The remaining tests in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
+- Commits (libretro tree: `tools/batocera/`, `.gitattributes`, `.gitignore`, and the L2 fix; fork docs).
+- The release for the curl install (Plan A step 4), which needs the user's approval.
+
+## Note: polygon corners on whole pixels at scale above 1
+
+### Status
+
+Investigated 2026-12-05 after the user saw it on Batocera at 4x; noted, nothing changed. Decision: leave it for now and keep it documented as a limit of enlarged output.
+
+### What is seen
+
+Sega Touring Car Championship (USA), Saturn Side, Time Attack, Country Circuit, scale 4x: while moving, the edge where the grass or dirt meets the wall wobbles and steps. The user saw the same in YabaSanshiro upscaled.
+
+### Cause
+
+The Saturn gives the VDP1 each polygon corner as a whole number in screen pixels (no fraction bits); the game rounds its own more precise positions before writing the command table. At 1x the rounding is lost in the pixel staircase of every edge. Enlarged, the renderer draws smooth edges between corners still on the 1x grid (the VDP1's line rule on coordinates times N), so each corner jumps N output pixels at a time, the two ends of an edge jump on different frames, and the edge tilts in jerks; where one long edge is made of several polygons, each joint is rounded separately and shows as a kink. The texture swimming on large close polygons is a separate, also native effect (no perspective correction).
+
+### Evidence
+
+Headless runner (Windows, `RUNNER_PRESS` through the first-boot screens to the race; the game updates every 2 to 3 frames). The grass/wall boundary traced column by column over about 800 output columns at 4x:
+
+| Frame | Near end (row, 4x) | Far end (row, 4x) | |
+|---|---|---|---|
+| 6002 | 589 | 514 | |
+| 6003 | 594 | 518 | both ends one 1x pixel down |
+| 6006 | 597 | 518 | near end 3 down, far end still: the edge tilts |
+
+The software renderer at 1x makes the same jumps on the same frames (boundary rows times 4 within the 1x staircase), so the enlarged renderer adds no movement of its own. The 4x boundary between the jumps is a straight line (one output row per about 11 columns). Analysis of the 4x frame: the sky is all flat 4x4 blocks (a VDP2 layer), the grass, wall and distant road have detail finer than a 1x pixel, so both sides of the edge are enlarged VDP1 polygons. A one-pixel teal line along parts of the boundary was seen and not explained.
+
+### Options (none taken)
+
+1. A general fix is not possible from the VDP1 side: the fraction is discarded in the game's own code. PS1 emulators recover it with PGXP because all PS1 geometry goes through the GTE; Saturn games do theirs in SH-2 code (some with the SCU DSP), different in every engine. No Saturn emulator with such a fix was found (searched 2026-12-05).
+2. A per-game fix for this one game may be possible: find where it turns positions into screen coordinates, keep the fraction (shadow values through the SH-2), and give it to the GPU renderer as an enhancement option. First step, with no change to the core: trace which instructions write the command table's corner coordinates and where the values come from. A division result used almost directly would make it plausible; much arithmetic in between would not. Costs speed and covers one engine.
+3. Lower scale: 2x halves the size of the jumps on screen; 1x hides them.

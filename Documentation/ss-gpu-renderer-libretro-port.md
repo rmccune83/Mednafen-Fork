@@ -71,7 +71,11 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 
 **L2 done (Linux, 2026-12-05)**: in WSL2 Ubuntu 26.04 the core builds clean, the EGL path runs (llvmpipe and, with `GALLIUM_DRIVER=d3d12`, the Radeon), `vdp1_hwr_test.sh` and every test of the tree pass on Linux (also their `MINGW=1` cases under Wine), the fallback without EGL works, and the MinGW cross-build runs clean on Windows. One fault found and fixed: a crash on exit with Mesa d3d12, caused by `eglTerminate` (fix in `vdp1_glctx.c`, tests: runner option `RUNNER_RELOAD`, checks 9 and 10 of `vdp1_hwr_test.sh`). **The fix is not committed yet** (libretro tree: `mednafen/ss/vdp1_glctx.c`, `tools/headless_runner.c`, `tools/vdp1_hwr_test.sh`). Details in log entry L2.
 
-Tried by the user in RetroArch on 2026-12-05: looked good (no details recorded). Not done: Linux on real hardware (WSL2 only), Batocera (researched 2026-12-04, nothing built; see [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md)).
+Tried by the user in RetroArch on 2026-12-05: looked good (no details recorded).
+
+**L5 started (Batocera, 2026-12-05)**: the installer (`tools/batocera/`, uncommitted) run on the user's Batocera box; the user played several games on the HW core and they looked good. Which of the planned tests were run (reboot, uninstall, save states) was not recorded. See log entry L5 and [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
+
+Not done: Linux on real hardware other than the Batocera box, the rest of the Batocera tests.
 
 ## Building
 
@@ -188,12 +192,14 @@ Done (log entry L2). Left for the user: commit the crash-on-exit fix in the libr
 
 ### 3. Batocera (L5)
 
+- 2026-12-05, later: the user ran `install.sh` on their Batocera box and played games on the HW core; they looked good. Still to do: the remaining tests in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md) (reboot persistence, uninstall, save states), then the release (Plan A step 4, needs the user's approval).
 - 2026-12-05: installer written and tested against a fake Batocera root (`sh tools/batocera/install_test.sh [CORE_SO]` on Linux), payload built in `batocera-payload/saturn-hw/` (not committed); next is the first install on the box and the tests, both in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). Rebuild the payload in WSL2 after any core change: `sh tools/batocera/make_payload.sh ~/bsl-x/mednafen_saturn_hw_libretro.so batocera-payload` (from the Windows tree under `/mnt/c`).
 - Researched 2026-12-04; then nothing built or installed. The findings and the proposed plan (a curl install writing to `/userdata` and to links in `/usr`, with a custom image as the fallback) are in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). Step 2 is done; next are the box checks listed there (Batocera 44's glibc is 2.43, newer than the 2.38 the WSL2 build needs, so the WSL2 `.so` can be used).
 - Correction: Batocera's Saturn core is `beetle-saturn` (`/usr/lib/libretro/beetle-saturn_libretro.so`), not `mednafen_saturn`.
 
 ## Open questions
 
+- Polygon corners on whole pixels show when enlarged: on the Saturn a polygon's corners reach the VDP1 as whole 1x pixels, so at scale above 1 a long edge tilts in jumps and gets kinks where polygons join (Sega Touring Car Championship, Country Circuit, where the grass or dirt meets the wall; YabaSanshiro upscaled shows the same). In the game's data, not the renderer; noted, not fixed. Details and options in the log entry "Note: polygon corners on whole pixels at scale above 1".
 - Speed on weaker machines: on this one (RX 9070 XT) 4x costs about 8% unthrottled in Sonic R (261 to 240 fps); the fork's laptop was limited by the VDP2 thread at 3x and 4x in Zen Nihon Pro Wres (704 x 480 interlaced). Batocera boxes may be closer to the laptop.
 - Whether to keep `MDFN_SS_VDP1_HWR_FORCEMODES` and `MDFN_SS_VDP2_WIDE_BRUTE` (getenv in a libretro core) for upstream, or move them to a test-only build flag.
 - Memory at 8x: the surface is 5632 x 4608 x 4 bytes (104 MB), plus about 25 MB of output copies; allocated at load, not checked for failure in `alloc_surface()` (as before).

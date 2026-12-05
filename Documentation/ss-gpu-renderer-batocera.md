@@ -1,6 +1,6 @@
 # Saturn GPU renderer: Batocera install plan (L5)
 
-Status, 2026-12-05: installer written (`tools/batocera/` in the libretro tree, uncommitted) and tested against a fake Batocera root; not yet run on a Batocera box. Research 2026-12-04, rechecked against the `batocera-44` tag on 2026-12-05. Read the handoff first: [ss-gpu-renderer-libretro-port.md](ss-gpu-renderer-libretro-port.md). This file is the plan for its step 3.
+Status, 2026-12-05: installer written (`tools/batocera/` in the libretro tree, uncommitted) and tested against a fake Batocera root; then run by the user on their Batocera box, where the HW core played several games and looked good (which of the tests below were run was not recorded). Research 2026-12-04, rechecked against the `batocera-44` tag on 2026-12-05. Read the handoff first: [ss-gpu-renderer-libretro-port.md](ss-gpu-renderer-libretro-port.md). This file is the plan for its step 3.
 
 ## Goal
 
