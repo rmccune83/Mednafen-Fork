@@ -25,7 +25,7 @@ Standing requirements:
 | L2 | libretro port: Linux build (WSL2), EGL path, MinGW cross-build | Partly done on Windows (2026-12-04): the tree's `check_lockfree.py` passes under MSYS2, the strict C89 check of the new files is clean, the shader header is current. Not started on Linux: no WSL2 distribution is installed (`wsl -l -v`, checked again on 2026-12-04 after the user said Ubuntu was installed). |
 | L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
 | L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. Continued (committed `54e09a5`): VDP1 rows spread over double-density line pairs at scale above 1 (hairlines at moving edges gone), Adaptive deinterlacing a line's rows together. |
-| L5 | libretro port: Batocera v44 install (curl one-liner writing a userdata core and links into `/usr`; fallback: custom image) | Planned, not started: research done 2026-12-04, see `ss-gpu-renderer-batocera.md`. Waits for L2 (Linux build). |
+| L5 | libretro port: Batocera v44 install (curl one-liner writing a userdata core and links into `/usr`; fallback: custom image) | Installer working on the user's Batocera 44 box (2026-12-05, confirmed 2026-12-10). Updater and Ports entry written 2026-12-10; first GitHub release not yet published. See `ss-gpu-renderer-batocera.md`. |
 
 ---
 
@@ -1181,6 +1181,26 @@ Started 2026-12-05. The installer is in the libretro tree under `tools/batocera/
 - The remaining tests in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
 - Commits (libretro tree: `tools/batocera/`, `.gitattributes`, `.gitignore`, and the L2 fix; fork docs).
 - The release for the curl install (Plan A step 4), which needs the user's approval.
+
+### Updater and release files (2026-12-10)
+
+- The user confirmed on 2026-12-10 that the core works well in Batocera v44.
+- Added to `tools/batocera/` (libretro tree, uncommitted):
+  - `saturn-hw-update`, which both installs and updates. It reads `saturn-hw.version` from the repo's *latest* GitHub release (line 1 is the version, line 2 the SHA-256 of `saturn-hw.tar.gz`) and compares it with the installed `VERSION`. If they differ, it downloads the archive, checks the SHA-256, the layout (everything under `saturn-hw/`) and the archive's `VERSION`, then runs the archive's `install.sh`. Options: `--check` (exit 10 when an update is available) and `--force`. For a first install, pipe it to bash: `curl -fsSL https://github.com/rmccune83/beetle-saturn-libretro/releases/latest/download/saturn-hw-update | bash`.
+  - `saturn-hw-update-port.sh`. `install.sh` installs it as `/userdata/roms/ports/saturn-hw-update.sh` with the icon `images/saturn-hw-update.png`, and `ports_entry.py` adds the entry "Beetle Saturn HW Update" to the Ports `gamelist.xml`. It runs the updater in a full-screen xterm that closes itself after 20 s, so it can be started with a controller. Without xterm or a display, it runs the updater with no window. The log goes to `/userdata/system/logs/saturn-hw-update.log`. `uninstall.sh` removes all of this.
+  - `make_payload.sh [CORE_SO] [OUTDIR] [VERSION]` now also writes `VERSION` into the payload, and puts the three release files next to it: `saturn-hw.tar.gz`, `saturn-hw.version` and `saturn-hw-update`.
+  - `build_release.sh [COMMIT] [OUTDIR]` runs in WSL2. It makes a fresh clone at the commit, builds `HAVE_VDP1_HWR=1`, runs `install_test.sh` on that core, and calls `make_payload.sh` with version `<date>-<short hash>`.
+  - `.gitattributes` marks `tools/batocera/*.png` as binary.
+- Tests: `install_test.sh` now has 61 checks, all passing with the stub core and with the real one. New checks cover:
+  - curl | bash on a fresh box, "up to date", `--check`, an update to a new release, and `--force`;
+  - refusals that leave the installed version in place: wrong SHA-256, mismatched `VERSION`, a malformed version file, an archive outside `saturn-hw/`, no release reachable;
+  - the Ports launcher with and without xterm;
+  - the Ports gamelist keeping other games, and uninstalling after updates.
+  - Disabling the SHA-256 check makes 5 checks fail. In a scratch commit, `build_release.sh` built a core with the same SHA-256 as the one on the box (`6949c663...`).
+- Not yet done:
+  - commit and push;
+  - the first GitHub release (outward-facing, so it is the user's step);
+  - the Ports entry and the xterm window on the box itself (the xterm flags were not tried on Batocera 44).
 
 ## Note: polygon corners on whole pixels at scale above 1
 

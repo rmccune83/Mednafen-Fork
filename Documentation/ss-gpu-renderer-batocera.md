@@ -63,6 +63,22 @@ First install on a box (built 2026-12-05 from `c787447` plus the uncommitted EGL
 2. In Batocera's xterm: `bash /userdata/saturn-hw/install.sh`.
 3. Then the tests below; `bash /userdata/system/mednafen-saturn-hw/saturn-hw-ctl status` shows what is in place.
 
+## Releases and updates (2026-12-10)
+
+Each GitHub release on `rmccune83/beetle-saturn-libretro` carries three files: `saturn-hw.tar.gz`, `saturn-hw.version` and `saturn-hw-update`. The updater always reads `releases/latest/download/...`, so the tag name doesn't matter. The newest release that is not marked pre-release is the one the boxes get.
+
+To publish a release:
+
+1. Commit and push the libretro tree.
+2. In WSL2: `cd /mnt/c/Code/beetle-saturn-libretro && sh tools/batocera/build_release.sh`. This takes about a minute and writes to `batocera-payload/`.
+3. On GitHub, open Releases, then "Draft a new release". Make a new tag (for example `saturn-hw-2026.12.10`), attach the three files from `batocera-payload/`, and publish it as the latest release.
+
+On the box:
+
+- First install, from xterm: `curl -fsSL https://github.com/rmccune83/beetle-saturn-libretro/releases/latest/download/saturn-hw-update | bash`. The older way still works: copy the `saturn-hw` folder over and run `install.sh` from it.
+- Updates: Ports, then "Beetle Saturn HW Update". Or from xterm: `bash /userdata/system/mednafen-saturn-hw/saturn-hw-update` (add `--check` to only check, `--force` to reinstall).
+- The Ports entry needs at least one installed payload that includes it. A box installed from an older payload has no Ports entry until it is updated once from xterm.
+
 ## Plan B: custom Batocera image (fallback)
 
 Copy the `libretro-beetle-saturn` package into a new package that builds `HAVE_VDP1_HWR=1` from the pushed commit. Add a core `.yml` with `systems: - saturn`, an entry point that maps `mednafen_saturn_hw` to the `BeetleSaturn` launcher, and build the image normally. This gives the native UI and launcher, and no writes to `/usr`. Costs: a full Batocera build, a reflash after each Batocera update, and a fork of Batocera's packages. Use it only if Plan A fails on v44.
