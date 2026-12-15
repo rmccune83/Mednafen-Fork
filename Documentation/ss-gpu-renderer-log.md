@@ -15,8 +15,8 @@ Standing requirements:
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | Investigation and design | Done |
-| M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Other platforms not built. |
-| M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Other platforms and GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
+| M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Linux: compiles (2026-12-15, WSL2), not run. |
+| M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Linux: compiles (2026-12-15), not run; other GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
 | M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
@@ -1263,3 +1263,38 @@ The software renderer at 1x makes the same jumps on the same frames (boundary ro
 1. A general fix is not possible from the VDP1 side: the fraction is discarded in the game's own code. PS1 emulators recover it with PGXP because all PS1 geometry goes through the GTE; Saturn games do theirs in SH-2 code (some with the SCU DSP), different in every engine. No Saturn emulator with such a fix was found (searched 2026-12-05).
 2. A per-game fix for this one game may be possible: find where it turns positions into screen coordinates, keep the fraction (shadow values through the SH-2), and give it to the GPU renderer as an enhancement option. First step, with no change to the core: trace which instructions write the command table's corner coordinates and where the values come from. A division result used almost directly would make it plausible; much arithmetic in between would not. Costs speed and covers one engine.
 3. Lower scale: 2x halves the size of the jumps on screen; 1x hides them.
+
+---
+
+## Build: standalone Windows and Linux builds of the fork
+
+**Date:** 2026-12-15
+**Status:** Windows x86_64 built from HEAD `cf15bfa`, packaged, and started with `-help`. Linux x86_64 built and linked, `-help` run; no game run on either platform.
+
+### Changes
+
+- `mswin/package-msys2.sh` (new, not committed): packages `build-msys2.sh`'s binary as `mednafen-<version>-win64.zip` with `SHA256SUMS`. The old `package-mednafen.sh` expects the 32-bit cross build (`~/mednafen-cross`, `build32`/`build64`) and `7za`, neither of which is on this machine.
+- No source changes. The Linux build was made in a copy in WSL with the line-ending and timestamp fixes below; the repo was not touched.
+
+### Findings
+
+- Run `build-msys2.sh` and `package-msys2.sh` from a login shell (`MSYSTEM=MINGW64 /c/msys64/usr/bin/bash.exe -lc '...'`). From the Bash tool's shell, `make` is not on the PATH and the build stops at once.
+- The Windows checkout has CRLF line endings and no execute bits on the autotools scripts. The Windows build is not affected. A Linux build from the checkout needs LF line endings and `chmod +x` on `configure`, `config.*` and the helper scripts. Rewriting files also changes their timestamps, and then make tries to run `aclocal`, which is not installed; the copy's files need one shared timestamp.
+- `mednafen.exe` loads SDL2, libFLAC, libogg, zlib, libiconv, libgcc_s_seh, libwinpthread and libz; the packager copies them from `/mingw64/bin` by reading the import tables.
+- `-help` exits nonzero (127 on Windows, 255 on Linux). The help text is complete, so this is not treated as a failure. Not traced in the source.
+
+### Results
+
+| Build | Toolchain | Errors | Warnings | Warnings in renderer, driver or VDP files | Artifact |
+|---|---|---|---|---|---|
+| Windows x86_64 | GCC 16.2.0 (MINGW64), SDL 2.32.10 | 0 | 582 | 0 | `mednafen-1.32.1-win64.zip`, 47 entries, 8,801,365 bytes, SHA-256 `9936c0c0...` |
+| Linux x86_64 | GCC 15.2.0 (Ubuntu 26.04 in WSL2), system SDL 2.32.10, FLAC 1.5.0 | 0 | 50 | 0 | `mednafen-1.32.1-linux-x86_64.tar.gz`, 40 entries, 6,517,272 bytes, SHA-256 `6b8d4f92...` |
+
+The Windows zip was extracted and `mednafen.exe -help` printed the full help. On Linux, `ldd` found no missing libraries and `-help` printed the full help. Both artifacts are in `C:\code\mednafen-build-msys2\dist\`.
+
+### Not verified
+
+- Any game, either platform, including the OpenGL renderer. The renderer has never run on Linux.
+- The Linux build's `-help` ran with a fresh home folder, not with the user's settings.
+- Translations are not in the Windows zip: its build disables NLS (see M1).
+- No BIOS or firmware is in either package.

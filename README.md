@@ -1,0 +1,152 @@
+# Mednafen: Saturn GPU renderer fork
+
+This is a fork of [Mednafen](https://mednafen.github.io/) 1.32.1 that adds an experimental OpenGL renderer for the Sega Saturn's VDP1 and an enlarged, higher-resolution output for Saturn games. The rest of Mednafen is unchanged.
+
+With the enhancements off (the defaults), the Saturn module produces the same savestates and displayed pictures as upstream 1.32.1. This was checked in the project's tests.
+
+## What the fork adds
+
+### GPU VDP1 renderer
+
+`ss.vdp1.renderer opengl`
+
+The VDP1 draws sprites and polygons on the GPU, using OpenGL 3.3 core in its own offscreen context. The software VDP1 stays authoritative: the emulated state and savestates do not depend on the GPU.
+
+- At scale 1 the GPU output is only compared against the software renderer, with statistics printed to the console. The picture shown is the software one, so this mode is for checking, not speed.
+- If OpenGL cannot be initialized, the core falls back to the software renderer.
+
+### Enlarged output
+
+`ss.vdp1.scale` (1 to 8)
+
+At 2 and above, the picture is that many times larger in each direction. Sprites and polygons are drawn at the higher resolution by the GPU, and the VDP2 layers are enlarged to match.
+
+- VDP2's priority, color calculation, color offset, shadow and windows are still applied by the VDP2 renderer, at the output resolution.
+- Interlaced (480-line) and 704-wide modes are handled. Deinterlacing is done per sub-row, so every deinterlacer setting works as it does at 1x.
+- Rotated and 8bpp framebuffers, the gradation mode and the 31 kHz modes are shown from the software framebuffer, enlarged.
+- Scales 2 to 4 are the ones tested. Scales 5 to 8 build but have had little testing.
+
+### Gap filling
+
+`ss.vdp1.fill_gaps`
+
+Fills single-pixel cracks between polygons in the enlarged picture. This is applied when the picture is displayed; the framebuffer itself is not changed, so later half-transparent or shadow drawing is unaffected.
+
+### Triangle drawing (experimental)
+
+`ss.vdp1.triangles`
+
+Draws opaque sprites and polygons as triangles instead of line by line, which is much faster on the GPU. Polygons that share edges meet without gaps. Sprites and polygons that read the framebuffer (half-transparency, shadow, MSB on) are still drawn line by line.
+
+This has known faults in some games, so it is off by default.
+
+### Mesh blend (enhancement)
+
+`ss.vdp1.mesh_blend`
+
+Games use the VDP1's mesh mode (every other pixel, in a checkerboard) for shadows and see-through effects. With this on, mesh sprites and polygons are drawn half-transparent, averaging each pixel with what is under it.
+
+This is an enhancement and not what the Saturn hardware does.
+
+## Settings
+
+| Setting | Values | Default | Effect |
+|---|---|---|---|
+| `ss.vdp1.renderer` | `software`, `opengl` | `software` | Enables the GPU renderer. Needs OpenGL 3.3. |
+| `ss.vdp1.scale` | 1 to 8 | `1` | Output size multiplier. At 1, GPU output is only compared, not shown. |
+| `ss.vdp1.fill_gaps` | 0 or 1 | `0` | Fills small cracks in the enlarged picture. |
+| `ss.vdp1.triangles` | 0 or 1 | `0` | Experimental. Draws opaque sprites and polygons as triangles. |
+| `ss.vdp1.mesh_blend` | 0 or 1 | `0` | Draws mesh shadows and see-through effects half-transparent. |
+
+All of these take effect when a game is loaded. `fill_gaps`, `triangles` and `mesh_blend` only have an effect with `renderer opengl` and `scale` 2 or above.
+
+Example:
+
+```
+mednafen -ss.vdp1.renderer opengl -ss.vdp1.scale 4 -ss.vdp1.fill_gaps 1 "game.cue"
+```
+
+Settings given on the command line are saved to `mednafen.cfg`, so they need not be repeated.
+
+## BIOS
+
+BIOS images are not included, and you must supply your own from a Saturn you own. Put them in the `firmware` folder of your Mednafen base directory: `%USERPROFILE%\.mednafen\firmware` on Windows, or `~/.mednafen/firmware` on Linux.
+
+The file names Mednafen expects, and their SHA-256 hashes, are in [Documentation/ss.html](Documentation/ss.html). Japan-region games use `sega_101.bin`; North America and Europe use `mpr-17933.bin`.
+
+## Building
+
+### Windows (MSYS2, MINGW64)
+
+Install the packages in an MSYS2 MINGW64 shell:
+
+```
+pacman -S --needed base-devel autoconf automake-wrapper libtool \
+    mingw-w64-x86_64-toolchain mingw-w64-x86_64-SDL2 mingw-w64-x86_64-zlib \
+    mingw-w64-x86_64-libiconv mingw-w64-x86_64-flac
+```
+
+Then, from the repository root:
+
+```
+bash mswin/build-msys2.sh          # configure and build
+bash mswin/package-msys2.sh        # optional: make a release zip
+```
+
+The build goes to a `mednafen-build-msys2` folder next to the repository, and the binary is `mednafen-build-msys2/src/mednafen.exe`. The zip is written to `mednafen-build-msys2/dist`.
+
+On Windows, console output is written to `stdout.txt` and `stderr.txt` next to `mednafen.exe`.
+
+NLS (translations) is disabled in the MSYS2 build, so the translation catalogs are not included.
+
+### Linux
+
+Install the build dependencies (Debian and Ubuntu package names):
+
+```
+sudo apt install build-essential pkg-config libsdl2-dev zlib1g-dev \
+    libzstd-dev libflac-dev libogg-dev libasound2-dev
+```
+
+The checkout has `include/mednafen` as an empty file, where upstream uses a symlink to `../src`. Replace it before building:
+
+```
+rm include/mednafen && ln -s ../src include/mednafen
+```
+
+Git will show that file as modified. Leave it out of commits unless you mean to change it.
+
+Then build out of tree:
+
+```
+mkdir ../build-linux && cd ../build-linux
+../Mednafen-Fork/configure        # adjust the path to your clone
+make -j"$(nproc)"
+./src/mednafen
+```
+
+The Linux build compiles and links, and `mednafen -help` runs. It has not been run with games, so the GPU renderer on Linux is untested.
+
+## Status
+
+| Platform | Built | Run |
+|---|---|---|
+| Windows 11, x86-64 (GCC 16.2.0, SDL 2.32.10) | Yes | Yes, with the GPU renderer on an Intel UHD Graphics GPU (driver 31.0.101.4502) |
+| Linux, x86-64 (GCC 15.2.0, SDL 2.32.10) | Yes | `-help` only |
+
+At scale 1, the GPU renderer's output matched the software VDP1 exactly in Zen Nihon Pro Wres featuring Virtua, Assault Suit Leynos 2, Choro Q Park, Sonic R and Burning Rangers, including the BIOS intro. Savestates were identical to the software renderer's.
+
+## Known limitations
+
+- Triangle drawing has known faults in some games and is off by default.
+- Polygon corners are kept on whole original pixels, as the Saturn gives them. In some games, such as Sega Touring Car Championship, enlarged polygon edges step or wobble while moving (seen at 4x). Other emulators that upscale exhibit the same problem.
+- Horizontal blend (`ss.h_blend`) is not applied above scale 1.
+- The light gun crosshair is not adapted to enlarged output.
+- If the CPU writes to a framebuffer during a drawing pass, or a pass is aborted, that framebuffer is shown from the software renderer until the next complete pass into it.
+- Only the SDL video driver and OpenGL 3.3 are supported.
+
+## License
+
+Mednafen is free software, released under the GNU General Public License version 2. See [COPYING](COPYING). The fork's changes are under the same license.
+
+Mednafen is by the Mednafen Team. Upstream source and documentation: <https://mednafen.github.io/>.
