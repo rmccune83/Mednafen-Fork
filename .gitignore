@@ -27,3 +27,5 @@
 /src/sexyal/Makefile
 /src/ss/Makefile
 
+# BIOS images are supplied by the user and are not distributed
+/firmware/
