@@ -1202,6 +1202,36 @@ Started 2026-12-05. The installer is in the libretro tree under `tools/batocera/
   - the first GitHub release (outward-facing, so it is the user's step);
   - the Ports entry and the xterm window on the box itself (the xterm flags were not tried on Batocera 44).
 
+## L6: libretro port: Windows and Linux release files
+
+### Status
+
+2026-12-14. The release `saturn-hw-2026.12.10` (commit `a413bbc`, version `2026.12.10-a413bbc`) carried the three Batocera files only. Built the Windows and Linux cores from the same commit, checked them, and staged the release files for the same release.
+
+### What was built
+
+- Windows: a clean clone of `a413bbc` (`C:\Code\saturn-hw-release-win`, deleted after the build), `make platform=win HAVE_VDP1_HWR=1` in MSYS2 MINGW64. The DLL imports only KERNEL32, msvcrt and USER32 (`-static-libgcc -static-libstdc++`), so no MinGW runtime DLLs go in the zip.
+- Linux: a clean clone of `a413bbc` in WSL2 (`~/saturn-hw-release`), `make HAVE_VDP1_HWR=1`. The `.so` needs `libc.so.6` at link time and GLIBC 2.38 or newer; EGL and GL are loaded at run time. Stripped with `strip --strip-unneeded`, as `make_payload.sh` does. `install_test.sh` passed on it (all checks).
+
+### Checks
+
+- Windows: headless runner, Sonic R (USA, Brazil), 1500 frames, `beetle_saturn_vdp1_renderer=opengl`, `beetle_saturn_vdp1_scale=2x`: exit 0, 389 passes, renderer active, 2.0% of enlarged output pixels mixed again.
+- Linux: the same run, exit 0, with identical statistics (389 passes, 69661 GPU primitives, 994097 lines). The MESA-EGL warnings show that no GPU device was opened, so this ran on Mesa's software rasteriser and its speed means nothing.
+- Each zip was read back: the core, `.info`, `COPYING` and `README.txt` only. No BIOS, no game data.
+
+### Release files (staged, not attached)
+
+- `beetle-saturn-hw-windows-x86_64.zip`, 2,067,431 bytes, SHA-256 `b20af0ff98da90b79c336d52ff9bdc50dabbe41fca27f1fa0b54b3425b1ab6e8`.
+- `beetle-saturn-hw-linux-x86_64.zip`, 2,093,212 bytes, SHA-256 `dc821bc1c9f14093f19b8b9ba78319a0304fe1ee1dfca4c8b4118f144f47badf`.
+- `SHA256SUMS` for both. All three are in `C:\Code\saturn-hw-release-assets\`.
+- Each zip has the core, its `.info`, `COPYING` and a README (RetroArch install steps, BIOS names, options, the glibc requirement for Linux). Only the GPU renderer core is packaged; the upstream core is not, because it adds nothing new.
+
+### Not done
+
+- Attaching the files to the release: `gh` is not installed on this machine, and the session has no GitHub token. Either attach them on the release page, or install GitHub CLI and log in once.
+- The release notes are still empty.
+- The Linux zip has not been tried in a desktop Linux RetroArch; the Batocera build of this core has run on real hardware.
+
 ## Note: polygon corners on whole pixels at scale above 1
 
 ### Status

@@ -75,6 +75,8 @@ Tried by the user in RetroArch on 2026-12-05: looked good (no details recorded).
 
 **L5 started (Batocera, 2026-12-05)**: the installer (`tools/batocera/`, uncommitted) run on the user's Batocera box; the user played several games on the HW core and they looked good. Which of the planned tests were run (reboot, uninstall, save states) was not recorded. See log entry L5 and [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md).
 
+**L6 (2026-12-14)**: Windows and Linux builds of the release commit `a413bbc` checked (headless runner, Sonic R at 2x) and zipped with a README, `COPYING` and `SHA256SUMS` in `C:\Code\saturn-hw-release-assets\`. Not yet attached to the release `saturn-hw-2026.12.10` (needs GitHub access). See log entry L6.
+
 Not done: Linux on real hardware other than the Batocera box, the rest of the Batocera tests.
 
 ## Building
