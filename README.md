@@ -1,8 +1,8 @@
 # Mednafen: Saturn GPU renderer fork
 
-This is a fork of [Mednafen](https://mednafen.github.io/) 1.32.1 that adds an experimental OpenGL renderer for the Sega Saturn's VDP1 and an enlarged, higher-resolution output for Saturn games. The rest of Mednafen is unchanged.
+This is a fork of [Mednafen](https://mednafen.github.io/) 1.32.1 that adds an experimental OpenGL renderer for the Sega Saturn's VDP1 and an enlarged, higher-resolution output for Saturn games. It also changes the default deinterlacer from weave to adaptive. The rest of Mednafen is unchanged.
 
-With the enhancements off (the defaults), the Saturn module produces the same savestates and displayed pictures as upstream 1.32.1. This was checked in the project's tests.
+With the GPU renderer off, the Saturn emulation and savestates match upstream 1.32.1. This was checked in the project's tests. Interlaced pictures differ by default because of the deinterlacer change; see [Adaptive deinterlacer](#adaptive-deinterlacer-default) below.
 
 ## What the fork adds
 
@@ -48,6 +48,19 @@ Games use the VDP1's mesh mode (every other pixel, in a checkerboard) for shadow
 
 This is an enhancement and not what the Saturn hardware does.
 
+### Adaptive deinterlacer (default)
+
+`video.deinterlacer adaptive`
+
+Upstream Mednafen deinterlaces interlaced video with weave by default. This fork defaults to adaptive, which works per pixel:
+
+- Where the picture is not changing, it weaves the two fields together, keeping full vertical detail. Menus, text and status displays stay sharp and do not flicker.
+- Where the picture is moving, each pixel of the previous field is kept within the range of the pixels above and below it in the current field, so moving objects do not show combing.
+
+At scales above 1, each sub-row of the enlarged picture is deinterlaced on its own, as with the other deinterlacers.
+
+The other deinterlacers are still available. Set `video.deinterlacer weave` to get upstream's default.
+
 ## Settings
 
 | Setting | Values | Default | Effect |
@@ -57,8 +70,9 @@ This is an enhancement and not what the Saturn hardware does.
 | `ss.vdp1.fill_gaps` | 0 or 1 | `0` | Fills small cracks in the enlarged picture. |
 | `ss.vdp1.triangles` | 0 or 1 | `0` | Experimental. Draws opaque sprites and polygons as triangles. |
 | `ss.vdp1.mesh_blend` | 0 or 1 | `0` | Draws mesh shadows and see-through effects half-transparent. |
+| `video.deinterlacer` | `weave`, `bob`, `bob_offset`, `blend`, `blend_rg`, `adaptive` | `adaptive` | Deinterlacing for interlaced video. Upstream's default is `weave`. |
 
-All of these take effect when a game is loaded. `fill_gaps`, `triangles` and `mesh_blend` only have an effect with `renderer opengl` and `scale` 2 or above.
+The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles` and `mesh_blend` only have an effect with `renderer opengl` and `scale` 2 or above.
 
 Example:
 
