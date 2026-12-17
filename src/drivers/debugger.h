@@ -43,6 +43,22 @@ void Debugger_MT_DrawToScreen(const MDFN_PixelFormat& pf, signed screen_w, signe
 
 bool Debugger_IsActive(void);
 
+//
+// MCP server support (see mcp.cpp).  All of these are called from the game thread.
+//
+void Debugger_GT_MCP_Pause(void);	// Enter stepping mode at the next instruction, without opening the debugger overlay.
+void Debugger_GT_MCP_Step(void);	// Execute one instruction; only has an effect in stepping mode.
+void Debugger_GT_MCP_Resume(void);	// Leave stepping mode.
+// type is BPOINT_PC, BPOINT_READ or BPOINT_WRITE.  These are the same lists the debugger overlay edits.
+std::vector<std::pair<uint32, uint32>> Debugger_GT_MCP_GetBreakpoints(int type);
+void Debugger_GT_MCP_SetBreakpoints(int type, const std::vector<std::pair<uint32, uint32>>& bps);
+// Temporary PC breakpoints (for run-to and step-over), not shown in the overlay.
+void Debugger_GT_MCP_SetTempBreakpoints(const std::vector<uint32>& addrs);
+bool Debugger_GT_MCP_IsTempBreakpoint(uint32 PC);
+// Toggles the debugger's "syntax" (on the Saturn, which SH-2 the debugger follows), and counts toggles.
+void Debugger_GT_MCP_ToggleSyntax(void);
+unsigned Debugger_GT_MCP_SyntaxToggleCount(void);
+
 void Debugger_Init(void) MDFN_COLD;
 
 void Debugger_Kill(void) MDFN_COLD;

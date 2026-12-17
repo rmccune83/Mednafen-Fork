@@ -30,6 +30,7 @@
 #include "logdebugger.h"
 #include "prompt.h"
 #include "video.h"
+#include "mcp.h"
 
 static MemDebugger* memdbg = NULL;
 static std::unique_ptr<FileStream> TraceLog;
@@ -49,6 +50,8 @@ static int NeedRun;
 static bool InSteppingMode;
 
 static std::vector<uint32> PCBreakPoints;
+static std::vector<uint32> MCPTempPCBreakPoints;	// Set by the MCP server for run-to and step-over; not shown in the overlay.
+static unsigned SyntaxToggleCount;
 static std::string ReadBreakpoints, IOReadBreakpoints, AuxReadBreakpoints;
 static std::string WriteBreakpoints, IOWriteBreakpoints, AuxWriteBreakpoints;
 static std::string OpBreakpoints;
@@ -160,7 +163,7 @@ static unsigned long long ParsePhysAddr(const char *za)
 
 static void UpdateCoreHooks(void)
 {
- bool BPInUse = PCBreakPoints.size() || ReadBreakpoints.size() || WriteBreakpoints.size() || IOReadBreakpoints.size() ||
+ bool BPInUse = PCBreakPoints.size() || MCPTempPCBreakPoints.size() || ReadBreakpoints.size() || WriteBreakpoints.size() || IOReadBreakpoints.size() ||
 	IOWriteBreakpoints.size() || AuxReadBreakpoints.size() || AuxWriteBreakpoints.size() || OpBreakpoints.size();
  bool CPUCBNeeded = BPInUse || TraceLog || InSteppingMode || (NeedStep == 2);
 
@@ -176,6 +179,10 @@ static void UpdatePCBreakpoints(void)
  {
   CurGame->Debugger->AddBreakPoint(BPOINT_PC, PCBreakPoints[x], PCBreakPoints[x], 1);
  }
+
+ for(uint32 A : MCPTempPCBreakPoints)
+  CurGame->Debugger->AddBreakPoint(BPOINT_PC, A, A, 1);
+
  UpdateCoreHooks();
 }
 
@@ -1320,7 +1327,8 @@ static void CPUCallback(uint32 PC, bool bpoint)
 {
  if((NeedStep == 2 && !InSteppingMode) || bpoint)
  {
-  if(bpoint)
+  // A break at an MCP run-to/step-over target is not shown in the overlay.
+  if(bpoint && !Debugger_GT_MCP_IsTempBreakpoint(PC))
    SetActive(true, 0);
 
   DisAddr = PC;
@@ -1336,7 +1344,14 @@ static void CPUCallback(uint32 PC, bool bpoint)
   NeedStep = 0;
  }
 
- while(InSteppingMode)
+ // Tell the MCP server the CPU has stopped.  It returns true to execute the next instruction straight away,
+ // without the ~10ms wait in DebuggerFudge(), when it is stepping more than one instruction.
+ if(InSteppingMode && MCP_GT_OnStop(PC, bpoint))
+ {
+  NeedStep = 1;
+  UpdateCoreHooks();
+ }
+ else while(InSteppingMode)
  {
   if(!DebuggerFudge())
   {
@@ -1707,6 +1722,7 @@ void Debugger_GT_Event(const SDL_Event *event)
 		if(CurGame->Debugger->ToggleSyntax)
 		{
 		 CurGame->Debugger->ToggleSyntax();
+		 SyntaxToggleCount++;
 		}
 		break;
 
@@ -1893,6 +1909,8 @@ void Debugger_Init(void)
 	AuxWriteBreakpoints = "";
 	OpBreakpoints = "";
 	PCBreakPoints.clear();
+	MCPTempPCBreakPoints.clear();
+	SyntaxToggleCount = 0;
 
 	Comments.clear();
 
@@ -1910,6 +1928,146 @@ void Debugger_Init(void)
 	 Debugger_GT_Toggle();
 	 Debugger_GT_ForceSteppingMode();
 	}
+}
+
+//
+// MCP server support.  All called from the game thread.
+//
+void Debugger_GT_MCP_Pause(void)
+{
+ if(!InSteppingMode)
+ {
+  NeedStep = 2;
+  UpdateCoreHooks();
+ }
+}
+
+void Debugger_GT_MCP_Step(void)
+{
+ if(InSteppingMode)
+ {
+  NeedStep = 2;
+  UpdateCoreHooks();
+ }
+}
+
+void Debugger_GT_MCP_Resume(void)
+{
+ if(InSteppingMode)
+  NeedRun = true;
+}
+
+static std::string* MCP_BPString(int type)
+{
+ switch(type)
+ {
+  case BPOINT_READ: return &ReadBreakpoints;
+  case BPOINT_WRITE: return &WriteBreakpoints;
+ }
+
+ return nullptr;
+}
+
+std::vector<std::pair<uint32, uint32>> Debugger_GT_MCP_GetBreakpoints(int type)
+{
+ std::vector<std::pair<uint32, uint32>> ret;
+
+ if(type == BPOINT_PC)
+ {
+  for(uint32 A : PCBreakPoints)
+   ret.push_back({ A, A });
+ }
+ else if(std::string* s = MCP_BPString(type))
+ {
+  // Same format the overlay's prompt accepts: space-separated "A" or "A-B", in hex.  '*' (physical) entries are skipped.
+  size_t pos = 0;
+
+  while(pos < s->size())
+  {
+   size_t e = s->find(' ', pos);
+
+   if(e == std::string::npos)
+    e = s->size();
+
+   const std::string tok = s->substr(pos, e - pos);
+   pos = e + 1;
+
+   if(tok.empty() || tok[0] == '*')
+    continue;
+
+   unsigned int A1, A2;
+   const int n = trio_sscanf(tok.c_str(), "%x-%x", &A1, &A2);
+
+   if(n == 1)
+    ret.push_back({ A1, A1 });
+   else if(n == 2)
+    ret.push_back({ A1, A2 });
+  }
+ }
+
+ return ret;
+}
+
+void Debugger_GT_MCP_SetBreakpoints(int type, const std::vector<std::pair<uint32, uint32>>& bps)
+{
+ if(type == BPOINT_PC)
+ {
+  PCBreakPoints.clear();
+
+  for(auto const& bp : bps)
+   PCBreakPoints.push_back(bp.first);
+
+  UpdatePCBreakpoints();
+ }
+ else if(std::string* s = MCP_BPString(type))
+ {
+  s->clear();
+
+  for(auto const& bp : bps)
+  {
+   char tmp[32];
+
+   if(bp.first == bp.second)
+    trio_snprintf(tmp, sizeof(tmp), "%08X", bp.first);
+   else
+    trio_snprintf(tmp, sizeof(tmp), "%08X-%08X", bp.first, bp.second);
+
+   if(!s->empty())
+    *s += ' ';
+   *s += tmp;
+  }
+
+  UpdateBreakpoints(*s, type);
+ }
+}
+
+void Debugger_GT_MCP_SetTempBreakpoints(const std::vector<uint32>& addrs)
+{
+ MCPTempPCBreakPoints = addrs;
+ UpdatePCBreakpoints();
+}
+
+bool Debugger_GT_MCP_IsTempBreakpoint(uint32 PC)
+{
+ for(uint32 A : MCPTempPCBreakPoints)
+  if(A == PC)
+   return true;
+
+ return false;
+}
+
+void Debugger_GT_MCP_ToggleSyntax(void)
+{
+ if(CurGame->Debugger->ToggleSyntax)
+ {
+  CurGame->Debugger->ToggleSyntax();
+  SyntaxToggleCount++;
+ }
+}
+
+unsigned Debugger_GT_MCP_SyntaxToggleCount(void)
+{
+ return SyntaxToggleCount;
 }
 
 void Debugger_Kill(void)

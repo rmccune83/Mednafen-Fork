@@ -106,8 +106,51 @@ enum
  ASPACE_VDP1VRAM,
  ASPACE_VDP1FB0,
  ASPACE_VDP1FB1,
- ASPACE_VDP2VRAM
+ ASPACE_VDP2VRAM,
+ ASPACE_VDP2CRAM
 };
+
+static MDFN_COLD void CheatMemWrite(uint32 A, uint8 V);
+
+//
+// The SH-2 external bus as the debugger sees it: memory reads without side effects (the fast map covers BIOS,
+// work RAM, sound RAM, VDP1 and VDP2 VRAM and cartridge memory), plus backup RAM and VDP2 color RAM.
+// Registers and unmapped areas read as 0.  The top 5 bits (cache area select) are ignored.
+//
+static MDFN_COLD uint8 DBG_PhysPeek8(uint32 A)
+{
+ A &= 0x07FFFFFF;
+
+ if(A >= 0x00180000 && A < 0x00200000)
+  return (A & 1) ? BackupRAM[(A >> 1) & 0x7FFF] : 0xFF;
+
+ if(A >= 0x05F00000 && A < 0x05F80000)
+  return VDP2::PeekCRAM(A);
+
+ return ne16_rbo_be<uint8>(SH7095_FastMap[A >> SH7095_EXT_MAP_GRAN_BITS], A);
+}
+
+static MDFN_COLD void DBG_PhysPoke8(uint32 A, uint8 V)
+{
+ A &= 0x07FFFFFF;
+
+ if(A >= 0x00180000 && A < 0x00200000)
+ {
+  if(A & 1)
+  {
+   BackupRAM[(A >> 1) & 0x7FFF] = V;
+   BackupRAM_Dirty = true;
+  }
+ }
+ else if(A >= 0x05A00000 && A < 0x05B00000)
+  SOUND_PokeRAM(A & 0x7FFFF, V);
+ else if(A >= 0x05C00000 && A < 0x05C80000)
+  VDP1::PokeVRAM(A & 0x7FFFF, V);
+ else if(A >= 0x05E00000 && A < 0x05F00000)
+  VDP2::PokeVRAM(A & 0x7FFFF, V);	// Also updates the VDP2 renderer's copy.
+ else
+  CheatMemWrite(A, V);	// RAM and cartridge RAM (keeps the CPU caches coherent); ignores ROM and unmapped areas.
+}
 
 template<unsigned id>
 static MDFN_COLD void GetAddressSpaceBytes(const char *name, uint32 Address, uint32 Length, uint8 *Buffer)
@@ -120,9 +163,11 @@ static MDFN_COLD void GetAddressSpaceBytes(const char *name, uint32 Address, uin
 	break;
 
    case ASPACE_PHYSICAL:
-	//TODO:
-	//Address &= 0x07FFFFFF;
-	//*Buffer = SH7095_BusPeek<uint8>(Address);
+	*Buffer = DBG_PhysPeek8(Address);
+	break;
+
+   case ASPACE_VDP2CRAM:
+	*Buffer = VDP2::PeekCRAM(Address & 0xFFF);
 	break;
 
    case ASPACE_BACKUP:
@@ -224,9 +269,11 @@ static MDFN_COLD void PutAddressSpaceBytes(const char *name, uint32 Address, uin
 	break;
 
    case ASPACE_PHYSICAL:
-	// TODO:
-	//Address &= 0x07FFFFFF;
-	//*Buffer = SH7095_BusPoke<uint8>(Address, *Buffer);
+	DBG_PhysPoke8(Address, *Buffer);
+	break;
+
+   case ASPACE_VDP2CRAM:
+	// Read-only for now.
 	break;
 
    case ASPACE_BACKUP:
@@ -988,7 +1035,7 @@ static MDFN_COLD void DBG_Init(void)
  //
  //
  //
- ASpace_Add(GetAddressSpaceBytes<ASPACE_PHYSICAL>, PutAddressSpaceBytes<ASPACE_PHYSICAL>, "physical", "SH-2 External Bus (TODO)", 27);
+ ASpace_Add(GetAddressSpaceBytes<ASPACE_PHYSICAL>, PutAddressSpaceBytes<ASPACE_PHYSICAL>, "physical", "SH-2 External Bus (memory only; registers read as 0)", 27);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_WORKRAML>, PutAddressSpaceBytes<ASPACE_WORKRAML>, "workraml", "Low Work RAM", 20);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_WORKRAMH>, PutAddressSpaceBytes<ASPACE_WORKRAMH>, "workramh", "High Work RAM", 20);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_SCSPRAM>, PutAddressSpaceBytes<ASPACE_SCSPRAM>, "scspram", "SCSP RAM", 19);
@@ -1004,6 +1051,7 @@ static MDFN_COLD void DBG_Init(void)
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP1FB0>, PutAddressSpaceBytes<ASPACE_VDP1FB0>, "vdp1fb0",  "VDP1 FB0 RAM(raw, no 8bpp/rot addr bit swizzling)", 18);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP1FB1>, PutAddressSpaceBytes<ASPACE_VDP1FB1>, "vdp1fb1",  "VDP1 FB1 RAM(raw, no 8bpp/rot addr bit swizzling)", 18);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2VRAM>, PutAddressSpaceBytes<ASPACE_VDP2VRAM>, "vdp2vram", "VDP2 VRAM", 19);
+ ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2CRAM>, PutAddressSpaceBytes<ASPACE_VDP2CRAM>, "vdp2cram", "VDP2 Color RAM (as the CPU reads it; read-only here)", 12);
 }
 
 static MDFN_COLD void DBG_Kill(void)
