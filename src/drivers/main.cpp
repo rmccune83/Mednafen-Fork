@@ -51,6 +51,7 @@
 #include "cheat.h"
 #include "fps.h"
 #include "debugger.h"
+#include "mcp.h"
 #include "help.h"
 #include "video-state.h"
 #include "remote.h"
@@ -170,6 +171,9 @@ static const MDFNSetting DriverSettings[] =
   { "video.blit_timesync", MDFNSF_NOFLAGS, gettext_noop("Enable time synchronization(waiting) for frame blitting."),
 					gettext_noop("Disable to reduce latency, at the cost of potentially increased video \"juddering\", with the maximum reduction in latency being about 1 video frame's time.\nWill work best with emulated systems that are not very computationally expensive to emulate, combined with running on a relatively fast CPU."),
 					MDFNST_BOOL, "1" },
+
+  { "mcp.enable", MDFNSF_NOFLAGS, gettext_noop("Enable the MCP debug server."), gettext_noop("Starts a Model Context Protocol server on 127.0.0.1, so an AI assistant such as Claude Code can use the debugger: pause and step, breakpoints, registers, memory, disassembly, screenshots and save states.  Only programs on this computer can connect.  Needs a build with the debugger."), MDFNST_BOOL, "0" },
+  { "mcp.port", MDFNSF_NOFLAGS, gettext_noop("TCP port for the MCP debug server."), gettext_noop("The server's address is http://127.0.0.1:<port>/mcp"), MDFNST_UINT, "8765", "1", "65535" },
 
   { "ffspeed", MDFNSF_NOFLAGS, gettext_noop("Fast-forwarding speed multiplier."), NULL, MDFNST_FLOAT, "4", "0.25", "15" },
   { "fftoggle", MDFNSF_NOFLAGS, gettext_noop("Treat the fast-forward button as a toggle."), NULL, MDFNST_BOOL, "0" },
@@ -1149,6 +1153,7 @@ static int LoadGame(const char *force_module, const char *path)
 	ers.SetEmuClock(CurGame->MasterClock >> 32);
 
 	Debugger_Init();
+	MCP_GT_GameStarted();
 
 	if(qtrecfn)
 	{
@@ -1213,6 +1218,7 @@ static void CloseGame(void)
 
 	MDFNI_NetplayDisconnect();
 
+	MCP_GT_GameClosing();
 	Debugger_Kill();
 
 	RMDUI_Kill();
@@ -1376,6 +1382,8 @@ static int GameLoop(void *arg)
 	 }
 	 else
           MDFNI_Emulate(&espec);
+
+	 MCP_GT_FrameEnd();
 
 	 if(MDFN_UNLIKELY(StateSLSTest))
 	 {
@@ -2449,6 +2457,8 @@ int main(int argc, char *argv[])
 	 //
 	 JoystickManager::Init();
 	 JoystickManager::SetAnalogThreshold(MDFN_GetSettingF("analogthreshold") / 100);
+	 //
+	 MCP_MT_Init();
 
 	 #if 0
 	 for(int zgi = 1; zgi < argc; zgi++)// start game load test loop
@@ -2466,6 +2476,8 @@ int main(int argc, char *argv[])
 	 MDFND_OutputNotice(MDFN_NOTICE_ERROR, e.what());
 	 ret = -1;
 	}
+
+	MCP_MT_Kill();
 
 	MThreading::Sem_Destroy(VTWakeupSem);
 
@@ -2694,6 +2706,15 @@ static bool MDFND_Update(int WhichVideoBuffer, int16 *Buffer, int Count)
 
  if(RemoteOn)
   CheckForSTDIOMessages();	// Note: This function may change settings, and disable sound.
+
+ {
+  // Run queued MCP tool calls.  The frame given is the newest complete one: the one just emulated, or while
+  // stopped in the debugger (or when this frame was skipped), the last one shown.
+  const int fb = (WhichVideoBuffer >= 0) ? WhichVideoBuffer : (SoftFB_BackBuffer ^ 1);
+  MCP_Frame frame = { SoftFB[fb].surface.get(), &SoftFB[fb].rect, SoftFB[fb].lw.get() };
+
+  MCP_GT_Service(frame);
+ }
 
  if(true == sc_blit_timesync)
  {

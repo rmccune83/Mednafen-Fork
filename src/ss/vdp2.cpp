@@ -1394,6 +1394,29 @@ uint8 PeekVRAM(uint32 addr)
  return ne16_rbo_be<uint8>(VRAM, addr & 0x7FFFF);
 }
 
+// Color RAM as the CPU reads it at 0x05F00000 (debugger use; no side effects).
+uint8 PeekCRAM(uint32 addr)
+{
+ const unsigned cri = (addr & 0xFFF) >> 1;
+ uint16 v;
+
+ switch(CRAM_Mode)
+ {
+  case CRAM_MODE_RGB555_1024:
+  case CRAM_MODE_RGB555_2048:
+	v = CRAM[cri];
+	break;
+
+  case CRAM_MODE_RGB888_1024:
+  case CRAM_MODE_ILLEGAL:
+  default:
+	v = CRAM[((cri >> 1) & 0x3FF) | ((cri & 1) << 10)];
+	break;
+ }
+
+ return (addr & 1) ? (uint8)v : (uint8)(v >> 8);
+}
+
 void PokeVRAM(uint32 addr, const uint8 val)
 {
  addr &= 0x7FFFF;

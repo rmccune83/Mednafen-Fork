@@ -1,6 +1,6 @@
 # Mednafen: Saturn GPU renderer fork
 
-This is a fork of [Mednafen](https://mednafen.github.io/) 1.32.1 that adds an experimental OpenGL renderer for the Sega Saturn's VDP1 and an enlarged, higher-resolution output for Saturn games. It also changes the default deinterlacer from weave to adaptive. The rest of Mednafen is unchanged.
+This is a fork of [Mednafen](https://mednafen.github.io/) 1.32.1 that adds an experimental OpenGL renderer for the Sega Saturn's VDP1 and an enlarged, higher-resolution output for Saturn games. It also changes the default deinterlacer from weave to adaptive, and adds an optional MCP server so AI assistants can use the debugger. The rest of Mednafen is unchanged.
 
 With the GPU renderer off, the Saturn emulation and savestates match upstream 1.32.1. This was checked in the project's tests. Interlaced pictures differ by default because of the deinterlacer change; see [Adaptive deinterlacer](#adaptive-deinterlacer-default) below.
 
@@ -61,6 +61,27 @@ At scales above 1, each sub-row of the enlarged picture is deinterlaced on its o
 
 The other deinterlacers are still available. Set `video.deinterlacer weave` to get upstream's default.
 
+### MCP debug server
+
+`mcp.enable 1`
+
+An optional [Model Context Protocol](https://modelcontextprotocol.io/) server lets an AI assistant such as Claude Code use Mednafen's debugger while you play. It was made for translating and reverse engineering Saturn games. The assistant can:
+
+- pause, step, step over, run to an address, and run a number of frames
+- set PC, read and write breakpoints (the same ones the debugger overlay, Alt+D, shows)
+- read registers of either SH-2, the SCU, CD block, VDP1 and VDP2
+- read, write and search memory, including Shift-JIS text
+- disassemble, take screenshots, and save and load states
+
+The server is off by default. It listens only on 127.0.0.1, so only programs on your computer can connect. To connect Claude Code:
+
+```
+mednafen -mcp.enable 1 "game.cue"
+claude mcp add --transport http mednafen http://127.0.0.1:8765/mcp
+```
+
+Tool list, behaviour and limitations: [Documentation/mcp-server.md](Documentation/mcp-server.md).
+
 ## Settings
 
 | Setting | Values | Default | Effect |
@@ -71,6 +92,8 @@ The other deinterlacers are still available. Set `video.deinterlacer weave` to g
 | `ss.vdp1.triangles` | 0 or 1 | `0` | Experimental. Draws opaque sprites and polygons as triangles. |
 | `ss.vdp1.mesh_blend` | 0 or 1 | `0` | Draws mesh shadows and see-through effects half-transparent. |
 | `video.deinterlacer` | `weave`, `bob`, `bob_offset`, `blend`, `blend_rg`, `adaptive` | `adaptive` | Deinterlacing for interlaced video. Upstream's default is `weave`. |
+| `mcp.enable` | 0 or 1 | `0` | Starts the MCP debug server on 127.0.0.1. Takes effect at startup. |
+| `mcp.port` | 1 to 65535 | `8765` | The MCP server's TCP port. |
 
 The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles` and `mesh_blend` only have an effect with `renderer opengl` and `scale` 2 or above.
 
