@@ -14,6 +14,8 @@ The server works through Mednafen's own debugger, so it needs a build with the d
 
    The console (`stdout.txt` on Windows) shows `MCP server listening on http://127.0.0.1:8765/mcp`. Settings given on the command line are saved, so `-mcp.enable 1` is needed only once; set it back to 0 to turn the server off.
 
+   The game can be left out: with the server on, `mednafen -mcp.enable 1` (or just `mednafen` once it is saved) starts with no game and waits for the assistant to call `load_game`. No window opens until a game is loaded. Without the server, a missing game is still an error, and a game named on the command line that fails to load still makes Mednafen exit.
+
 2. Add the server to Claude Code once:
 
    ```
@@ -52,7 +54,7 @@ Addresses can be numbers or strings. Use a `0x` prefix for hex (`"0x06004000"`):
 
 | Tool | What it does |
 |---|---|
-| `get_status` | System, game, frame number, running or stopped (when stopped: PC, the next instructions, CPU registers), and the breakpoints. |
+| `get_status` | System, game, frame number, speed, running or stopped (when stopped: PC, the next instructions, CPU registers), and the breakpoints. With no game loaded, says so. |
 | `pause` | Stops the CPU and enters the debugger's stepping mode. Picture and sound stop while paused. |
 | `resume` | Lets the game run. |
 | `step` | Executes 1 to 1,000,000 instructions on the followed CPU. Stops early at a breakpoint. |
@@ -62,6 +64,22 @@ Addresses can be numbers or strings. Use a `0x` prefix for hex (`"0x06004000"`):
 | `run_frames` | Runs a number of frames, then pauses. |
 | `set_active_cpu` | Saturn: chooses the master or slave SH-2. Stepping, breakpoints, pause, registers and disassembly all use that CPU. |
 | `reset` | Reset, or power cycle with `hard`. |
+| `fast_forward` | Changes the speed: `"max"` (the default) runs as fast as the computer can; a number from 0.25 to 15 is a multiplier (1 is normal); `enabled` false goes back to normal. |
+
+### Loading games
+
+| Tool | What it does |
+|---|---|
+| `load_game` | Loads and starts a game from an absolute `path` (`.cue`, `.ccd`, `.toc`, `.m3u` or a ROM file), closing the running one first. `system` forces a module, e.g. `ss`. Returns the game's name and system, or Mednafen's error messages. |
+| `close_game` | Closes the game. Mednafen keeps running with no game until `load_game` (or until you exit). |
+
+- Loading runs on Mednafen's main thread, as a game named on the command line does: the window is closed and reopened, and the game thread restarts. Load errors are returned to the assistant instead of being shown in a popup.
+- After a failed load no game is loaded, and Mednafen waits for another `load_game`.
+- After `close_game` the window stays open, showing the last frame, until the next game. Closing it then exits Mednafen.
+- A new game starts with normal speed and no breakpoints, logs or buttons held by MCP. Tools other than `get_status`, `load_game` and `close_game` return an error while no game is loaded.
+- A `.cue` inside a `.zip` doesn't load: extract the archive first.
+
+**Fast-forward.** `fast_forward` applies whenever the game runs, including `run_frames` and `press_buttons`, so `fast_forward` then `run_frames` gets through intros quickly. At `"max"` the sound is muted and the window shows a frame about every 16 ms of real time; the other frames are emulated but not drawn. The frame that ends a `run_frames` or `press_buttons` call is always drawn, so a `screenshot` afterwards shows it. With a multiplier, frames are drawn as with Mednafen's own fast-forward key (`ffspeed`), and the `ffnosound` setting applies. Your own fast-forward and slow-forward keys override the MCP speed while they are active.
 
 ### Breakpoints
 
@@ -195,7 +213,7 @@ Limits:
 - On the Saturn, the PC the debugger reports is only kept up to date while the CPU runs its debug loop, which starts at a frame boundary. So `pause` runs two more instructions before it reports, and the PC it shows is current. The overlay's own pause (Alt+D, then S) does not do this, and can show an old PC on its first stop.
 - Leaving a stop (`resume`, `run_to`, `run_frames`) first steps until the CPU has moved off the stopped instruction, so a breakpoint there does not stop it again at once.
 
-Source: `src/drivers/mcp.cpp` (server and tools), `src/drivers/mcp_json.cpp` (JSON), hooks in `src/drivers/main.cpp` and `src/drivers/debugger.cpp`, injected buttons in `src/drivers/input.cpp` (`Input_MCP_*`), the event and access log interface in `src/debug.h` (`SetEventLog`, `SetAccessLog`), the Saturn bus view, access log and SH-2 DMA log in `src/ss/debug.inc`, CD events in `src/ss/cdb.cpp`, SCU DMA events in `src/ss/scu.inc`, and `VDP2::PeekCRAM()` and `VDP2::PeekReg()` (the `vdp2regs` space) in `src/ss/vdp2.cpp`. The graphics tools are in `mcp.cpp` too; they read VRAM, colour RAM and the VDP2 registers through the debugger's memory spaces and decode them as Mednafen's VDP1 and VDP2 code does.
+Source: `src/drivers/mcp.cpp` (server and tools), `src/drivers/mcp_json.cpp` (JSON), hooks in `src/drivers/main.cpp` (game loading through `MCP_MT_TakeGameRequest()` in `main()`'s game loop, fast-forward in `GameLoop()` and `UpdateSoundSync()`) and `src/drivers/debugger.cpp`, the speed multiplier in `src/drivers/input.cpp` (`Input_MCP_SetSpeed()`), injected buttons in `src/drivers/input.cpp` (`Input_MCP_*`), the event and access log interface in `src/debug.h` (`SetEventLog`, `SetAccessLog`), the Saturn bus view, access log and SH-2 DMA log in `src/ss/debug.inc`, CD events in `src/ss/cdb.cpp`, SCU DMA events in `src/ss/scu.inc`, and `VDP2::PeekCRAM()` and `VDP2::PeekReg()` (the `vdp2regs` space) in `src/ss/vdp2.cpp`. The graphics tools are in `mcp.cpp` too; they read VRAM, colour RAM and the VDP2 registers through the debugger's memory spaces and decode them as Mednafen's VDP1 and VDP2 code does.
 
 ## Testing
 
@@ -234,6 +252,15 @@ Not tried: VDP1 RGB sprites (none of the five games used them), polylines and li
 On Linux, the changed and new files compile with GCC 15.2 (WSL2, Ubuntu); the Linux build has not been linked or run with the server.
 
 Not yet tried with Claude Code itself, only with curl.
+
+Loading games and fast-forward, tested on 2026-12-17 with the same game, windowed, using a Python MCP client:
+
+- Started as `mednafen -mcp.enable 1` with no game: `get_status` said no game was loaded, `run_frames` and `screenshot` returned an error, and `close_game` said no game was loaded.
+- `load_game` with a missing file returned "Error opening CD: ... No such file or directory" with no popup, and Mednafen kept waiting. `load_game` with the `.cue` started the game (frame 1, normal speed) in under 0.1 s.
+- 300 frames with `run_frames` took 5.04 s at normal speed, 2.56 s at `speed` 2, and 0.80 s at `"max"` (about 6x real time). A `screenshot` after 1200 frames at `"max"` showed the current intro frame. `speed` 99 was refused.
+- `load_game` while paused at `"max"` restarted the game at frame 1 with normal speed. `close_game` then `load_game` with `system` `ss` started it again, and `run_frames` and `screenshot` worked.
+- After `close_game`, closing the window (which still showed the game) exited Mednafen with exit code 0.
+- Regressions: with the server off and no game, Mednafen still exits with "No game filename specified!"; with it on, a missing game on the command line still makes it exit.
 
 ## Possible next steps
 

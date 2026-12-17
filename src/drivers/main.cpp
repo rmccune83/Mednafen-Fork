@@ -81,6 +81,9 @@ static bool RemoteOn = FALSE;
 bool pending_save_state, pending_snapshot, pending_ssnapshot, pending_save_movie;
 static uint64 MainThreadID = 0;
 static bool ffnosound;
+bool MCPUnthrottled = false;	// Set by the MCP server's fast_forward tool (speed "max"); game thread only.
+static bool MCPCaptureNotices = false;	// While loading a game for the MCP server: collect errors and warnings, show no popups.
+static std::string MCPCapturedNotices;
 
 static const MDFNSetting_EnumList SDriver_List[] =
 {
@@ -437,6 +440,16 @@ void Mednafen::MDFND_OutputNotice(MDFN_NoticeType t, const char* s) noexcept
 {
  bool did_message_box = false;
 
+ if(MCPCaptureNotices && t != MDFN_NOTICE_STATUS && MThreading::Thread_ID() == MainThreadID)
+ {
+  try
+  {
+   MCPCapturedNotices += s;
+   MCPCapturedNotices += "\n";
+  }
+  catch(...) { }
+ }
+
  if(RemoteOn)
  {
   if(t == MDFN_NOTICE_ERROR)
@@ -457,7 +470,7 @@ void Mednafen::MDFND_OutputNotice(MDFN_NoticeType t, const char* s) noexcept
   //
   //
   //
-  if(MThreading::Thread_ID() == MainThreadID && !SuppressErrorPopups)
+  if(MThreading::Thread_ID() == MainThreadID && !SuppressErrorPopups && !MCPCaptureNotices)
   {
    const char* title = "";
 
@@ -956,7 +969,12 @@ static bool DoArgs(int argc, char *argv[], char **filename)
         };
 
 	const char *usage_string = _("Usage: %s [OPTION]... [FILE]\n");
-	if(argc <= 1)
+#ifdef WANT_DEBUGGER
+	const bool mcp_enabled_cfg = MDFN_GetSettingB("mcp.enable");	// No game needed: an MCP client can load one.
+#else
+	const bool mcp_enabled_cfg = false;
+#endif
+	if(argc <= 1 && !mcp_enabled_cfg)
 	{
 	 MDFN_Notify(MDFN_NOTICE_ERROR, _("No command-line arguments specified."));
 	 fprintf(stderr, "\n");
@@ -966,7 +984,7 @@ static bool DoArgs(int argc, char *argv[], char **filename)
 	}
 	else
 	{
-	 if(!ParseArguments(argc - 1, &argv[1], MDFNArgs, filename))
+	 if(argc > 1 && !ParseArguments(argc - 1, &argv[1], MDFNArgs, filename))
 	  return false;
 
 	 if(dummy_remote)
@@ -1025,7 +1043,11 @@ static bool DoArgs(int argc, char *argv[], char **filename)
 	 if(dsfn || dmfn)
 	  return false;
 
-	 if(*filename == NULL)
+	 bool mcp_enabled = false;
+#ifdef WANT_DEBUGGER
+	 mcp_enabled = MDFN_GetSettingB("mcp.enable");	// Re-read: it may have been given on the command line.
+#endif
+	 if(*filename == NULL && !mcp_enabled)
 	 {
 	  MDFN_Notify(MDFN_NOTICE_ERROR, _("No game filename specified!"));
 	  return false;
@@ -1312,6 +1334,22 @@ static int GameLoop(void *arg)
 	 fskip &= MDFN_GetSettingB("video.frameskip");
 	 fskip &= !(pending_ssnapshot || pending_snapshot || pending_save_state || pending_save_movie || NeedFrameAdvance);
 	 fskip |= (bool)NoWaiting;
+
+	 // MCP fast_forward at speed "max": emulate as fast as possible, drawing a frame only every ~16ms of real
+	 // time so the window still updates.
+	 if(MCPUnthrottled)
+	 {
+	  static uint32 mcp_last_draw = 0;
+	  const uint32 now = Time::MonoMS();
+
+	  fskip = (uint32)(now - mcp_last_draw) < 16 && !(pending_ssnapshot || pending_snapshot || pending_save_state || pending_save_movie || NeedFrameAdvance);
+	  if(!fskip)
+	   mcp_last_draw = now;
+	 }
+
+	 // A frame that ends an MCP run_frames or press_buttons call is always drawn, so a screenshot shows it.
+	 if(fskip && MCP_GT_FrameNeeded())
+	  fskip = false;
 
 	 //printf("fskip %d; NeedFrameAdvance=%d\n", fskip, NeedFrameAdvance);
 
@@ -2001,7 +2039,7 @@ static bool MainVideoLoop(void)
  bool FirstVideoSync = true;
  bool VideoError = false;
 
- while(MDFN_LIKELY(!NeedExitNow))
+ while(MDFN_LIKELY(!NeedExitNow) && !MCP_MT_GameRequestPending())
  {
   MThreading::Mutex_Lock(VTMutex);	/* Lock mutex */
 
@@ -2061,9 +2099,14 @@ static bool MainVideoLoop(void)
  return true;
 }
 
-static bool LoadAndRunGame(const char* force_module, const char* path)
+//
+// mcp_request: the load was asked for by an MCP client (load_game); errors are collected instead of shown in popups,
+// and the outcome is reported with MCP_MT_FinishGameRequest().
+//
+static bool LoadAndRunGame(const char* force_module, const char* path, bool mcp_request = false)
 {
  bool ret = true;
+ bool mcp_reported = !mcp_request;
 
  VTReady.store(-1, std::memory_order_release);
 
@@ -2071,7 +2114,46 @@ static bool LoadAndRunGame(const char* force_module, const char* path)
 
  try
  {
-  if(LoadGame(force_module, path))
+  int lg;
+
+  if(mcp_request)
+  {
+   MCPCapturedNotices.clear();
+   MCPCaptureNotices = true;
+   try
+   {
+    lg = LoadGame(force_module, path);
+   }
+   catch(...)
+   {
+    MCPCaptureNotices = false;
+    throw;
+   }
+   MCPCaptureNotices = false;
+
+   std::string msg;
+
+   if(lg)
+   {
+    msg = "Loaded \"" + CurGame->name + "\" (" + CurGame->fullname + ", module " + CurGame->shortname + ") from " + path + ".";
+    if(!MCPCapturedNotices.empty())
+     msg += "\nMessages:\n" + MCPCapturedNotices;
+   }
+   else
+   {
+    msg = std::string("Couldn't load ") + path + ".";
+    if(!MCPCapturedNotices.empty())
+     msg += "\n" + MCPCapturedNotices;
+    msg += "\nNo game is loaded now.";
+   }
+
+   MCP_MT_FinishGameRequest(lg != 0, msg);
+   mcp_reported = true;
+  }
+  else
+   lg = LoadGame(force_module, path);
+
+  if(lg)
   {
    const uint64 vt_affinity = MDFN_GetSettingUI("affinity.video");
    const uint64 gt_affinity = MDFN_GetSettingUI("affinity.emu");
@@ -2117,7 +2199,13 @@ static bool LoadAndRunGame(const char* force_module, const char* path)
  }
  catch(std::exception& e)
  {
-  MDFND_OutputNotice(MDFN_NOTICE_ERROR, e.what());
+  if(!mcp_reported)
+  {
+   MCP_MT_FinishGameRequest(false, std::string("Couldn't load ") + path + ": " + e.what() + "\nNo game is loaded now.");
+   mcp_reported = true;
+  }
+  else
+   MDFND_OutputNotice(MDFN_NOTICE_ERROR, e.what());
   ret = false;
  }
  //
@@ -2460,16 +2548,63 @@ int main(int argc, char *argv[])
 	 //
 	 MCP_MT_Init();
 
-	 #if 0
-	 for(int zgi = 1; zgi < argc; zgi++)// start game load test loop
+	 //
+	 // Runs the game named on the command line, if any.  With the MCP server running, an MCP client can then load
+	 // another game or close it (load_game, close_game), and Mednafen waits, with no game, until one is loaded or
+	 // the user exits.
+	 //
+	 std::string game_path = needie ? needie : "";
+	 std::string game_module = force_module_arg ? force_module_arg : "";
+	 bool game_from_mcp = false;
+
+	 if(!needie && !MCP_MT_Running())
 	 {
-	  needie = argv[zgi];
-	 #endif
-	  if(!LoadAndRunGame(force_module_arg, needie))
-	   ret = -1;
-	 #if 0
+	  MDFN_Notify(MDFN_NOTICE_ERROR, _("No game filename specified!"));
+	  ret = -1;
 	 }
-	 #endif
+	 else
+	 {
+	  if(!needie)
+	   MDFN_printf(_("No game given: waiting for an MCP client to load one (load_game).\n"));
+
+	  for(;;)
+	  {
+	   if(!game_path.empty())
+	   {
+	    if(!LoadAndRunGame(game_module.empty() ? nullptr : game_module.c_str(), game_path.c_str(), game_from_mcp) && !game_from_mcp && !MCP_MT_GameRequestPending())
+	    {
+	     ret = -1;
+	     break;	// The game on the command line failed to load: exit as before.
+	    }
+	   }
+
+	   // With no request pending: the user asked to exit, or an MCP load failed (then wait for another request).
+	   if(!MCP_MT_GameRequestPending())
+	   {
+	    if(NeedExitNow || !MCP_MT_Running())
+	     break;
+
+	    while(!NeedExitNow && !MCP_MT_GameRequestPending())
+	    {
+	     MThreading::Mutex_Lock(VTMutex);
+	     PumpWrap();	// Keeps any window from an earlier game responsive, and sees a request to close it.
+	     MThreading::Mutex_Unlock(VTMutex);
+	     Time::SleepMS(10);
+	    }
+
+	    if(NeedExitNow)
+	     break;
+	   }
+
+	   if(!MCP_MT_TakeGameRequest(&game_path, &game_module))
+	    break;
+
+	   game_from_mcp = true;
+
+	   if(game_path.empty())
+	    MCP_MT_FinishGameRequest(true, "No game is loaded now.");
+	  }
+	 }
 	}
 	catch(std::exception& e)
 	{
@@ -2509,7 +2644,7 @@ static void UpdateSoundSync(int16 *Buffer, uint32 Count)
 {
  if(Count)
  {
-  if(ffnosound && CurGameSpeed != 1)
+  if((ffnosound && CurGameSpeed != 1) || MCPUnthrottled)
   {
    for(uint32 x = 0; x < Count * CurGame->soundchan; x++)
     Buffer[x] = 0;
@@ -2520,7 +2655,7 @@ static void UpdateSoundSync(int16 *Buffer, uint32 Count)
   const uint32 cw = Sound_CanWrite();
   bool NeedETtoRT = (Count >= (cw * 0.95));
 
-  if(NoWaiting && Count > cw)
+  if((NoWaiting || MCPUnthrottled) && Count > cw)
   {
    //printf("NW C to M; count=%d, max=%d\n", Count, max);
    Count = cw;
@@ -2562,7 +2697,9 @@ static void UpdateSoundSync(int16 *Buffer, uint32 Count)
  {
   bool nothrottle = MDFN_GetSettingB("nothrottle");
 
-  if(!NoWaiting && !nothrottle && GameThreadRun && !MDFNDnetplay)
+  if(MCPUnthrottled)
+   ers.SetETtoRT();	// Keep emulated time level with real time, so there's no catching up to wait for afterwards.
+  else if(!NoWaiting && !nothrottle && GameThreadRun && !MDFNDnetplay)
    ers.Sync();
  }
 }

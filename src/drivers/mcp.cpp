@@ -170,6 +170,23 @@ static std::condition_variable QCond;
 static std::deque<JobPtr> Queue;
 
 static std::atomic<bool> GameRunning(false);
+
+//
+// load_game / close_game: carried out by the main thread (see mcp.h).  Guarded by QMutex; one at a time.
+//
+struct GameRequest
+{
+ bool active = false;	// A connection thread made it (and may be waiting for it).
+ bool abandoned = false;	// The connection thread stopped waiting; whoever finishes it clears 'active'.
+ std::string path;	// Empty: close the game only.
+ std::string module;
+ bool done = false;
+ bool ok = false;
+ std::string text;
+};
+
+static GameRequest GReq;
+static std::atomic<bool> GReqPending(false);	// Made, but not yet taken by the main thread.
 static std::atomic<bool> ServerRun(false);
 static std::atomic<int> ActiveConnections(0);
 static std::thread ListenThread;
@@ -1022,6 +1039,19 @@ static void DeferUntilStop(const JobPtr& job, const std::string& prefix = "")
 
 static std::string DescribeHeld(void);
 
+static std::string SpeedLine(void)
+{
+ if(MCPUnthrottled)
+  return "Speed: max (fast_forward; unthrottled, sound muted).\n";
+
+ const double sp = Input_MCP_GetSpeed();
+
+ if(sp == 1)
+  return "Speed: normal.\n";
+
+ return StrPrintf("Speed: %gx (fast_forward).\n", sp);
+}
+
 static std::string Tool_GetStatus(const JobPtr& job, const Value& args)
 {
  std::string out;
@@ -1029,6 +1059,7 @@ static std::string Tool_GetStatus(const JobPtr& job, const Value& args)
  out += StrPrintf("System: %s (%s)\n", CurGame->fullname, CurGame->shortname);
  out += "Game: " + CurGame->name + "\n";
  out += StrPrintf("Frame: %llu\n", (unsigned long long)FrameCounter);
+ out += SpeedLine();
 
  if(IsPaused())
   out += StopReport();
@@ -1181,6 +1212,40 @@ static std::string Tool_RunFrames(const JobPtr& job, const Value& args)
  ResumeThen(job, WAIT_FRAMES);
 
  return "";
+}
+
+static std::string Tool_FastForward(const JobPtr& job, const Value& args)
+{
+ const bool enabled = ArgBool(args, "enabled", true);
+ bool max = false;
+ double speed = 1;
+
+ if(enabled)
+ {
+  const Value* v = args.Find("speed");
+
+  if(!v || v->IsNull() || (v->IsString() && ToLower(v->AsString()) == "max"))
+   max = true;
+  else if(v->IsNumber())
+  {
+   speed = v->AsNumber();
+
+   if(!(speed >= 0.25 && speed <= 15))
+    throw ToolError("\"speed\" must be from 0.25 to 15, or \"max\".");
+  }
+  else
+   throw ToolError("\"speed\" must be a number from 0.25 to 15, or \"max\".");
+ }
+
+ MCPUnthrottled = max;
+ Input_MCP_SetSpeed(max ? 1 : speed);
+
+ std::string out = SpeedLine();
+
+ if(IsPaused())
+  out += "The emulator is paused: it runs at this speed after resume, run_frames or press_buttons.\n";
+
+ return out;
 }
 
 static std::string Tool_SetActiveCPU(const JobPtr& job, const Value& args)
@@ -4104,8 +4169,17 @@ struct ToolDef
 static const ToolDef Tools[] =
 {
  { "get_status",
-   "Emulator status: system, game, frame number, whether the CPU is running or stopped (with PC, the next instructions and the CPU registers when stopped), and the breakpoints.",
+   "Emulator status: system, game, frame number, speed, whether the CPU is running or stopped (with PC, the next instructions and the CPU registers when stopped), and the breakpoints.  Says so when no game is loaded.",
    NOARGS, Tool_GetStatus, 5000 },
+
+ { "load_game",
+   "Load and start a game (a .cue, .ccd, .toc, .m3u or a ROM file), closing the one running, if any.  Mednafen started with no game waits for this.  Returns the game's name and system, or the load errors.  Speed, breakpoints, logs and held buttons start afresh.  A .cue inside a .zip won't load: extract it first.",
+   "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the game file, e.g. \\\"C:/ROMs/saturn/Game (Japan)/Game (Japan).cue\\\".\"},\"system\":{\"type\":\"string\",\"description\":\"Mednafen module to use, e.g. \\\"ss\\\" (Saturn), \\\"pce\\\", \\\"psx\\\".  Default: detected from the file.\"}},\"required\":[\"path\"]}",
+   nullptr, 120000 },
+
+ { "close_game",
+   "Close the running game.  Mednafen keeps running with no game until load_game is called (or the user exits).",
+   NOARGS, nullptr, 30000 },
 
  { "pause",
    "Stop the CPU at the next instruction and enter the debugger's stepping mode.  Returns PC, the next instructions and the registers.  While paused, the picture and sound stop.",
@@ -4139,6 +4213,11 @@ static const ToolDef Tools[] =
    "Let the game run for a number of video frames (60 a second NTSC, 50 PAL), then pause.  Use it to advance the game, e.g. before a screenshot.",
    "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\",\"description\":\"Frames to run (default 1, at most 36000).\"}}}",
    Tool_RunFrames, 0 },
+
+ { "fast_forward",
+   "Change the emulation speed: \"max\" (the default) runs as fast as the computer can, with sound muted and the window updated about 60 times a second; a number is a multiplier (0.25 to 15; 1 is normal).  enabled=false goes back to normal speed.  It applies whenever the game runs, including run_frames and press_buttons, whose last frame is always drawn for screenshots.  The user's own fast-forward key overrides it while held.",
+   "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\",\"description\":\"false: normal speed (default true).\"},\"speed\":{\"type\":[\"string\",\"number\"],\"description\":\"\\\"max\\\" (default) or a multiplier from 0.25 to 15.\"}}}",
+   Tool_FastForward, 5000 },
 
  { "set_active_cpu",
    "Saturn only: choose which SH-2 (master or slave) the debugger follows.  Stepping, breakpoints, pause, registers and disassembly all use that CPU.  Most game logic and text handling runs on the master.",
@@ -4399,6 +4478,25 @@ void MCP_GT_FrameEnd(void)
  Pending.swap(still);
 }
 
+bool MCP_GT_FrameNeeded(void)
+{
+ for(auto const& job : Pending)
+ {
+  // A pause settles inside the next frame: that frame is the last one shown while paused, and the one a
+  // run_frames from the pause finishes.
+  if(job->wait == WAIT_STEPS && job->settle)
+   return true;
+
+  if(job->wait == WAIT_FRAMES && FrameCounter + 1 >= job->target_frame)
+   return true;
+
+  if(job->wait == WAIT_INPUT && job->input_pos + 1 >= job->input.size() && FrameCounter + 1 >= job->input_end)
+   return true;
+ }
+
+ return false;
+}
+
 bool MCP_GT_OnStop(uint32 PC, bool bpoint)
 {
  bool step_again = false;
@@ -4576,6 +4674,8 @@ void MCP_GT_GameStarted(void)
  AccessTotal = 0;
  AccessLogOn = false;
  CurFrame = MCP_Frame{ nullptr, nullptr, nullptr };
+ MCPUnthrottled = false;
+ Input_MCP_SetSpeed(1);
  GameRunning.store(true);
 }
 
@@ -4617,6 +4717,7 @@ namespace
 
 static const char* const ServerInstructions =
  "Mednafen emulator debugger.  The emulator runs the game live; tools that inspect or change emulator state run between frames, or immediately when the CPU is paused.  "
+ "load_game starts a game from a path (Mednafen may be running with none: get_status says so), close_game closes it; fast_forward speeds the game up (e.g. through intros, with run_frames).  "
  "Typical use: pause, then step/step_over/run_to, disassemble, get_registers, read_memory; add_breakpoint (pc/read/write) then resume and wait_for_break; "
  "run_frames then screenshot to see the game; press_buttons (or hold_buttons/release_buttons) to play it, with button names from list_inputs.  Addresses are hex strings such as \"0x06004000\".  "
  "Saturn: two SH-2 CPUs (the debugger follows one; see set_active_cpu), text is usually Shift-JIS (read_memory format=text, search_memory text=...), "
@@ -4661,6 +4762,67 @@ static Value ErrorToolResult(const std::string& msg)
  return ToolResult(job);
 }
 
+static Value TextToolResult(const std::string& msg, bool is_error)
+{
+ JobPtr job = std::make_shared<Job>();
+
+ job->text = msg;
+ job->is_error = is_error;
+
+ return ToolResult(job);
+}
+
+// load_game and close_game: hand the request to the main thread and wait for the outcome.
+static Value GameRequestCall(const std::string& name, const Value& args, unsigned timeout)
+{
+ std::string path, module;
+
+ if(name == "load_game")
+ {
+  try
+  {
+   path = ArgStr(args, "path", true);
+   module = ArgStr(args, "system", false);
+  }
+  catch(ToolError& e)
+  {
+   return ErrorToolResult(e.msg);
+  }
+
+  if(path.empty())
+   return ErrorToolResult("\"path\" is empty.");
+
+  if(path.find('\0') != std::string::npos || module.find('\0') != std::string::npos)
+   return ErrorToolResult("Bad characters in the arguments.");
+ }
+ else if(!GameRunning.load())
+  return TextToolResult("No game is loaded.", false);
+
+ std::unique_lock<std::mutex> lock(QMutex);
+
+ if(GReq.active)
+  return ErrorToolResult("Another load_game or close_game call is still being carried out.");
+
+ GReq = GameRequest();
+ GReq.active = true;
+ GReq.path = path;
+ GReq.module = module;
+ GReqPending.store(true);
+
+ if(!QCond.wait_for(lock, std::chrono::milliseconds(timeout), []() { return GReq.done; }))
+ {
+  GReq.abandoned = true;
+  return ErrorToolResult(StrPrintf("Not done after %u ms; the emulator is still working on it.  Check with get_status.", timeout));
+ }
+
+ const bool ok = GReq.ok;
+ const std::string text = GReq.text;
+
+ GReq.active = false;
+
+ return TextToolResult(text, !ok);
+}
+
 static Value CallTool(const std::string& name, const Value& args)
 {
  const ToolDef* t = FindTool(name);
@@ -4668,8 +4830,24 @@ static Value CallTool(const std::string& name, const Value& args)
  if(!t)
   return ErrorToolResult("Unknown tool \"" + name + "\".");
 
+ if(!t->fn)
+  return GameRequestCall(name, args, t->timeout_ms);
+
  if(!GameRunning.load())
-  return ErrorToolResult("No game is running in the emulator.");
+ {
+  if(name == "get_status")
+  {
+   std::lock_guard<std::mutex> lock(QMutex);
+
+   if(GReq.active && !GReq.done)
+    return TextToolResult(GReq.path.empty() ? "No game is loaded (closing)." : "Loading " + GReq.path + "...", false);
+  }
+
+  if(name == "get_status")
+   return TextToolResult("No game is loaded.  Start one with load_game.", false);
+
+  return ErrorToolResult("No game is running in the emulator.  Start one with load_game.");
+ }
 
  unsigned timeout = t->timeout_ms;
 
@@ -4728,6 +4906,10 @@ static Value CallTool(const std::string& name, const Value& args)
  job->args = args.IsObject() ? args : Value::Object();
 
  std::unique_lock<std::mutex> lock(QMutex);
+
+ // Checked again under the lock: MCP_GT_GameClosing() fails queued jobs under it, so none is left behind.
+ if(!GameRunning.load())
+  return ErrorToolResult("No game is running in the emulator.  Start one with load_game.");
 
  Queue.push_back(job);
 
@@ -5254,6 +5436,47 @@ void MCP_MT_Init(void)
  MDFN_printf(_("MCP server listening on http://127.0.0.1:%u/mcp\n"), ServerPort);
 }
 
+bool MCP_MT_Running(void)
+{
+ return ServerRun.load();
+}
+
+bool MCP_MT_GameRequestPending(void)
+{
+ return GReqPending.load();
+}
+
+bool MCP_MT_TakeGameRequest(std::string* path, std::string* module)
+{
+ std::lock_guard<std::mutex> lock(QMutex);
+
+ if(!GReqPending.load())
+  return false;
+
+ *path = GReq.path;
+ *module = GReq.module;
+ GReqPending.store(false);
+
+ return true;
+}
+
+void MCP_MT_FinishGameRequest(bool ok, const std::string& text)
+{
+ std::lock_guard<std::mutex> lock(QMutex);
+
+ if(!GReq.active || GReq.done)
+  return;
+
+ GReq.done = true;
+ GReq.ok = ok;
+ GReq.text = text;
+
+ if(GReq.abandoned)
+  GReq.active = false;
+
+ QCond.notify_all();
+}
+
 void MCP_MT_Kill(void)
 {
  if(!ServerRun.load())
@@ -5271,6 +5494,15 @@ void MCP_MT_Kill(void)
    job->done = true;
   }
   Queue.clear();
+
+  if(GReq.active && !GReq.done)
+  {
+   GReq.done = true;
+   GReq.ok = false;
+   GReq.text = "The emulator is exiting.";
+  }
+  GReqPending.store(false);
+
   QCond.notify_all();
  }
 

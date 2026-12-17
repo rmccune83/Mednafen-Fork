@@ -1498,6 +1498,8 @@ static void UpdatePhysicalDeviceState(void)
  CurTicks = Time::MonoMS();
 }
 
+static double MCPSpeed = 1;	// Set by the MCP server's fast_forward tool.
+
 static void RedoFFSF(void)
 {
  if(inff)
@@ -1505,7 +1507,7 @@ static void RedoFFSF(void)
  else if(insf)
   RefreshThrottleFPS(MDFN_GetSettingF("sfspeed"));
  else
-  RefreshThrottleFPS(1);
+  RefreshThrottleFPS(MCPSpeed);
 }
 
 
@@ -2447,6 +2449,17 @@ void Input_MCP_SetButton(unsigned port, int index, unsigned layer, bool pressed)
 
   pic.Data[bo >> 3] |= 1U << (bo & 7);
  }
+}
+
+void Input_MCP_SetSpeed(double speed)
+{
+ MCPSpeed = speed;
+ RedoFFSF();
+}
+
+double Input_MCP_GetSpeed(void)
+{
+ return MCPSpeed;
 }
 
 void Input_MCP_ClearLayer(unsigned layer)

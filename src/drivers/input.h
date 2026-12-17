@@ -64,6 +64,8 @@ bool Input_MCP_PortInfo(unsigned port, std::string* port_name, std::string* devi
 int Input_MCP_FindButton(unsigned port, const std::string& name);	// Index for Input_MCP_SetButton(), or -1.
 void Input_MCP_SetButton(unsigned port, int index, unsigned layer, bool pressed);
 void Input_MCP_ClearLayer(unsigned layer);
+void Input_MCP_SetSpeed(double speed);	// Emulation speed multiplier when the fast-forward and slow-forward keys aren't active (1 = normal).
+double Input_MCP_GetSpeed(void);
 
 MDFN_HIDE extern bool DNeedRewind; // Only read/write in game thread(or before creating game thread).
 MDFN_HIDE extern bool RewindState; // " " " "

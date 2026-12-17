@@ -49,6 +49,7 @@ void SendCEvent(unsigned int code, void *data1, void *data2, const uint16 idata1
 void PauseGameLoop(bool p);
 
 MDFN_HIDE extern int NoWaiting;
+MDFN_HIDE extern bool MCPUnthrottled;
 
 MDFN_HIDE extern MDFNGI *CurGame;
 
