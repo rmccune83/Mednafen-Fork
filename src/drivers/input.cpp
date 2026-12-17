@@ -753,6 +753,9 @@ struct PortInfoCache
  float AxisScale = 0;
 
  uint8* PaddingANDOR = NULL;
+
+ std::vector<uint8> MCPHeld;	// Per BIC entry: INPUT_MCP_* layers holding the button down.
+ bool MCPAny = false;
 };
 
 static PortInfoCache PIDC[16];
@@ -772,6 +775,8 @@ static void KillPortInfo(unsigned int port)
  PIDC[port].SIC.clear();
  PIDC[port].RIC.clear();
  PIDC[port].BCC.clear();
+ PIDC[port].MCPHeld.clear();
+ PIDC[port].MCPAny = false;
 
  free(PIDC[port].PaddingANDOR);
  PIDC[port].PaddingANDOR = NULL;
@@ -1032,6 +1037,8 @@ static void BuildPortInfo(MDFNGI *gi, const unsigned int port)
  }
 
  PIDC[port].Data = MDFNI_SetInput(port, device);
+ PIDC[port].MCPHeld.assign(PIDC[port].BIC.size(), 0);
+ PIDC[port].MCPAny = false;
 
  //
  // Padding bits
@@ -2254,6 +2261,22 @@ void Input_Update(bool VirtualDevicesOnly, bool UpdateRapidFire)
   }
 
   //
+  // Buttons held down by the MCP server.
+  //
+  if(PIDC[x].MCPAny)
+  {
+   for(size_t bic_i = 0; bic_i < PIDC[x].BIC.size(); bic_i++)
+   {
+    if(PIDC[x].MCPHeld[bic_i])
+    {
+     const uint32 bo = PIDC[x].BIC[bic_i].BitOffset;
+
+     PIDC[x].Data[bo >> 3] |= 1U << (bo & 7);
+    }
+   }
+  }
+
+  //
   // Handle button exclusion!
   //
   for(auto& bic : PIDC[x].BIC)
@@ -2337,6 +2360,108 @@ void Input_Update(bool VirtualDevicesOnly, bool UpdateRapidFire)
  }
 
  memset(BarcodeWorldData, 0, sizeof(BarcodeWorldData));
+}
+
+//
+// MCP server support.
+//
+unsigned Input_MCP_NumPorts(void)
+{
+ return CurGame ? std::min<size_t>(CurGame->PortInfo.size(), sizeof(PIDC) / sizeof(PIDC[0])) : 0;
+}
+
+static bool MCP_IsButton(const ButtonInfoCache& bic)
+{
+ // Plain buttons only; the second, "rapid" entry of a rapid-fire-capable button is skipped.
+ return bic.IMType == IMTYPE_BUTTON && bic.IDII && bic.IDII->SettingName;
+}
+
+bool Input_MCP_PortInfo(unsigned port, std::string* port_name, std::string* device_name, std::vector<std::pair<std::string, std::string>>* buttons, std::vector<std::string>* held)
+{
+ if(port >= Input_MCP_NumPorts())
+  return false;
+
+ const PortInfoCache& pic = PIDC[port];
+
+ *port_name = CurGame->PortInfo[port].FullName;
+
+ if(!pic.Data || !pic.Device)
+  return false;
+
+ *device_name = pic.Device->FullName;
+
+ buttons->clear();
+ held->clear();
+
+ for(size_t i = 0; i < pic.BIC.size(); i++)
+ {
+  const ButtonInfoCache& bic = pic.BIC[i];
+
+  if(!MCP_IsButton(bic))
+   continue;
+
+  buttons->push_back({ bic.IDII->SettingName, bic.IDII->Name ? bic.IDII->Name : "" });
+
+  if(i < pic.MCPHeld.size() && pic.MCPHeld[i])
+   held->push_back(bic.IDII->SettingName);
+ }
+
+ return true;
+}
+
+int Input_MCP_FindButton(unsigned port, const std::string& name)
+{
+ if(port >= Input_MCP_NumPorts() || !PIDC[port].Data)
+  return -1;
+
+ const PortInfoCache& pic = PIDC[port];
+
+ for(size_t i = 0; i < pic.BIC.size(); i++)
+ {
+  if(MCP_IsButton(pic.BIC[i]) && !MDFN_strazicmp(name.c_str(), pic.BIC[i].IDII->SettingName))
+   return i;
+ }
+
+ return -1;
+}
+
+void Input_MCP_SetButton(unsigned port, int index, unsigned layer, bool pressed)
+{
+ if(port >= Input_MCP_NumPorts() || !PIDC[port].Data || index < 0 || (size_t)index >= PIDC[port].MCPHeld.size())
+  return;
+
+ PortInfoCache& pic = PIDC[port];
+ uint8& h = pic.MCPHeld[index];
+
+ h = pressed ? (h | layer) : (h & ~layer);
+
+ pic.MCPAny = false;
+ for(uint8 v : pic.MCPHeld)
+  pic.MCPAny |= (v != 0);
+
+ // Apply to the port data now, so the change is seen from the next emulated frame on rather than one frame later.
+ // A release takes effect at the next Input_Update(), which recomputes the bit from physical input.
+ if(pressed)
+ {
+  const uint32 bo = pic.BIC[index].BitOffset;
+
+  pic.Data[bo >> 3] |= 1U << (bo & 7);
+ }
+}
+
+void Input_MCP_ClearLayer(unsigned layer)
+{
+ for(unsigned port = 0; port < Input_MCP_NumPorts(); port++)
+ {
+  PortInfoCache& pic = PIDC[port];
+
+  pic.MCPAny = false;
+  for(uint8& v : pic.MCPHeld)
+  {
+   v &= ~layer;
+   pic.MCPAny |= (v != 0);
+  }
+ }
 }
 
 void Input_GameLoaded(MDFNGI *gi)

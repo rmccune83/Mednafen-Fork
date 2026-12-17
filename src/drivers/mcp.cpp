@@ -52,6 +52,7 @@
  #include <errno.h>
 #endif
 #include "debugger.h"
+#include "input.h"
 #include "mcp.h"
 #include "mcp_json.h"
 
@@ -115,7 +116,8 @@ enum WaitKind
  WAIT_NONE = 0,
  WAIT_STOP,	// Complete at the next stop in the debugger.
  WAIT_STEPS,	// Step 'steps_left' more instructions, then complete.
- WAIT_FRAMES	// Run until frame_counter reaches target_frame, then pause, then WAIT_STOP.
+ WAIT_FRAMES,	// Run until frame_counter reaches target_frame, then pause, then WAIT_STOP.
+ WAIT_INPUT	// Play an input sequence (press_buttons) over the following frames, then complete or pause.
 };
 
 struct Job
@@ -145,6 +147,18 @@ struct Job
  // ResumeThen(): after the step, leave stepping mode and wait as then_wait says (WAIT_NONE: complete).
  bool resume_first = false;
  WaitKind then_wait = WAIT_NONE;
+
+ // WAIT_INPUT: buttons (INPUT_MCP_PRESS layer) held during each step, for a number of frames.
+ struct InputStep
+ {
+  unsigned port = 0;
+  std::vector<int> buttons;	// Input_MCP_FindButton() indexes.
+  uint32 frames = 0;
+ };
+ std::vector<InputStep> input;
+ size_t input_pos = 0;
+ uint64 input_end = 0;	// FrameCounter value at which the current step ends.
+ bool pause_after = false;
 };
 
 typedef std::shared_ptr<Job> JobPtr;
@@ -989,6 +1003,8 @@ static void DeferUntilStop(const JobPtr& job, const std::string& prefix = "")
  job->prefix = prefix;
 }
 
+static std::string DescribeHeld(void);
+
 static std::string Tool_GetStatus(const JobPtr& job, const Value& args)
 {
  std::string out;
@@ -1008,6 +1024,11 @@ static std::string Tool_GetStatus(const JobPtr& job, const Value& args)
  }
 
  out += "Breakpoints:\n" + FormatBPList();
+
+ const std::string held = DescribeHeld();
+
+ if(!held.empty())
+  out += "Buttons held by MCP:\n" + held;
 
  return out;
 }
@@ -1653,6 +1674,273 @@ static std::string Tool_Reset(const JobPtr& job, const Value& args)
 }
 
 //
+// Controller input.  Ports are numbered from 1 for the user, as in Mednafen's settings.
+//
+static unsigned ArgPort(const Value& args)
+{
+ const uint32 port = ArgU32(args, "port", false, 1);
+
+ if(port < 1 || port > Input_MCP_NumPorts())
+  throw ToolError(StrPrintf("\"port\" must be from 1 to %u.", Input_MCP_NumPorts()));
+
+ return port - 1;
+}
+
+static std::string DescribeHeld(void)
+{
+ std::string out;
+
+ for(unsigned p = 0; p < Input_MCP_NumPorts(); p++)
+ {
+  std::string pname, dname;
+  std::vector<std::pair<std::string, std::string>> buttons;
+  std::vector<std::string> held;
+
+  if(!Input_MCP_PortInfo(p, &pname, &dname, &buttons, &held) || held.empty())
+   continue;
+
+  out += StrPrintf("port %u:", p + 1);
+  for(auto const& h : held)
+   out += " " + h;
+  out += "\n";
+ }
+
+ return out;
+}
+
+// Resolves a "buttons" value (an array of names, or one name; "" or [] for none) on a port.
+static std::vector<int> ParseButtons(unsigned port, const Value* v)
+{
+ std::vector<std::string> names;
+ std::vector<int> ret;
+
+ if(!v || v->IsNull())
+  return ret;
+
+ if(v->IsString())
+ {
+  if(!v->AsString().empty())
+   names.push_back(v->AsString());
+ }
+ else if(v->IsArray())
+ {
+  for(size_t i = 0; i < v->Size(); i++)
+  {
+   if(!(*v)[i].IsString())
+    throw ToolError("\"buttons\" must be button names, e.g. [\"start\"] or [\"down\", \"a\"].");
+   names.push_back((*v)[i].AsString());
+  }
+ }
+ else
+  throw ToolError("\"buttons\" must be button names, e.g. [\"start\"] or [\"down\", \"a\"].");
+
+ for(auto const& n : names)
+ {
+  const int idx = Input_MCP_FindButton(port, n);
+
+  if(idx < 0)
+  {
+   std::string pname, dname, list;
+   std::vector<std::pair<std::string, std::string>> buttons;
+   std::vector<std::string> held;
+
+   if(!Input_MCP_PortInfo(port, &pname, &dname, &buttons, &held))
+    throw ToolError(StrPrintf("Port %u has no controller connected.", port + 1));
+
+   for(auto const& b : buttons)
+    list += (list.empty() ? "" : ", ") + b.first;
+
+   throw ToolError(StrPrintf("Port %u (%s) has no button \"%s\".  Buttons: %s.", port + 1, dname.c_str(), n.c_str(), list.c_str()));
+  }
+
+  if(std::find(ret.begin(), ret.end(), idx) == ret.end())
+   ret.push_back(idx);
+ }
+
+ return ret;
+}
+
+static std::string Tool_ListInputs(const JobPtr& job, const Value& args)
+{
+ std::string out;
+
+ for(unsigned p = 0; p < Input_MCP_NumPorts(); p++)
+ {
+  std::string pname, dname;
+  std::vector<std::pair<std::string, std::string>> buttons;
+  std::vector<std::string> held;
+
+  if(!Input_MCP_PortInfo(p, &pname, &dname, &buttons, &held) || buttons.empty())
+   continue;
+
+  out += StrPrintf("port %u (%s): %s\n  buttons:", p + 1, pname.c_str(), dname.c_str());
+  for(auto const& b : buttons)
+   out += " " + b.first;
+  out += "\n";
+
+  if(!held.empty())
+  {
+   out += "  held by MCP:";
+   for(auto const& h : held)
+    out += " " + h;
+   out += "\n";
+  }
+ }
+
+ if(out.empty())
+  out = "No controllers with buttons are connected.\n";
+ else
+ {
+  out += "Ports without a controller with buttons are not listed.  Change controllers in Mednafen's settings (e.g. ss.input.port1).\n";
+
+  if(IsSaturn())
+   out += "Saturn: without multitaps, virtual ports 1 and 2 are the console's two controller ports; the others are used only behind a multitap (ss.input.sport1.multitap, ss.input.sport2.multitap).\n";
+ }
+
+ return out;
+}
+
+static void ApplyInputStep(const Job::InputStep& st, bool pressed)
+{
+ for(int idx : st.buttons)
+  Input_MCP_SetButton(st.port, idx, INPUT_MCP_PRESS, pressed);
+}
+
+static std::string Tool_PressButtons(const JobPtr& job, const Value& args)
+{
+ Dbg();
+
+ const bool was_paused = IsPaused();
+
+ if(HasArg(args, "sequence"))
+ {
+  const Value* seq = args.Find("sequence");
+
+  if(!seq->IsArray() || !seq->Size())
+   throw ToolError("\"sequence\" must be a non-empty array of steps such as {\"buttons\": [\"a\"], \"frames\": 6}.");
+
+  if(HasArg(args, "buttons") || HasArg(args, "frames") || HasArg(args, "wait_frames"))
+   throw ToolError("Give either \"sequence\", or \"buttons\" with \"frames\" and \"wait_frames\", not both.");
+
+  for(size_t i = 0; i < seq->Size(); i++)
+  {
+   const Value& sv = (*seq)[i];
+
+   if(!sv.IsObject())
+    throw ToolError("Each step of \"sequence\" must be an object such as {\"buttons\": [\"a\"], \"frames\": 6}.");
+
+   Job::InputStep st;
+
+   st.port = HasArg(sv, "port") ? ArgPort(sv) : ArgPort(args);
+   st.buttons = ParseButtons(st.port, sv.Find("buttons"));
+   st.frames = ArgU32(sv, "frames", false, 6);
+
+   if(st.frames < 1 || st.frames > 36000)
+    throw ToolError("Each step's \"frames\" must be from 1 to 36000.");
+
+   job->input.push_back(st);
+  }
+ }
+ else
+ {
+  Job::InputStep st;
+
+  st.port = ArgPort(args);
+  st.buttons = ParseButtons(st.port, args.Find("buttons"));
+  st.frames = ArgU32(args, "frames", false, 6);
+
+  if(st.buttons.empty())
+   throw ToolError("Give \"buttons\", e.g. [\"start\"], or a \"sequence\".");
+
+  if(st.frames < 1 || st.frames > 36000)
+   throw ToolError("\"frames\" must be from 1 to 36000.");
+
+  job->input.push_back(st);
+
+  const uint32 wait = ArgU32(args, "wait_frames", false, 0);
+
+  if(wait > 36000)
+   throw ToolError("\"wait_frames\" must be from 0 to 36000.");
+
+  if(wait)
+  {
+   Job::InputStep ws;
+
+   ws.port = st.port;
+   ws.frames = wait;
+   job->input.push_back(ws);
+  }
+ }
+
+ uint64 total = 0;
+
+ for(auto const& st : job->input)
+  total += st.frames;
+
+ if(total > 36000)
+  throw ToolError("At most 36000 frames in all.");
+
+ job->pause_after = ArgBool(args, "pause_after", was_paused);
+ job->input_pos = 0;
+ job->input_end = FrameCounter + job->input[0].frames;
+ job->prefix = StrPrintf("Played %u input step(s), %llu frame(s).\n", (unsigned)job->input.size(), (unsigned long long)total);
+
+ ApplyInputStep(job->input[0], true);
+ ResumeThen(job, WAIT_INPUT);
+
+ return "";
+}
+
+static std::string Tool_HoldButtons(const JobPtr& job, const Value& args)
+{
+ Dbg();
+
+ const unsigned port = ArgPort(args);
+ const std::vector<int> buttons = ParseButtons(port, args.Find("buttons"));
+
+ if(buttons.empty())
+  throw ToolError("Give \"buttons\", e.g. [\"right\"].");
+
+ for(int idx : buttons)
+  Input_MCP_SetButton(port, idx, INPUT_MCP_HOLD, true);
+
+ return "Held until release_buttons.  Buttons held by MCP now:\n" + DescribeHeld() + (IsPaused() ? "The emulator is paused, so the game sees them once it runs.\n" : "");
+}
+
+static std::string Tool_ReleaseButtons(const JobPtr& job, const Value& args)
+{
+ Dbg();
+
+ if(!HasArg(args, "buttons"))
+ {
+  if(HasArg(args, "port"))
+  {
+   const unsigned port = ArgPort(args);
+   std::string pname, dname;
+   std::vector<std::pair<std::string, std::string>> buttons;
+   std::vector<std::string> held;
+
+   if(Input_MCP_PortInfo(port, &pname, &dname, &buttons, &held))
+    for(auto const& h : held)
+     Input_MCP_SetButton(port, Input_MCP_FindButton(port, h), INPUT_MCP_HOLD, false);
+  }
+  else
+   Input_MCP_ClearLayer(INPUT_MCP_HOLD);
+ }
+ else
+ {
+  const unsigned port = ArgPort(args);
+
+  for(int idx : ParseButtons(port, args.Find("buttons")))
+   Input_MCP_SetButton(port, idx, INPUT_MCP_HOLD, false);
+ }
+
+ const std::string held = DescribeHeld();
+
+ return "Released.  " + (held.empty() ? std::string("No buttons are held by MCP.\n") : "Still held:\n" + held);
+}
+
+//
 // Tool table.
 //
 struct ToolDef
@@ -1785,6 +2073,25 @@ static const ToolDef Tools[] =
    "Reset the system (like the reset button), or power-cycle it with hard=true.",
    "{\"type\":\"object\",\"properties\":{\"hard\":{\"type\":\"boolean\"}}}",
    Tool_Reset, 5000 },
+
+ { "list_inputs",
+   "List the controller ports, the controller on each and its button names (e.g. up, down, left, right, a, b, c, x, y, z, start, ls, rs on the Saturn pad), and buttons held by MCP.",
+   NOARGS, Tool_ListInputs, 5000 },
+
+ { "press_buttons",
+   "Press controller buttons for some frames (60 a second NTSC, 50 PAL), then release them, e.g. to advance text or move through menus.  Works without window focus and with no window.  Simple form: buttons, frames (default 6) and wait_frames (frames to keep running after the release, default 0).  Or a sequence of steps, each held for its frames; a step with no buttons just waits, e.g. [{\"buttons\":[\"down\"],\"frames\":6},{\"frames\":10},{\"buttons\":[\"a\"],\"frames\":6}].  Pressing the same button in two steps in a row is seen as one long press: put a step without buttons between them.  If the emulator is paused it runs for the sequence and pauses again afterwards (pause_after), reporting PC; a breakpoint hit during the sequence stops it early and releases its buttons.",
+   "{\"type\":\"object\",\"properties\":{\"buttons\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Button names, as list_inputs shows them.\"},\"frames\":{\"type\":\"integer\",\"description\":\"Frames to hold the buttons (default 6).\"},\"wait_frames\":{\"type\":\"integer\",\"description\":\"Frames to keep running after releasing (default 0).\"},\"sequence\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"buttons\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"frames\":{\"type\":\"integer\"},\"port\":{\"type\":\"integer\"}}},\"description\":\"Steps instead of buttons/frames/wait_frames.\"},\"port\":{\"type\":\"integer\",\"description\":\"Controller port, from 1 (default 1).\"},\"pause_after\":{\"type\":\"boolean\",\"description\":\"Pause when done.  Default: true if the emulator was paused, false if it was running.\"}}}",
+   Tool_PressButtons, 0 },
+
+ { "hold_buttons",
+   "Hold controller buttons down until release_buttons, e.g. to walk.  Doesn't change whether the emulator is paused or running.",
+   "{\"type\":\"object\",\"properties\":{\"buttons\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"port\":{\"type\":\"integer\",\"description\":\"Controller port, from 1 (default 1).\"}},\"required\":[\"buttons\"]}",
+   Tool_HoldButtons, 5000 },
+
+ { "release_buttons",
+   "Release buttons held with hold_buttons: the given buttons, all on a port, or (with no arguments) all.",
+   "{\"type\":\"object\",\"properties\":{\"buttons\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"port\":{\"type\":\"integer\"}}}",
+   Tool_ReleaseButtons, 5000 },
 };
 
 static const ToolDef* FindTool(const std::string& name)
@@ -1851,6 +2158,8 @@ void MCP_GT_FrameEnd(void)
  if(Pending.empty())
   return;
 
+ std::vector<JobPtr> still;
+
  for(auto& job : Pending)
  {
   if(job->wait == WAIT_FRAMES && FrameCounter >= job->target_frame)
@@ -1859,7 +2168,34 @@ void MCP_GT_FrameEnd(void)
    Debugger_GT_MCP_Pause();
    StartSteps(job, 2, true);
   }
+  else if(job->wait == WAIT_INPUT && FrameCounter >= job->input_end)
+  {
+   // The current step is over: release its buttons and start the next step, if any.  Changes made here are seen
+   // from the next emulated frame on (Input_Update() runs between this and the next frame).
+   ApplyInputStep(job->input[job->input_pos], false);
+
+   if(++job->input_pos < job->input.size())
+   {
+    ApplyInputStep(job->input[job->input_pos], true);
+    job->input_end = FrameCounter + job->input[job->input_pos].frames;
+   }
+   else if(job->pause_after)
+   {
+    LastStopReason = "press_buttons done";
+    Debugger_GT_MCP_Pause();
+    StartSteps(job, 2, true);
+   }
+   else
+   {
+    CompleteJob(job, job->prefix + "The game is running.");
+    continue;
+   }
+  }
+
+  still.push_back(job);
  }
+
+ Pending.swap(still);
 }
 
 bool MCP_GT_OnStop(uint32 PC, bool bpoint)
@@ -1957,9 +2293,6 @@ bool MCP_GT_OnStop(uint32 PC, bool bpoint)
     else
     {
      job->wait = job->then_wait;
-     job->prefix.clear();
-     if(job->wait == WAIT_FRAMES)
-      job->prefix = StrPrintf("Ran %llu frame(s).\n", (unsigned long long)(job->target_frame - FrameCounter));
      still.push_back(job);
     }
     continue;
@@ -1994,6 +2327,12 @@ bool MCP_GT_OnStop(uint32 PC, bool bpoint)
   {
    // Stopped (a breakpoint, or a pause from the overlay) before the frames ran out.
    job->prefix = StrPrintf("Stopped with %llu frame(s) still to run.\n", (unsigned long long)(job->target_frame - FrameCounter));
+  }
+  else if(job->wait == WAIT_INPUT)
+  {
+   // Stopped in the middle of an input sequence: let go of its buttons.
+   ApplyInputStep(job->input[job->input_pos], false);
+   job->prefix = StrPrintf("Stopped during input step %u of %u (its buttons were released).\n", (unsigned)job->input_pos + 1, (unsigned)job->input.size());
   }
 
   try
@@ -2066,7 +2405,7 @@ namespace
 static const char* const ServerInstructions =
  "Mednafen emulator debugger.  The emulator runs the game live; tools that inspect or change emulator state run between frames, or immediately when the CPU is paused.  "
  "Typical use: pause, then step/step_over/run_to, disassemble, get_registers, read_memory; add_breakpoint (pc/read/write) then resume and wait_for_break; "
- "run_frames then screenshot to see the game.  Addresses are hex strings such as \"0x06004000\".  "
+ "run_frames then screenshot to see the game; press_buttons (or hold_buttons/release_buttons) to play it, with button names from list_inputs.  Addresses are hex strings such as \"0x06004000\".  "
  "Saturn: two SH-2 CPUs (the debugger follows one; see set_active_cpu), text is usually Shift-JIS (read_memory format=text, search_memory text=...), "
  "high work RAM is at 0x06000000, low work RAM at 0x00200000, VDP2 VRAM at 0x05E00000.";
 
@@ -2138,6 +2477,35 @@ static Value CallTool(const std::string& name, const Value& args)
     count = (uint32)std::min<double>(v->AsNumber(), 36000);
 
   timeout = 10000 + count * 50;
+ }
+
+ if(name == "press_buttons")
+ {
+  // Frames the sequence takes; the game thread checks the arguments properly.
+  auto frames_of = [](const Value& o, double def) -> double
+  {
+   const Value* v = o.Find("frames");
+   return (v && v->IsNumber() && v->AsNumber() > 0) ? std::min<double>(v->AsNumber(), 36000) : def;
+  };
+  double total = 0;
+
+  if(const Value* seq = args.Find("sequence"))
+  {
+   if(seq->IsArray())
+    for(size_t i = 0; i < seq->Size(); i++)
+     if((*seq)[i].IsObject())
+      total += frames_of((*seq)[i], 6);
+  }
+  else
+  {
+   total = frames_of(args, 6);
+
+   if(const Value* w = args.Find("wait_frames"))
+    if(w->IsNumber() && w->AsNumber() > 0)
+     total += std::min<double>(w->AsNumber(), 36000);
+  }
+
+  timeout = 10000 + (unsigned)std::min<double>(total, 72000) * 50;
  }
 
  JobPtr job = std::make_shared<Job>();

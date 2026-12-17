@@ -27,6 +27,17 @@ The server works through Mednafen's own debugger, so it needs a build with the d
 | `mcp.enable` | `0` | Starts the server when Mednafen starts. |
 | `mcp.port` | `8765` | TCP port. The address is `http://127.0.0.1:<port>/mcp`. |
 
+### Without sound, or without a window
+
+- No sound: add `-sound 0`.
+- No window (headless): set the environment variable `SDL_VIDEODRIVER=dummy` and use the software video driver. In PowerShell:
+
+  ```
+  $env:SDL_VIDEODRIVER = "dummy"; mednafen -video.driver softfb -sound 0 -mcp.enable 1 "game.cue"
+  ```
+
+  Mednafen then opens no window, and the server and screenshots work as usual (tested 2026-12-16). Settings given on the command line are saved, so the next normal start keeps `-video.driver softfb` too: give `-video.driver default` to switch back. Headless, your keyboard and controllers do nothing, but the MCP input tools (`press_buttons`, `hold_buttons`) work. The GPU VDP1 renderer can't be used, since it needs an OpenGL context.
+
 ### Security
 
 - The server listens on 127.0.0.1 only, so other computers cannot reach it.
@@ -77,6 +88,24 @@ These are the debugger overlay's breakpoint lists: what the assistant sets shows
 | `screenshot` | The emulated picture as a PNG, without the overlay. `downscale` shrinks it by averaging. |
 | `save_state`, `load_state` | Slot 0 to 9 (the emulator's own slots) or a file path. |
 
+### Controller input
+
+| Tool | What it does |
+|---|---|
+| `list_inputs` | Controller ports, the controller on each, its button names, and buttons held by MCP. |
+| `press_buttons` | Presses buttons for some frames (default 6), then releases them, and can keep running for `wait_frames`. Or plays a `sequence` of steps, each with its buttons and frames; a step with no buttons just waits. |
+| `hold_buttons` | Holds buttons down until `release_buttons`. Doesn't change whether the emulator is running. |
+| `release_buttons` | Releases held buttons: some, all on a port, or all. |
+
+The Saturn pad's buttons are `up`, `down`, `left`, `right`, `a`, `b`, `c`, `x`, `y`, `z`, `start`, `ls` and `rs`. Ports are numbered from 1. Without multitaps, ports 1 and 2 are the console's two controller ports.
+
+- Injected buttons are added to your own controller and keyboard input in Mednafen's normal input path, so the game reads them like real presses. They work whether or not the Mednafen window has focus, and with no window.
+- A press starts on the next emulated frame and lasts the given number of frames. Pressing the same button in two steps in a row is seen as one long press: put a step without buttons between them, e.g. `[{"buttons":["a"],"frames":6},{"frames":10},{"buttons":["a"],"frames":6}]`.
+- If the emulator is paused, `press_buttons` runs it for the sequence and pauses again afterwards (`pause_after` changes this), so it can be used between stepping and breakpoints. Started while paused, the first step can be up to a frame shorter, since the pause can be mid-frame.
+- A breakpoint hit during a sequence stops it, releases its buttons and reports where it stopped. To find the code that reacts to a button, set a breakpoint and press the button.
+- `press_buttons` and `hold_buttons` keep separate sets of buttons, so the end of a press doesn't release a button that `hold_buttons` holds.
+- Only buttons are supported, not analog sticks, mice or light guns.
+
 ## Saturn notes
 
 - **Memory spaces.** The default space, `physical` (also `cpu`), is the SH-2 bus: BIOS at 0x00000000, backup RAM at 0x00180000, low work RAM at 0x00200000, sound RAM at 0x05A00000, VDP1 VRAM at 0x05C00000, VDP2 VRAM at 0x05E00000, VDP2 color RAM at 0x05F00000, high work RAM at 0x06000000, and cartridge memory. The top bits are ignored, so 0x26004000 reads the same as 0x06004000. Registers and unmapped areas read as 0; reading never has side effects. The other spaces (`workramh`, `vdp2vram`, and so on) start at offset 0; search results give CPU addresses as well.
@@ -96,7 +125,7 @@ These are the debugger overlay's breakpoint lists: what the assistant sets shows
 - On the Saturn, the PC the debugger reports is only kept up to date while the CPU runs its debug loop, which starts at a frame boundary. So `pause` runs two more instructions before it reports, and the PC it shows is current. The overlay's own pause (Alt+D, then S) does not do this, and can show an old PC on its first stop.
 - Leaving a stop (`resume`, `run_to`, `run_frames`) first steps until the CPU has moved off the stopped instruction, so a breakpoint there does not stop it again at once.
 
-Source: `src/drivers/mcp.cpp` (server and tools), `src/drivers/mcp_json.cpp` (JSON), hooks in `src/drivers/main.cpp` and `src/drivers/debugger.cpp`, the Saturn bus view in `src/ss/debug.inc`, and `VDP2::PeekCRAM()` in `src/ss/vdp2.cpp`.
+Source: `src/drivers/mcp.cpp` (server and tools), `src/drivers/mcp_json.cpp` (JSON), hooks in `src/drivers/main.cpp` and `src/drivers/debugger.cpp`, injected buttons in `src/drivers/input.cpp` (`Input_MCP_*`), the Saturn bus view in `src/ss/debug.inc`, and `VDP2::PeekCRAM()` in `src/ss/vdp2.cpp`.
 
 ## Testing
 
@@ -109,6 +138,7 @@ Tested on 2026-12-16 on Windows 11 (MSYS2 MINGW64, GCC 16.2.0) with Zen Nihon Pr
 - Screenshots match the game: 704x480 with the software renderer, 1408x960 with `ss.vdp1.renderer opengl` at scale 2.
 - Requests with a foreign `Host` or `Origin` get 403, GET gets 405, and malformed JSON gets a JSON-RPC parse error.
 - Closing the window while a `wait_for_break` was waiting: the request got "The game was closed." and Mednafen exited normally in under a second.
+- Controller input, headless and windowed: Start on the title screen opened the mode menu; a sequence of down, wait, down, wait moved the menu two places; `hold_buttons` and `release_buttons` updated the held list as asked (how a game reacts to a held button was not checked); `press_buttons` while running left the game running; a breakpoint hit during a 600-frame press stopped it and released the button; an unknown button name gets an error listing the pad's buttons.
 
 On Linux, the changed and new files compile with GCC 15.2 (WSL2, Ubuntu); the Linux build has not been linked or run with the server.
 
@@ -117,6 +147,5 @@ Not yet tried with Claude Code itself, only with curl.
 ## Possible next steps
 
 - Translation tools: a log of CD sector reads (which file and sector went to which address), VDP2 tile and VDP1 sprite dumps as images (for fonts), breakpoints that log instead of stopping.
-- Controller input, so the assistant can advance text boxes.
 - Hardware reference notes served as MCP resources.
 - A breakpoint on the slave SH-2 without switching the followed CPU.

@@ -72,6 +72,7 @@ An optional [Model Context Protocol](https://modelcontextprotocol.io/) server le
 - read registers of either SH-2, the SCU, CD block, VDP1 and VDP2
 - read, write and search memory, including Shift-JIS text
 - disassemble, take screenshots, and save and load states
+- press controller buttons, also with no window
 
 The server is off by default. It listens only on 127.0.0.1, so only programs on your computer can connect. To connect Claude Code:
 
