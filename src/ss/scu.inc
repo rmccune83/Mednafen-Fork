@@ -1116,6 +1116,12 @@ static INLINE void ABusRW_DB(uint32 A, uint16* DB, int32* time_thing, int32* dma
    {
     if(!SH32 || !(A & 0x80000)) // CD block seems to effectively ignore second read access in 32-bit reads somehow, tested to occur HIRQ and the FIFO at least...
      *DB = CDB_Read(offset);
+#ifdef WANT_DEBUGGER
+    // A CPU reading the CD data register (DMA reads are noted when the DMA starts).  The fetch PC is ahead of
+    // the executing instruction by a few instructions.
+    if(MDFN_UNLIKELY(SS_DBGEV_Mask & DBGEV_CD) && !offset && !dma_time_thing && !sh2_dma_time_thing)
+     CDB_DBG_NoteReader("%s SH-2 (fetch PC 0x%08X; the copy loop is just before it)", SS_DBGEV_BusCPU ? "slave" : "master", CPU[SS_DBGEV_BusCPU].GetRegister(SH7095::GSREG_RPC, NULL, 0));
+#endif
    }
    return;
   }
@@ -1342,6 +1348,19 @@ static bool StartDMATransfer(DMALevelS* d, const uint32 ra, const uint32 wa, con
  wb = AddressToBus(wa);
 
  SS_DBGTI(SS_DBG_SCU, "[SCU] Starting DMA level %d transfer; ra=0x%08x wa=0x%08x bc=0x%08x - read_inc=%d write_inc=0x%01x - indirect=%d %d", (int)(d - DMALevel), ra, wa, bc, d->ReadAdd, d->WriteAdd, d->Indirect, d->SF);
+
+#ifdef WANT_DEBUGGER
+ if(MDFN_UNLIKELY(SS_DBGEV_Mask & (DBGEV_DMA | DBGEV_CD)))
+ {
+  static const char* const sf_names[8] = { "V-blank in", "V-blank out", "H-blank in", "timer 0", "timer 1", "sound request", "sprite draw end", "register write" };
+  const bool from_cd = SS_DBGEV_IsCDData(ra);
+
+  SS_DBGEV_Log(DBGEV_DMA, "SCU DMA level %d%s: 0x%07X -> 0x%07X, 0x%X bytes, read %s, write add %u, start: %s%s", (int)(d - DMALevel), d->Indirect ? " (indirect table entry)" : "", ra, wa, bc, d->ReadAdd ? "increments" : "fixed", d->WriteAdd ? (1U << d->WriteAdd) : 0, sf_names[d->SF & 7], from_cd ? " (source: CD data register)" : "");
+
+  if(from_cd)
+   CDB_DBG_NoteReader("SCU DMA level %d to 0x%07X", (int)(d - DMALevel), wa);
+ }
+#endif
 
  if(MDFN_UNLIKELY(rb == -1))
  {

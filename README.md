@@ -73,6 +73,8 @@ An optional [Model Context Protocol](https://modelcontextprotocol.io/) server le
 - read, write and search memory, including Shift-JIS text
 - disassemble, take screenshots, and save and load states
 - press controller buttons, also with no window
+- log CD reads (which disc file and offset each transfer carried, and what read it), DMA transfers, and every access to a memory range
+- dump memory to files and load files into memory
 
 The server is off by default. It listens only on 127.0.0.1, so only programs on your computer can connect. To connect Claude Code:
 
