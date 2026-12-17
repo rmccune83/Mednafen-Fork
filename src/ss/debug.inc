@@ -106,8 +106,233 @@ enum
  ASPACE_VDP1VRAM,
  ASPACE_VDP1FB0,
  ASPACE_VDP1FB1,
- ASPACE_VDP2VRAM
+ ASPACE_VDP2VRAM,
+ ASPACE_VDP2CRAM,
+ ASPACE_VDP2REGS
 };
+
+static MDFN_COLD void CheatMemWrite(uint32 A, uint8 V);
+
+//
+// The SH-2 external bus as the debugger sees it: memory reads without side effects (the fast map covers BIOS,
+// work RAM, sound RAM, VDP1 and VDP2 VRAM and cartridge memory), plus backup RAM and VDP2 color RAM.
+// Registers and unmapped areas read as 0.  The top 5 bits (cache area select) are ignored.
+//
+static MDFN_COLD uint8 DBG_PhysPeek8(uint32 A)
+{
+ A &= 0x07FFFFFF;
+
+ if(A >= 0x00180000 && A < 0x00200000)
+  return (A & 1) ? BackupRAM[(A >> 1) & 0x7FFF] : 0xFF;
+
+ if(A >= 0x05F00000 && A < 0x05F80000)
+  return VDP2::PeekCRAM(A);
+
+ return ne16_rbo_be<uint8>(SH7095_FastMap[A >> SH7095_EXT_MAP_GRAN_BITS], A);
+}
+
+static MDFN_COLD void DBG_PhysPoke8(uint32 A, uint8 V)
+{
+ A &= 0x07FFFFFF;
+
+ if(A >= 0x00180000 && A < 0x00200000)
+ {
+  if(A & 1)
+  {
+   BackupRAM[(A >> 1) & 0x7FFF] = V;
+   BackupRAM_Dirty = true;
+  }
+ }
+ else if(A >= 0x05A00000 && A < 0x05B00000)
+  SOUND_PokeRAM(A & 0x7FFFF, V);
+ else if(A >= 0x05C00000 && A < 0x05C80000)
+  VDP1::PokeVRAM(A & 0x7FFFF, V);
+ else if(A >= 0x05E00000 && A < 0x05F00000)
+  VDP2::PokeVRAM(A & 0x7FFFF, V);	// Also updates the VDP2 renderer's copy.
+ else
+  CheatMemWrite(A, V);	// RAM and cartridge RAM (keeps the CPU caches coherent); ignores ROM and unmapped areas.
+}
+
+//
+// Event log (DebuggerInfoStruct::SetEventLog): CD block events (cdb.cpp) and DMA transfers (scu.inc, and the
+// SH-2 DMA below).  Formatting only happens for the categories a tool has asked for.
+//
+unsigned SS_DBGEV_Mask = 0;
+unsigned SS_DBGEV_BusCPU = 0;
+static void (*DBG_EvFunc)(unsigned category, const char* text) = nullptr;
+
+void SS_DBGEV_Log(unsigned category, const char* format, ...)
+{
+ if(!(SS_DBGEV_Mask & category) || !DBG_EvFunc)
+  return;
+
+ char buf[1024];
+ va_list ap;
+
+ va_start(ap, format);
+ trio_vsnprintf(buf, sizeof(buf), format, ap);
+ va_end(ap);
+
+ DBG_EvFunc(category, buf);
+}
+
+static MDFN_COLD void DBG_SetEventLog(void (*func)(unsigned category, const char* text), unsigned categories)
+{
+ // Lines held back for merging go to the old function first.
+ if(DBG_EvFunc)
+  CDB_DBG_FlushEvents();
+
+ DBG_EvFunc = func;
+ SS_DBGEV_Mask = func ? (categories & (DBGEV_CD | DBGEV_DMA)) : 0;
+}
+
+//
+// SH-2 DMA: a channel starts when a CHCR or DMAOR write makes it runnable (DE=1, TE=0, DME=1, NMIF=0, AE=0).
+//
+static bool DBG_SH2DMA_Was[2][2];
+
+static bool DBG_SH2DMA_RunCond(SH7095* cpu, unsigned ch)
+{
+ return ((cpu->GetRegister(SH7095::GSREG_DMAOR, NULL, 0) & 0x07) == 0x01) && ((cpu->GetRegister(ch ? SH7095::GSREG_DMA1_CHCR : SH7095::GSREG_DMA0_CHCR, NULL, 0) & 0x03) == 0x01);
+}
+
+static INLINE void DBG_SH2DMA_Before(SH7095* cpu)
+{
+ if(MDFN_LIKELY(!(SS_DBGEV_Mask & (DBGEV_DMA | DBGEV_CD))))
+  return;
+
+ const unsigned w = (cpu == &CPU[1]);
+
+ for(unsigned ch = 0; ch < 2; ch++)
+  DBG_SH2DMA_Was[w][ch] = DBG_SH2DMA_RunCond(cpu, ch);
+}
+
+static MDFN_COLD void DBG_SH2DMA_Log(SH7095* cpu, unsigned ch)
+{
+ static const char* const mode_names[4] = { "fixed", "increments", "decrements", "(illegal mode)" };
+ static const unsigned unit_sizes[4] = { 1, 2, 4, 16 };
+ const unsigned w = (cpu == &CPU[1]);
+ const uint32 sar = cpu->GetRegister(ch ? SH7095::GSREG_DMA1_SAR : SH7095::GSREG_DMA0_SAR, NULL, 0);
+ const uint32 dar = cpu->GetRegister(ch ? SH7095::GSREG_DMA1_DAR : SH7095::GSREG_DMA0_DAR, NULL, 0);
+ const uint32 tcr = cpu->GetRegister(ch ? SH7095::GSREG_DMA1_TCR : SH7095::GSREG_DMA0_TCR, NULL, 0);
+ const uint32 chcr = cpu->GetRegister(ch ? SH7095::GSREG_DMA1_CHCR : SH7095::GSREG_DMA0_CHCR, NULL, 0);
+ const unsigned unit = unit_sizes[(chcr >> 10) & 3];
+ const uint32 count = tcr ? tcr : 0x1000000;
+ const bool from_cd = SS_DBGEV_IsCDData(sar);
+
+ SS_DBGEV_Log(DBGEV_DMA, "SH-2 %s DMA channel %u: 0x%08X -> 0x%08X, 0x%X units of %u bytes (0x%X bytes), source %s, destination %s%s", w ? "slave" : "master", ch, sar, dar, count, unit, count * unit, mode_names[(chcr >> 12) & 3], mode_names[(chcr >> 14) & 3], from_cd ? " (source: CD data register)" : "");
+
+ if(from_cd)
+  CDB_DBG_NoteReader("%s SH-2 DMA channel %u to 0x%08X", w ? "slave" : "master", ch, dar);
+}
+
+static INLINE void DBG_SH2DMA_After(SH7095* cpu)
+{
+ if(MDFN_LIKELY(!(SS_DBGEV_Mask & (DBGEV_DMA | DBGEV_CD))))
+  return;
+
+ const unsigned w = (cpu == &CPU[1]);
+
+ for(unsigned ch = 0; ch < 2; ch++)
+  if(!DBG_SH2DMA_Was[w][ch] && DBG_SH2DMA_RunCond(cpu, ch))
+   DBG_SH2DMA_Log(cpu, ch);
+}
+
+//
+// Access log (DebuggerInfoStruct::SetAccessLog): reports reads and writes by instructions of either SH-2 that touch
+// the ranges, without stopping.  It uses the same prediction of an instruction's accesses as the read/write
+// breakpoints, made before the instruction executes; a write's value is read once the CPU has moved on.
+//
+static void (*DBG_AccessFunc)(unsigned cpu, uint32 pc, bool write, uint32 addr, unsigned size, uint32 value) = nullptr;
+static std::vector<DebugAccessRange> DBG_AccessRanges;
+
+static struct
+{
+ bool have_sig;
+ uint64 sig;	// PC and fetch PC: unchanged while the CPU is stalled on an instruction.
+
+ struct
+ {
+  uint32 pc;
+  uint32 addr;
+  unsigned size;
+ } pend[2];	// Writes of the previous instruction.
+ unsigned npend;
+} DBG_AL[2];
+
+static unsigned DBG_AL_CPU;
+static uint32 DBG_AL_PC;
+
+static uint32 DBG_AL_Peek(uint32 addr, unsigned size)
+{
+ uint32 v = 0;
+
+ for(unsigned i = 0; i < size && i < 4; i++)
+  v = (v << 8) | DBG_PhysPeek8(addr + i);
+
+ return v;
+}
+
+static void DBG_AL_Read(unsigned len, uint32 addr)
+{
+ for(auto const& r : DBG_AccessRanges)
+ {
+  if(r.read && addr <= r.end && (addr + len - 1) >= r.start)
+  {
+   DBG_AccessFunc(DBG_AL_CPU, DBG_AL_PC, false, addr, len, DBG_AL_Peek(addr, len));
+   return;
+  }
+ }
+}
+
+static void DBG_AL_Write(unsigned len, uint32 addr)
+{
+ auto& al = DBG_AL[DBG_AL_CPU];
+
+ for(auto const& r : DBG_AccessRanges)
+ {
+  if(r.write && addr <= r.end && (addr + len - 1) >= r.start)
+  {
+   if(al.npend < 2)
+    al.pend[al.npend++] = { DBG_AL_PC, addr, len };
+   return;
+  }
+ }
+}
+
+template<unsigned which>
+static MDFN_COLD void DBG_AccessHook(const uint32 PC)
+{
+ auto& al = DBG_AL[which];
+ const uint64 sig = PC | ((uint64)CPU[which].GetRegister(SH7095::GSREG_RPC, NULL, 0) << 32);
+
+ if(al.have_sig && sig == al.sig)
+  return;	// Same instruction as at the last call (the CPU is stalled): already checked.
+
+ al.have_sig = true;
+ al.sig = sig;
+
+ // The previous instruction has executed, so its writes have happened.
+ for(unsigned i = 0; i < al.npend; i++)
+  DBG_AccessFunc(which, al.pend[i].pc, true, al.pend[i].addr, al.pend[i].size, DBG_AL_Peek(al.pend[i].addr, al.pend[i].size));
+ al.npend = 0;
+
+ DBG_AL_CPU = which;
+ DBG_AL_PC = PC;
+ CPU[which].CheckRWBreakpoints(DBG_AL_Read, DBG_AL_Write);
+}
+
+static MDFN_COLD void DBG_SetAccessLog(void (*func)(unsigned cpu, uint32 pc, bool write, uint32 addr, unsigned size, uint32 value), const std::vector<DebugAccessRange>& ranges)
+{
+ DBG_AccessRanges = ranges;
+ DBG_AccessFunc = ranges.empty() ? nullptr : func;
+
+ for(auto& al : DBG_AL)
+ {
+  al.have_sig = false;
+  al.npend = 0;
+ }
+}
 
 template<unsigned id>
 static MDFN_COLD void GetAddressSpaceBytes(const char *name, uint32 Address, uint32 Length, uint8 *Buffer)
@@ -120,9 +345,15 @@ static MDFN_COLD void GetAddressSpaceBytes(const char *name, uint32 Address, uin
 	break;
 
    case ASPACE_PHYSICAL:
-	//TODO:
-	//Address &= 0x07FFFFFF;
-	//*Buffer = SH7095_BusPeek<uint8>(Address);
+	*Buffer = DBG_PhysPeek8(Address);
+	break;
+
+   case ASPACE_VDP2CRAM:
+	*Buffer = VDP2::PeekCRAM(Address & 0xFFF);
+	break;
+
+   case ASPACE_VDP2REGS:
+	*Buffer = VDP2::PeekReg(Address & 0x1FF);
 	break;
 
    case ASPACE_BACKUP:
@@ -224,9 +455,12 @@ static MDFN_COLD void PutAddressSpaceBytes(const char *name, uint32 Address, uin
 	break;
 
    case ASPACE_PHYSICAL:
-	// TODO:
-	//Address &= 0x07FFFFFF;
-	//*Buffer = SH7095_BusPoke<uint8>(Address, *Buffer);
+	DBG_PhysPoke8(Address, *Buffer);
+	break;
+
+   case ASPACE_VDP2CRAM:
+   case ASPACE_VDP2REGS:
+	// Read-only for now.
 	break;
 
    case ASPACE_BACKUP:
@@ -456,6 +690,9 @@ static MDFN_COLD void DBG_CPUHandler(void)
 {
  const uint32 PC = CPU[which].GetRegister(SH7095::GSREG_PC_ID, NULL, 0);
 
+ if(MDFN_UNLIKELY(DBG_AccessFunc != nullptr))
+  DBG_AccessHook<which>(PC);	// Both CPUs, unlike breakpoints.
+
  if(which != DBG.ActiveCPU)
  {
   DBG.CurPC[which] = PC;
@@ -517,7 +754,7 @@ static MDFN_COLD void DBG_CPUHandler(void)
 
 static MDFN_COLD bool DBG_NeedCPUHooks(void)
 {
- return DBG.BTEnabled || DBG.CPUHook || DBG.BreakPointsPC.size() || DBG.BreakPointsRead.size() || DBG.BreakPointsWrite.size();
+ return DBG.BTEnabled || DBG.CPUHook || DBG.BreakPointsPC.size() || DBG.BreakPointsRead.size() || DBG.BreakPointsWrite.size() || DBG_AccessFunc;
 }
 
 // TODO: Standard peek functions
@@ -988,7 +1225,7 @@ static MDFN_COLD void DBG_Init(void)
  //
  //
  //
- ASpace_Add(GetAddressSpaceBytes<ASPACE_PHYSICAL>, PutAddressSpaceBytes<ASPACE_PHYSICAL>, "physical", "SH-2 External Bus (TODO)", 27);
+ ASpace_Add(GetAddressSpaceBytes<ASPACE_PHYSICAL>, PutAddressSpaceBytes<ASPACE_PHYSICAL>, "physical", "SH-2 External Bus (memory only; registers read as 0)", 27);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_WORKRAML>, PutAddressSpaceBytes<ASPACE_WORKRAML>, "workraml", "Low Work RAM", 20);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_WORKRAMH>, PutAddressSpaceBytes<ASPACE_WORKRAMH>, "workramh", "High Work RAM", 20);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_SCSPRAM>, PutAddressSpaceBytes<ASPACE_SCSPRAM>, "scspram", "SCSP RAM", 19);
@@ -1004,6 +1241,8 @@ static MDFN_COLD void DBG_Init(void)
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP1FB0>, PutAddressSpaceBytes<ASPACE_VDP1FB0>, "vdp1fb0",  "VDP1 FB0 RAM(raw, no 8bpp/rot addr bit swizzling)", 18);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP1FB1>, PutAddressSpaceBytes<ASPACE_VDP1FB1>, "vdp1fb1",  "VDP1 FB1 RAM(raw, no 8bpp/rot addr bit swizzling)", 18);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2VRAM>, PutAddressSpaceBytes<ASPACE_VDP2VRAM>, "vdp2vram", "VDP2 VRAM", 19);
+ ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2CRAM>, PutAddressSpaceBytes<ASPACE_VDP2CRAM>, "vdp2cram", "VDP2 Color RAM (as the CPU reads it; read-only here)", 12);
+ ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2REGS>, PutAddressSpaceBytes<ASPACE_VDP2REGS>, "vdp2regs", "VDP2 Registers (the last values written; read-only here)", 9);
 }
 
 static MDFN_COLD void DBG_Kill(void)
@@ -1011,6 +1250,9 @@ static MDFN_COLD void DBG_Kill(void)
  DBG.BreakPointsPC.clear();
  DBG.BreakPointsRead.clear();
  DBG.BreakPointsWrite.clear();
+
+ DBG_SetEventLog(nullptr, 0);
+ DBG_SetAccessLog(nullptr, {});
 }
 
 static DebuggerInfoStruct DBGInfo
@@ -1045,8 +1287,11 @@ static DebuggerInfoStruct DBGInfo
  NULL,
  NULL,
 
- NULL,
- NULL,
+ NULL,	// AddressSpaces
+ NULL,	// RegGroups
+
+ DBG_SetEventLog,
+ DBG_SetAccessLog,
 };
 #else
 static INLINE void DBG_SetEffTS(const sscpu_timestamp_t eff_ts) { }

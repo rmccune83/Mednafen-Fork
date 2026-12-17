@@ -149,6 +149,8 @@ uint32 GetRegister(const unsigned id, char* const special, const uint32 special_
 void SetRegister(const unsigned id, const uint32 value) MDFN_COLD;
 uint8 PeekVRAM(uint32 addr) MDFN_COLD;
 void PokeVRAM(uint32 addr, const uint8 val) MDFN_COLD;
+uint8 PeekCRAM(uint32 addr) MDFN_COLD;
+uint8 PeekReg(uint32 addr) MDFN_COLD;
 void MakeDump(const std::string& path) MDFN_COLD;
 
 INLINE uint32 PeekLine(void) { MDFN_HIDE extern int32 VCounter; return VCounter; }

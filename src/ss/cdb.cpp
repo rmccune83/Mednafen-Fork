@@ -1327,6 +1327,332 @@ static INLINE void DT_DevBuildAssertSanity(void)
 #endif
 }
 
+#ifdef WANT_DEBUGGER
+//
+// Debugger event log (DBGEV_CD): CD block commands, and for each transfer to the host, which disc sectors it
+// carried (with the ISO9660 file they belong to) and what read them.  Nothing here changes emulation.
+//
+static struct
+{
+ bool active = false;
+ std::vector<std::pair<uint32, uint32>> runs;	// FAD ranges, in transfer order.
+ uint32 words = 0;	// 16-bit words read by the host.
+ std::string reader;
+} DBGX;
+
+struct DBGFileEntry
+{
+ uint32 lba;
+ uint32 size;
+ bool dir;
+ std::string path;
+};
+
+static std::vector<DBGFileEntry> DBGFiles;
+static bool DBGFilesBuilt = false;
+
+// Reads the disc's ISO9660 directory tree, for naming the files sectors belong to.
+static void DBGFS_Build(void)
+{
+ DBGFilesBuilt = true;
+ DBGFiles.clear();
+
+ if(!Cur_CDIF)
+  return;
+
+ uint8 pvd[2048];
+
+ if(Cur_CDIF->ReadSectors(pvd, 16, 1) == 0 || pvd[0] != 0x01 || memcmp(pvd + 1, "CD001", 5))
+  return;
+
+ struct PendingDir { uint32 lba; uint32 size; std::string path; unsigned depth; };
+ std::vector<PendingDir> todo;
+
+ todo.push_back({ MDFN_de32lsb(pvd + 156 + 2), MDFN_de32lsb(pvd + 156 + 10), "", 0 });
+ DBGFiles.push_back({ todo[0].lba, todo[0].size, true, "/" });
+
+ for(size_t ti = 0; ti < todo.size() && ti < 4096 && DBGFiles.size() < 65536; ti++)
+ {
+  const PendingDir pd = todo[ti];
+  const uint32 nsec = std::min<uint32>((pd.size + 2047) / 2048, 64);
+  std::vector<uint8> buf(nsec * 2048);
+
+  if(!nsec || Cur_CDIF->ReadSectors(&buf[0], pd.lba, nsec) == 0)
+   continue;
+
+  for(uint32 pos = 0; pos < buf.size();)
+  {
+   const uint8* r = &buf[pos];
+   const unsigned rlen = r[0];
+
+   if(!rlen)
+   {
+    pos = (pos / 2048 + 1) * 2048;	// Records don't cross sector boundaries; the rest of this sector is padding.
+    continue;
+   }
+
+   if(rlen < 34 || pos + rlen > buf.size())
+    break;
+
+   const unsigned nlen = r[32];
+   const uint32 lba = MDFN_de32lsb(r + 2);
+   const uint32 size = MDFN_de32lsb(r + 10);
+   const bool dir = r[25] & 0x02;
+
+   pos += rlen;
+
+   if(nlen == 1 && (r[33] == 0 || r[33] == 1))	// "." and ".."
+    continue;
+
+   std::string name((const char*)r + 33, std::min<unsigned>(nlen, rlen - 33));
+
+   if(name.size() > 2 && name.compare(name.size() - 2, 2, ";1") == 0)
+    name.resize(name.size() - 2);
+
+   const std::string path = pd.path + "/" + name;
+
+   DBGFiles.push_back({ lba, size, dir, dir ? path + "/" : path });
+
+   if(dir && pd.depth < 16)
+    todo.push_back({ lba, size, path, pd.depth + 1 });
+  }
+ }
+}
+
+// "/DIR/FILE.BIN+0x1800" for the sector at a FAD, or "" if it isn't in a file.
+static std::string DBGFS_Describe(uint32 fad, bool end)
+{
+ if(!DBGFilesBuilt)
+  DBGFS_Build();
+
+ const uint32 lba = fad - 150;
+
+ for(auto const& f : DBGFiles)
+ {
+  const uint32 nsec = std::max<uint32>(1, (f.size + 2047) / 2048);
+
+  if(lba >= f.lba && lba < f.lba + nsec)
+  {
+   char tmp[32];
+   const uint32 offs = (lba - f.lba) * 2048 + (end ? 2047 : 0);
+
+   trio_snprintf(tmp, sizeof(tmp), "+0x%X", std::min<uint32>(offs, f.size ? f.size - 1 : 0));
+
+   return f.path + (f.dir ? " (directory)" : tmp);
+  }
+ }
+
+ return "";
+}
+
+// Consecutive transfers that continue each other, by the same reader, are merged into one line (games often read
+// a file one sector per transfer).  The merged line is written when something else is logged, or on request.
+static struct
+{
+ bool pending = false;
+ std::vector<std::pair<uint32, uint32>> runs;
+ uint32 words = 0;
+ uint32 transfers = 0;
+ std::string reader;
+} DBGM;
+
+static void DBGM_Emit(void)
+{
+ if(!DBGM.pending)
+  return;
+
+ DBGM.pending = false;
+
+ if(!(SS_DBGEV_Mask & DBGEV_CD) || DBGM.runs.empty())
+  return;
+
+ std::string s = "transfer to host:";
+ uint32 nsec = 0;
+
+ for(auto const& run : DBGM.runs)
+ {
+  char tmp[64];
+  const std::string d0 = DBGFS_Describe(run.first, false);
+  const std::string d1 = DBGFS_Describe(run.second, true);
+
+  nsec += run.second - run.first + 1;
+
+  if(run.first == run.second)
+   trio_snprintf(tmp, sizeof(tmp), " FAD 0x%06X", run.first);
+  else
+   trio_snprintf(tmp, sizeof(tmp), " FAD 0x%06X-0x%06X", run.first, run.second);
+
+  s += tmp;
+
+  if(!d0.empty())
+  {
+   s += " = " + d0;
+
+   if(run.first != run.second)
+   {
+    // "+0x0-0x7FF" when both ends are in the same file, else the full name of the end.
+    const size_t p0 = d0.rfind('+'), p1 = d1.rfind('+');
+
+    if(p0 != std::string::npos && p1 != std::string::npos && !d0.compare(0, p0, d1, 0, p1))
+     s += "-" + d1.substr(p1 + 1);
+    else if(!d1.empty() && d1 != d0)
+     s += " .. " + d1;
+   }
+  }
+  s += ";";
+ }
+
+ char tmp[128];
+
+ if(DBGM.transfers > 1)
+  trio_snprintf(tmp, sizeof(tmp), " %u sector(s) in %u transfers, 0x%X bytes read", nsec, DBGM.transfers, DBGM.words * 2);
+ else
+  trio_snprintf(tmp, sizeof(tmp), " %u sector(s), 0x%X bytes read", nsec, DBGM.words * 2);
+
+ s += tmp;
+ s += DBGM.reader.empty() ? std::string(" (reader not seen)") : " by " + DBGM.reader;
+
+ SS_DBGEV_Log(DBGEV_CD, "%s", s.c_str());
+
+ DBGM.runs.clear();
+}
+
+void CDB_DBG_FlushEvents(void)
+{
+ DBGM_Emit();
+}
+
+// At the end of a transfer.
+static void DBGX_Flush(void)
+{
+ if(!DBGX.active)
+  return;
+
+ DBGX.active = false;
+
+ if(!(SS_DBGEV_Mask & DBGEV_CD) || DBGX.runs.empty())
+  return;
+
+ const bool continues = DBGM.pending && !DBGM.runs.empty() && DBGM.reader == DBGX.reader && DBGM.runs.back().second + 1 == DBGX.runs.front().first;
+
+ if(!continues)
+ {
+  DBGM_Emit();
+  DBGM.runs.clear();
+  DBGM.words = 0;
+  DBGM.transfers = 0;
+  DBGM.reader = DBGX.reader;
+  DBGM.pending = true;
+ }
+
+ for(auto const& run : DBGX.runs)
+ {
+  if(!DBGM.runs.empty() && DBGM.runs.back().second + 1 == run.first)
+   DBGM.runs.back().second = run.second;
+  else if(DBGM.runs.size() < 64)
+   DBGM.runs.push_back(run);
+ }
+
+ DBGM.words += DBGX.words;
+ DBGM.transfers++;
+
+ DBGX.runs.clear();
+}
+
+// Called for each sector as it enters the transfer; 'first' at the start of a transfer.
+static void DBGX_AddFAD(uint32 fad, bool first)
+{
+ if(first)
+ {
+  DBGX_Flush();
+  DBGX.active = true;
+  DBGX.words = 0;
+  DBGX.reader.clear();
+  DBGX.runs.clear();
+ }
+
+ if(!DBGX.active)
+  return;
+
+ if(!DBGX.runs.empty() && DBGX.runs.back().second + 1 == fad)
+  DBGX.runs.back().second = fad;
+ else if(DBGX.runs.size() < 64)
+  DBGX.runs.push_back({ fad, fad });
+}
+
+void CDB_DBG_NoteReader(const char* format, ...)
+{
+ if(!DBGX.active || !DBGX.reader.empty())
+  return;
+
+ char buf[256];
+ va_list ap;
+
+ va_start(ap, format);
+ trio_vsnprintf(buf, sizeof(buf), format, ap);
+ va_end(ap);
+
+ DBGX.reader = buf;
+}
+
+static void DBGX_Command(const uint16* CD)
+{
+ const uint8 cmd = CD[0] >> 8;
+
+ switch(cmd)
+ {
+  case COMMAND_END_DATAXFER:
+	DBGX_Flush();
+	return;
+
+  // Commands that change what is read.  Status polls and setup are left out, and so are Get/Delete Sector Data,
+  // which the transfer lines cover.
+  case COMMAND_INIT:
+  case COMMAND_PLAY:
+  case COMMAND_SEEK:
+  case COMMAND_PUT_SECDATA:
+  case COMMAND_COPY_SECDATA:
+  case COMMAND_MOVE_SECDATA:
+  case COMMAND_CHANGE_DIR:
+  case COMMAND_READ_DIR:
+  case COMMAND_READ_FILE:
+  case COMMAND_ABORT_FILE:
+	{
+	 char cdet[160];
+
+	 DBGM_Emit();	// Keep the order of events.
+
+	 GetCommandDetails(CD, cdet, sizeof(cdet));
+
+	 // Some descriptions end with a newline.
+	 for(char* p = cdet; *p; p++)
+	  if(*p == '\n')
+	   *p = 0;
+
+	 if(cmd == COMMAND_PLAY)
+	 {
+	  // Play start and end are FADs when bit 23 is set.
+	  const uint32 start = ((CD[0] & 0xFF) << 16) | CD[1];
+
+	  if((start & 0x800000) && start != 0xFFFFFF)
+	  {
+	   const std::string d = DBGFS_Describe(start & 0x7FFFFF, false);
+
+	   if(!d.empty())
+	    SS_DBGEV_Log(DBGEV_CD, "command: %s (start FAD 0x%06X = %s)", cdet, start & 0x7FFFFF, d.c_str());
+	   else
+	    SS_DBGEV_Log(DBGEV_CD, "command: %s", cdet);
+	   return;
+	  }
+	 }
+
+	 SS_DBGEV_Log(DBGEV_CD, "command: %s", cdet);
+	}
+	break;
+ }
+}
+#endif
+
 //
 // Sector size can change in the middle of the transfer, and takes effect around sector buffer boundaries
 //
@@ -1383,6 +1709,10 @@ static void DT_SetIBOffsCount(const uint8* sd)
  {
   const uint32 fad = AMSF_to_ABA(BCD_to_U8(sd[12 + 0]), BCD_to_U8(sd[12 + 1]), BCD_to_U8(sd[12 + 2]));
   SS_DBG(SS_DBG_CDB, "[CDB] DT FAD: %08x --- %d %d\n", fad, DT.InBufOffs, DT.InBufCounter);
+#ifdef WANT_DEBUGGER
+  if(MDFN_UNLIKELY(SS_DBGEV_Mask & DBGEV_CD))
+   DBGX_AddFAD(fad, DT.CurBufIndex == 0);
+#endif
  }
 }
 
@@ -1435,6 +1765,11 @@ void CDB_SetClockRatio(uint32 ratio)
 
 static void SWReset(void)
 {
+#ifdef WANT_DEBUGGER
+ DBGX.active = false;
+ DBGM_Emit();
+ DBGX.runs.clear();
+#endif
  GetSecLen = SECLEN_2048;
  PutSecLen = SECLEN_2048;
 
@@ -1514,6 +1849,10 @@ void CDB_Kill(void)
 
 void CDB_SetDisc(bool tray_open, CDInterface* cdif)
 {
+#ifdef WANT_DEBUGGER
+ DBGFilesBuilt = false;	// Read the new disc's file system when it is next needed.
+ DBGFiles.clear();
+#endif
  TrayOpen = tray_open;
  Cur_CDIF = tray_open ? NULL : cdif;
 
@@ -2585,6 +2924,10 @@ sscpu_timestamp_t CDB_Update(sscpu_timestamp_t timestamp)
      CTR.CD[i] = CData[i];
 
     CTR.Command = CTR.CD[0] >> 8;
+#ifdef WANT_DEBUGGER
+    if(MDFN_UNLIKELY(SS_DBGEV_Mask & DBGEV_CD))
+     DBGX_Command(CTR.CD);
+#endif
     if(MDFN_UNLIKELY(ss_dbg_mask & SS_DBG_CDB))
     {
      char cdet[128];
@@ -4117,6 +4460,9 @@ uint16 CDB_Read(uint32 offset)
 	 ret = DT.FIFO[DT.FIFO_RP];
 	 DT.FIFO_RP = (DT.FIFO_RP + 1) % (sizeof(DT.FIFO) / sizeof(DT.FIFO[0]));
 	 DT.FIFO_In -= (bool)DT.FIFO_In;
+#ifdef WANT_DEBUGGER
+	 DBGX.words += DBGX.active;
+#endif
 	 //
 	 DT_DevBuildAssertSanity();
 	}

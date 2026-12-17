@@ -115,6 +115,24 @@ namespace MDFN_IEN_SS
 
  typedef int32 sscpu_timestamp_t;
 
+#ifdef WANT_DEBUGGER
+ //
+ // Debugger event log (debug.inc), for DebuggerInfoStruct::SetEventLog.  Nothing is logged unless a tool asks for it.
+ //
+ MDFN_HIDE extern unsigned SS_DBGEV_Mask;	// DBGEV_* categories being logged.
+ void SS_DBGEV_Log(unsigned category, const char* format, ...) MDFN_FORMATSTR(gnu_printf, 2, 3);
+
+ // Which SH-2 (0 master, 1 slave) made the latest external bus read; kept only while CD events are logged.
+ MDFN_HIDE extern unsigned SS_DBGEV_BusCPU;
+
+ // The CD block's data transfer register (normally read at 0x25818000).
+ static INLINE bool SS_DBGEV_IsCDData(uint32 A)
+ {
+  A &= 0x07FFFFFF;
+  return A >= 0x05800000 && A <= 0x058FFFFF && (A & 0x7FFF) < 0x1000 && !(A & 0x3C);
+ }
+#endif
+
  class SH7095;
 
  MDFN_HIDE extern SH7095 CPU[2];	// for smpc.cpp

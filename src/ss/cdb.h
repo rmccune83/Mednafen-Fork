@@ -65,6 +65,14 @@ enum
 uint32 CDB_GetRegister(const unsigned id, char* const special, const uint32 special_len) MDFN_COLD;
 void CDB_SetRegister(const unsigned id, const uint32 value) MDFN_COLD;
 
+#ifdef WANT_DEBUGGER
+// Debugger event log: records what is reading the data of the current host transfer (a CPU or a DMA, and where to),
+// for the transfer's CD event line.  Only the first reader of each transfer is kept.
+void CDB_DBG_NoteReader(const char* format, ...) MDFN_FORMATSTR(gnu_printf, 1, 2);
+// Writes out a CD event line held back for merging.
+void CDB_DBG_FlushEvents(void);
+#endif
+
 }
 
 #endif

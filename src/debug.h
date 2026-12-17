@@ -117,6 +117,20 @@ struct DGD_Source
 };
 #endif
 
+enum
+{
+ DBGEV_CD  = 0x1,	// CD drive or CD block: commands, sectors transferred to the host.
+ DBGEV_DMA = 0x2,	// DMA transfers.
+};
+
+struct DebugAccessRange
+{
+ uint32 start;
+ uint32 end;	// Inclusive
+ bool read;
+ bool write;
+};
+
 struct DebuggerInfoStruct
 {
  bool SuppressDoc;		// Suppress auto-generated documentation for this system's debugger.
@@ -180,6 +194,20 @@ struct DebuggerInfoStruct
  // Game emulation code shouldn't touch these directly.
  std::vector<AddressSpaceType> *AddressSpaces;
  std::vector<const RegGroupType*> *RegGroups;
+
+ //
+ // Optional, for debugging tools such as the MCP server; NULL where a system doesn't have them.
+ // Callbacks are made from the emulation (game) thread.
+ //
+
+ // Event log: func(category, text) is called for each event in the DBGEV_* categories given; a NULL func or
+ // categories of 0 stops it.  A system may hold an event back to merge it with the next; calling this again
+ // (with the same arguments, to keep logging) writes such events out first.
+ void (*SetEventLog)(void (*func)(unsigned category, const char* text), unsigned categories);
+
+ // Access log: func is called for each read or write, by an instruction of any CPU, that touches one of the ranges.
+ // value is the data read or written (0 for registers and unmapped areas).  An empty list or NULL func stops it.
+ void (*SetAccessLog)(void (*func)(unsigned cpu, uint32 pc, bool write, uint32 addr, unsigned size, uint32 value), const std::vector<DebugAccessRange>& ranges);
 };
 
 // ASpace_Add() functions return an ID that should be used with with MDFNDBG_ASpace_Read()
