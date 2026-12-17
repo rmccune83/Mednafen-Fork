@@ -85,7 +85,7 @@ These are the debugger overlay's breakpoint lists: what the assistant sets shows
 | `write_memory` | Hex bytes, or text encoded in the game's encoding. Reads back and warns if the area did not take the write. |
 | `search_memory` | Bytes (with `??` for any byte) or text. Up to 32 MiB per search. |
 | `disassemble` | From an address or PC. `=>` marks PC, `*` marks PC breakpoints. |
-| `screenshot` | The emulated picture as a PNG, without the overlay. `downscale` shrinks it by averaging. |
+| `screenshot` | The emulated picture as a PNG, without the overlay. `downscale` shrinks it by averaging. `path` saves the PNG to a file (see below). |
 | `save_state`, `load_state` | Slot 0 to 9 (the emulator's own slots) or a file path. |
 
 ### Controller input
@@ -136,6 +136,45 @@ Paths for `dump_memory` and `load_memory` must be absolute.
 
 **The access log** watches both SH-2s, unlike breakpoints, and records the value each access read or wrote. It uses the same prediction of each instruction's accesses as the read and write breakpoints, so DMA accesses are not seen. It needs the debugger's per-instruction hook, so emulation is slower while it is on. It keeps the newest 100,000 single accesses, while the summary counts all of them. The event log keeps the newest 20,000 lines.
 
+### Graphics: tiles, layers, sprites
+
+| Tool | What it does |
+|---|---|
+| `view_tiles` | Draws memory as a sheet of tiles (PNG). Default: VDP2 VRAM, 8x8 cells, 4bpp, in colour RAM colours. Any space, format and tile size. |
+| `vdp2_layers` | Saturn: the screen mode, colour RAM mode, and each background layer's settings. With `layer`: that layer's map on screen as a grid of character numbers, and an image of the layer alone. |
+| `vdp1_sprites` | Saturn: the VDP1 command table, the list of sprites, polygons and lines in drawing order, with position, size, pattern address and colour mode. `image` adds a sheet of the sprites' patterns. |
+
+These answer two questions: is the text drawn as tiles or as sprites, and where is the font and what format is it in.
+
+**Tiles or sprites.** Take a `screenshot`, then call `vdp2_layers` with no layer to see which layers are on. Then:
+
+- `vdp2_layers` with a `layer` gives its map as character numbers, with the most common entry (likely blank) shown as `.`. Text drawn as tiles shows up as runs of character numbers where the text is on screen. Rows that are all blank are shown as one line, e.g. `5-27: all "."`.
+- `vdp1_sprites` lists the sprites. `x`, `y`, `width` and `height` keep only the drawing commands that touch that area of the screen, e.g. a text box. With `image` true, each listed sprite's pattern is drawn on a sheet, and its line ends with `[sheet x,y]`, where it is on the sheet.
+
+**The font and its format.** `view_tiles` takes:
+
+- `space` and `address`. The address can be an offset in the space, or its CPU address on the Saturn (`0x05E10000` for `vdp2vram` offset `0x10000`).
+- `format`: `1bpp`, `2bpp`, `4bpp`, `8bpp`, `11bpp` (2048 colours in 16 bits), `rgb15` or `rgb24`. Pixels are big-endian, with the leftmost pixel in the high bits, as the VDP1 and VDP2 store them.
+- `layout`: `cell` (default for VDP2 VRAM) uses the VDP2's 8x8 cells, and `char_size` 2 puts 2x2 cells together as 16x16 characters (upper left, upper right, lower left, lower right). `linear` (default elsewhere) stores each tile row by row: `tile_width`, `tile_height`, and optionally `row_bytes` and `stride` (bytes from one tile to the next).
+- `layer`: takes the format, character size, colour RAM offset and palette from a layer. The palette is the one used most on screen.
+- `palette` (in units of 16 colours, as pattern name data gives it) and `color_offset` (a colour RAM index). `colors` `gray` draws grey levels instead, for when the palette is unknown; it is the default for 1bpp and 2bpp.
+
+The text says where each tile starts in memory and, in VDP2 VRAM, its character number (address / 0x20), which is the number the layer maps use. For a font in work RAM, try `layout` `linear` with each format and a few tile sizes until glyphs appear.
+
+**Saving images to files.** `screenshot`, `view_tiles`, `vdp2_layers` and `vdp1_sprites` take `path`, an absolute path such as `C:/work/font.png`. The image is saved there as a PNG, overwriting any file, and is left out of the reply, which then says where it was saved. Add `return_image: true` to get it in the reply as well. The folder must already exist. With `path`, `vdp1_sprites` draws its sheet without `image` being set. If a call makes no image (`vdp2_layers` with no layer, or with `image` false), nothing is saved and the reply says so.
+
+Colours are worked out as the VDP2 would show them: colour RAM in its current mode, a layer's colour RAM offset, and for sprites the sprite type, sprite colour mode and colour RAM offset (`SPCTL`, `CRAOFB`). Pixels the hardware treats as transparent are drawn in dark blue-grey (`#283850`) so they can be told from black; `mark_transparent` false turns this off.
+
+Limits:
+
+- Images are at most 4 megapixels. `scale` draws each pixel 2x2 up to 8x8; the default is 2 for tiles up to 32 pixels wide.
+- The layer image shows the layer alone as it is on screen, worked out per pixel as Mednafen's VDP2 renderer does: scroll (with its fraction), zoom, the line scroll table (X, Y and line zoom, every 1 to 8 lines, both fields in interlace) and vertical cell scroll. It does not apply windows (so letterbox borders are not drawn), mosaic, colour calculation (blended or faded layers show their full colours) or colour offset. When `x`, `y`, `columns` or `rows` pick a window of the map, the image is that window instead, whole characters as stored. A bitmap layer's `x`, `y`, `width` and `height` show the bitmap itself.
+- Vertical cell scroll follows the VRAM access slots in the cycle pattern registers, but not the renderer's one-column delays, so in rare set-ups a column's Y may be one column off.
+- RBG0, the rotation layer, is described but its map is not decoded.
+- The sprite sheet shows each pattern as stored, not flipped, scaled or distorted. Gouraud shading and colour calculation are named in the list but not drawn.
+- The VDP1 table in VRAM is the one the VDP1 reads for its next frame, and games often rebuild it every frame, so pause first. The walk follows jumps, calls and returns as the VDP1 does, and reports a table that loops forever.
+- The VDP2 settings are the register values last written, which some games change during a frame.
+
 ## Saturn notes
 
 - **Memory spaces.** The default space, `physical` (also `cpu`), is the SH-2 bus: BIOS at 0x00000000, backup RAM at 0x00180000, low work RAM at 0x00200000, sound RAM at 0x05A00000, VDP1 VRAM at 0x05C00000, VDP2 VRAM at 0x05E00000, VDP2 color RAM at 0x05F00000, high work RAM at 0x06000000, and cartridge memory. The top bits are ignored, so 0x26004000 reads the same as 0x06004000. Registers and unmapped areas read as 0; reading never has side effects. The other spaces (`workramh`, `vdp2vram`, and so on) start at offset 0; search results give CPU addresses as well.
@@ -144,6 +183,7 @@ Paths for `dump_memory` and `load_memory` must be absolute.
 - **Cache mirror.** Games use both 0x06xxxxxx (cached) and 0x26xxxxxx (cache-through) for high work RAM. Breakpoints and `run_to` cover both unless `mirror` is false.
 - **Two CPUs.** Breakpoints are checked, and stepping happens, only on the SH-2 the debugger follows (the master unless changed). Most game logic, including text handling, runs on the master.
 - **DMA is not seen** by read and write breakpoints or the access log: only accesses by CPU instructions are. Data that arrives from the CD block by DMA does not trigger them; the CD and DMA event log shows it.
+- **VDP2 registers** can be read as the space `vdp2regs` (0x200 bytes, CPU address 0x05F80000), for example with `read_memory`. They are the values last written: the read-only registers (TVSTAT, the H and V counters) give what was written to them, not their live values. The `physical` space still reads registers as 0.
 - **Breakpoints in the overlay.** When a breakpoint set by the assistant or by you is hit, the debugger overlay opens, as it does upstream. A `run_to` or `step_over` target does not open it.
 
 ## How it works
@@ -155,7 +195,7 @@ Paths for `dump_memory` and `load_memory` must be absolute.
 - On the Saturn, the PC the debugger reports is only kept up to date while the CPU runs its debug loop, which starts at a frame boundary. So `pause` runs two more instructions before it reports, and the PC it shows is current. The overlay's own pause (Alt+D, then S) does not do this, and can show an old PC on its first stop.
 - Leaving a stop (`resume`, `run_to`, `run_frames`) first steps until the CPU has moved off the stopped instruction, so a breakpoint there does not stop it again at once.
 
-Source: `src/drivers/mcp.cpp` (server and tools), `src/drivers/mcp_json.cpp` (JSON), hooks in `src/drivers/main.cpp` and `src/drivers/debugger.cpp`, injected buttons in `src/drivers/input.cpp` (`Input_MCP_*`), the event and access log interface in `src/debug.h` (`SetEventLog`, `SetAccessLog`), the Saturn bus view, access log and SH-2 DMA log in `src/ss/debug.inc`, CD events in `src/ss/cdb.cpp`, SCU DMA events in `src/ss/scu.inc`, and `VDP2::PeekCRAM()` in `src/ss/vdp2.cpp`.
+Source: `src/drivers/mcp.cpp` (server and tools), `src/drivers/mcp_json.cpp` (JSON), hooks in `src/drivers/main.cpp` and `src/drivers/debugger.cpp`, injected buttons in `src/drivers/input.cpp` (`Input_MCP_*`), the event and access log interface in `src/debug.h` (`SetEventLog`, `SetAccessLog`), the Saturn bus view, access log and SH-2 DMA log in `src/ss/debug.inc`, CD events in `src/ss/cdb.cpp`, SCU DMA events in `src/ss/scu.inc`, and `VDP2::PeekCRAM()` and `VDP2::PeekReg()` (the `vdp2regs` space) in `src/ss/vdp2.cpp`. The graphics tools are in `mcp.cpp` too; they read VRAM, colour RAM and the VDP2 registers through the debugger's memory spaces and decode them as Mednafen's VDP1 and VDP2 code does.
 
 ## Testing
 
@@ -174,12 +214,30 @@ Tested on 2026-12-16 on Windows 11 (MSYS2 MINGW64, GCC 16.2.0) with Zen Nihon Pr
 - Access log: on the title screen's V-blank flag (0x060FFC13), the busy-wait loop's 2.1 million reads collapsed into one summary line, with the two instructions that write the flag and their values. On the CD data register during loading, it found the copy instructions: `mov.l @r6,r1` at 0x06010102 (the CD log's fetch PC was 0x06010106) and the BIOS's at 0x00002F04. Two 480-frame runs with the access log on finished within the tools' time limits.
 - `dump_memory` of `workramh` matched `read_memory` byte for byte; `load_memory` into work RAM read back, and into BIOS ROM reported that 16 bytes didn't take; a relative path and a CPU-bus dump without a length were refused.
 
+Graphics tools, tested on 2026-12-16 with the same game (headless, title screen and mode menu):
+
+- `vdp2_layers` decoded the title screen's settings: NBG0 4bpp with 1-word pattern names and supplement bits, NBG1 RGB 32768 colours with 2-word pattern names, both with 16x16 characters, 704x448 interlaced. NBG1's image matched the screenshot except for "PRESS START BUTTON". NBG0's map had three rows of non-blank characters but its image was empty; a VRAM dump showed those characters are all zero.
+- `vdp1_sprites` found "PRESS START BUTTON" as one scaled sprite, 320x32 in 8bpp, after the clip and local-coordinate commands. Its sheet matched the screenshot's colours (sprite type 13, colour RAM offset 0x500). On the mode menu, its three items were three such sprites. The region filter kept only the sprite in the area given.
+- `view_tiles` with `layer` nbg1 at the copyright line's characters (found in the map grid, given as a CPU address) drew "© SEGA EN". The game's 24x24 font (ZI.FNT, 72 bytes a glyph, loaded into low work RAM with `load_memory`) drew as hiragana with `layout` linear, `format` 1bpp and `tile_width` 24.
+- Errors: an image over 4 megapixels, an unknown format, `char_size` with linear layout, an address past the space, and `layer` with another space are refused with a message.
+
+More games, tested the same day (headless):
+
+- Farland Story - Habou no Mai (Japan). The title screen's 8bpp cell layers (one scrolled 16 lines) and its five sprites, one a 4bpp colour-bank sprite, matched the screenshot. The main menu's kanji text was in neither the sprites (only a 16x16 cursor pattern, stretched) nor a cell layer: `vdp2_layers` showed it drawn into NBG0, an 8bpp 512x256 bitmap, so the game draws text with the CPU. Its font was then found in low work RAM: a scan of a `dump_memory` file for blocks that look like 16x16 1bpp glyphs gave candidates, and `view_tiles` (`format` 1bpp, `layout` linear, then 16-pixel-wide strips with `tile_height` 320 to see the period) showed a 16x16 1bpp font at 0x002968B0, 32 bytes a glyph, ASCII and symbols, then kanji in the order the script uses them (国近隣諸併呑帝…), not JIS order.
+- Sonic R (USA, Brazil). The title screen's VDP1 table had 339 commands linked by jumps (a depth-sorted list), almost all distorted sprites with 4bpp lookup tables and gouraud shading, and a polygon; the walk followed all of them to the end marker. The sheet's lookup-table colours matched the 3D logo. NBG0 (RGB 32768 colours, 16x16 characters) and NBG3 (4bpp, 8x8 characters) matched the screenshot; NBG3's map showed "PRESS START BUTTON" as a 14x4 block of characters 0x201-0x238, and `view_tiles` with `layer` nbg3 rebuilt the picture from them (palette 14 x 16 + colour RAM offset 0x100 = colour 0x1E0).
+- Sega Touring Car Championship (USA). On the memory prompt (704x448, double-density interlace) the text was a picture in NBG1, 8bpp, scrolled 16 lines, which matched. On the clock check, the date digits were tiles in NBG1 (4bpp, 2-word pattern names, a palette per character: YES yellow, NO brown); the map showed each digit as 3x5 characters (0 = 0x003-0x011, 2 = 0x01D-0x02B), and `view_tiles` with 3 columns rebuilt a 2. All of NBG1's opaque pixels matched the screenshot.
+- Burning Rangers (USA). The intro video is NBG0, a 512x256 bitmap in RGB 16M colours (32 bits a pixel), shown through a line scroll table (X and Y every line) and vertical cell scroll (the table adds 4/256 of a line per 8-pixel column). Before the screen view existed, the image was scrambled stripes; with it, the picture area matched the emulator's screenshot pixel for pixel (mean difference 0.00 over 304x180 pixels). Without vertical cell scroll, 45 rows were one line off; this is how its effect was found.
+- After the screen view was added, layer images of the same Sonic R and Farland screens were identical to the earlier ones (which drew whole characters; these screens have no fine scroll).
+
+Not tried: VDP1 RGB sprites (none of the five games used them), polylines and lines, 2048-colour layers, RGB888 colour RAM, RBG0, and comparing a whole screen when a layer uses colour calculation (Sonic R's "PRESS START BUTTON" is blended with the background, so only its shape matched the screenshot).
+
 On Linux, the changed and new files compile with GCC 15.2 (WSL2, Ubuntu); the Linux build has not been linked or run with the server.
 
 Not yet tried with Claude Code itself, only with curl.
 
 ## Possible next steps
 
-- VDP2 tile and VDP1 sprite views as images (for fonts), and the VDP1 sprite list.
+- The rotation layer's map, and windows and colour calculation in the layer image.
+- A view of the VDP1 framebuffer.
 - Hardware reference notes served as MCP resources.
 - A breakpoint on the slave SH-2 without switching the followed CPU.

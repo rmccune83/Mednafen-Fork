@@ -1417,6 +1417,15 @@ uint8 PeekCRAM(uint32 addr)
  return (addr & 1) ? (uint8)v : (uint8)(v >> 8);
 }
 
+// The registers at 0x05F80000 as last written (debugger use; read-only registers such as TVSTAT and the counters
+// give what was written to them, not their live value).
+uint8 PeekReg(uint32 addr)
+{
+ const uint16 v = RawRegs[(addr & 0x1FF) >> 1];
+
+ return (addr & 1) ? (uint8)v : (uint8)(v >> 8);
+}
+
 void PokeVRAM(uint32 addr, const uint8 val)
 {
  addr &= 0x7FFFF;

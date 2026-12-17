@@ -107,7 +107,8 @@ enum
  ASPACE_VDP1FB0,
  ASPACE_VDP1FB1,
  ASPACE_VDP2VRAM,
- ASPACE_VDP2CRAM
+ ASPACE_VDP2CRAM,
+ ASPACE_VDP2REGS
 };
 
 static MDFN_COLD void CheatMemWrite(uint32 A, uint8 V);
@@ -351,6 +352,10 @@ static MDFN_COLD void GetAddressSpaceBytes(const char *name, uint32 Address, uin
 	*Buffer = VDP2::PeekCRAM(Address & 0xFFF);
 	break;
 
+   case ASPACE_VDP2REGS:
+	*Buffer = VDP2::PeekReg(Address & 0x1FF);
+	break;
+
    case ASPACE_BACKUP:
 	Address &= 0x7FFF;
 	*Buffer = BackupRAM[Address];
@@ -454,6 +459,7 @@ static MDFN_COLD void PutAddressSpaceBytes(const char *name, uint32 Address, uin
 	break;
 
    case ASPACE_VDP2CRAM:
+   case ASPACE_VDP2REGS:
 	// Read-only for now.
 	break;
 
@@ -1236,6 +1242,7 @@ static MDFN_COLD void DBG_Init(void)
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP1FB1>, PutAddressSpaceBytes<ASPACE_VDP1FB1>, "vdp1fb1",  "VDP1 FB1 RAM(raw, no 8bpp/rot addr bit swizzling)", 18);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2VRAM>, PutAddressSpaceBytes<ASPACE_VDP2VRAM>, "vdp2vram", "VDP2 VRAM", 19);
  ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2CRAM>, PutAddressSpaceBytes<ASPACE_VDP2CRAM>, "vdp2cram", "VDP2 Color RAM (as the CPU reads it; read-only here)", 12);
+ ASpace_Add(GetAddressSpaceBytes<ASPACE_VDP2REGS>, PutAddressSpaceBytes<ASPACE_VDP2REGS>, "vdp2regs", "VDP2 Registers (the last values written; read-only here)", 9);
 }
 
 static MDFN_COLD void DBG_Kill(void)

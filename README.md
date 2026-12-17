@@ -75,6 +75,7 @@ An optional [Model Context Protocol](https://modelcontextprotocol.io/) server le
 - press controller buttons, also with no window
 - log CD reads (which disc file and offset each transfer carried, and what read it), DMA transfers, and every access to a memory range
 - dump memory to files and load files into memory
+- draw VRAM or any memory as tiles in colour RAM colours (to find a font and its format), show each background layer's map as character numbers, and list the VDP1 sprites with their patterns
 
 The server is off by default. It listens only on 127.0.0.1, so only programs on your computer can connect. To connect Claude Code:
 
