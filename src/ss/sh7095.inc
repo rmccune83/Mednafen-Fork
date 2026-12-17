@@ -1348,6 +1348,9 @@ NO_INLINE MDFN_HOT void SH7095::OnChipRegWrite(uint32 A, uint32 V)
    case 0x8C:
    case 0x9C:
 	DMA_Update(SH7095_mem_timestamp);
+#ifdef WANT_DEBUGGER
+	DBG_SH2DMA_Before(this);
+#endif
 	{
 	 const unsigned ch = (A >> 4) & 1;
 
@@ -1360,6 +1363,9 @@ NO_INLINE MDFN_HOT void SH7095::OnChipRegWrite(uint32 A, uint32 V)
 	 }
 	}
 	DMA_RecalcRunning();
+#ifdef WANT_DEBUGGER
+	DBG_SH2DMA_After(this);
+#endif
 	DMA_StartSG();
 	RecalcPendingIntPEX();
 	break;
@@ -1371,8 +1377,14 @@ NO_INLINE MDFN_HOT void SH7095::OnChipRegWrite(uint32 A, uint32 V)
 
    case 0xB0:
 	DMA_Update(SH7095_mem_timestamp);
+#ifdef WANT_DEBUGGER
+	DBG_SH2DMA_Before(this);
+#endif
 	DMAOR = (V & 0x9) | (DMAOR & (V | DMAORM) & 0x6);
 	DMA_RecalcRunning();
+#ifdef WANT_DEBUGGER
+	DBG_SH2DMA_After(this);
+#endif
 	DMA_StartSG();
 	break;
 
@@ -2313,6 +2325,11 @@ INLINE T SH7095::ExtBusRead_INLINE(uint32 A)
 
  if(timestamp > SH7095_mem_timestamp)
   SH7095_mem_timestamp = timestamp;
+
+#ifdef WANT_DEBUGGER
+ if(MDFN_UNLIKELY(SS_DBGEV_Mask & DBGEV_CD))
+  SS_DBGEV_BusCPU = (this == &CPU[1]);
+#endif
 
  //
  if(!BurstHax)

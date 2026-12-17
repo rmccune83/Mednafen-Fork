@@ -58,6 +58,7 @@
 
 #include <mednafen/general.h>
 #include <mednafen/state-driver.h>
+#include <mednafen/FileStream.h>
 #include <trio/trio.h>
 
 #include <zlib.h>
@@ -68,6 +69,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <deque>
+#include <map>
 #include <chrono>
 #include <algorithm>
 
@@ -1941,6 +1943,489 @@ static std::string Tool_ReleaseButtons(const JobPtr& job, const Value& args)
 }
 
 //
+// Memory dumps to and from files.
+//
+static std::string ArgAbsPath(const Value& args, const char* key)
+{
+ const std::string path = ArgStr(args, key, true);
+
+ if(!NVFS.is_absolute_path(path))
+  throw ToolError(StrPrintf("\"%s\" must be an absolute path, e.g. \"C:/work/wram.bin\".", key));
+
+ return path;
+}
+
+static std::string Tool_DumpMemory(const JobPtr& job, const Value& args)
+{
+ AddressSpaceType* as = FindASpace(ArgStr(args, "space", false, ""));
+ const std::string path = ArgAbsPath(args, "path");
+ const uint32 addr = ArgU32(args, "address", false, 0);
+ const bool physical = (as->name == "physical");
+
+ if(!HasArg(args, "length") && physical)
+  throw ToolError("Give \"length\" when dumping the CPU bus, or dump a space such as workramh or vdp2vram, whose whole size is the default.");
+
+ const uint64 len = HasArg(args, "length") ? ArgU32(args, "length", true) : (as->size - std::min<uint64>(addr, as->size));
+
+ if(len < 1 || len > (64 << 20))
+  throw ToolError("\"length\" must be from 1 to 64 MiB.");
+
+ if(!physical)
+  CheckRange(as, addr, len);
+
+ FileStream fp(path, FileStream::MODE_WRITE);
+ std::vector<uint8> buf(0x10000);
+
+ for(uint64 done = 0; done < len;)
+ {
+  const uint32 n = (uint32)std::min<uint64>(buf.size(), len - done);
+
+  ReadSpace(as, (uint32)(addr + done), n, &buf[0]);
+  fp.write(&buf[0], n);
+  done += n;
+ }
+
+ fp.close();
+
+ uint32 base;
+ std::string out = StrPrintf("Wrote 0x%llX bytes of %s %08X-%08X to %s", (unsigned long long)len, as->name.c_str(), addr, (uint32)(addr + len - 1), path.c_str());
+
+ if(SaturnCPUBase(as->name, &base))
+  out += StrPrintf("\nFile offset 0 is CPU address %08X.", base + addr);
+
+ return out;
+}
+
+static std::string Tool_LoadMemory(const JobPtr& job, const Value& args)
+{
+ AddressSpaceType* as = FindASpace(ArgStr(args, "space", false, ""));
+ const std::string path = ArgAbsPath(args, "path");
+ const uint32 addr = ArgU32(args, "address", true);
+ const uint32 offset = ArgU32(args, "file_offset", false, 0);
+
+ FileStream fp(path, FileStream::MODE_READ);
+ const uint64 fsize = fp.size();
+
+ if(offset >= fsize)
+  throw ToolError(StrPrintf("\"file_offset\" 0x%X is past the end of the file (0x%llX bytes).", offset, (unsigned long long)fsize));
+
+ const uint64 len = HasArg(args, "length") ? ArgU32(args, "length", true) : (fsize - offset);
+
+ if(len < 1 || len > (16 << 20) || offset + len > fsize)
+  throw ToolError(StrPrintf("Bad \"length\": the file has 0x%llX bytes from file_offset, and at most 16 MiB can be loaded.", (unsigned long long)(fsize - offset)));
+
+ if(as->name != "physical")
+  CheckRange(as, addr, len);
+
+ std::vector<uint8> data(len);
+
+ fp.seek(offset, SEEK_SET);
+ fp.read(&data[0], len);
+ fp.close();
+
+ as->PutAddressSpaceBytes(as->name.c_str(), addr, len, 1, false, &data[0]);
+
+ std::vector<uint8> check(len);
+ uint64 mismatches = 0;
+
+ ReadSpace(as, addr, len, &check[0]);
+ for(uint64 i = 0; i < len; i++)
+  mismatches += (check[i] != data[i]);
+
+ std::string out = StrPrintf("Loaded 0x%llX bytes from %s (file offset 0x%X) to %s %08X-%08X.", (unsigned long long)len, path.c_str(), offset, as->name.c_str(), addr, (uint32)(addr + len - 1));
+
+ if(mismatches)
+  out += StrPrintf("  %llu byte(s) read back differently: part of the range may be read-only, unmapped or not plain memory.", (unsigned long long)mismatches);
+
+ return out;
+}
+
+//
+// Event log (CD block and DMA events from the system's debugger) and access log.  Filled from callbacks on the game
+// thread, and read by tools on the game thread.
+//
+static const size_t EvLogMax = 20000;
+static std::deque<std::string> EvLog;
+static uint64 EvLogDropped = 0;
+static unsigned EvLogCategories = 0;
+
+static void EvLogCallback(unsigned category, const char* text)
+{
+ if(EvLog.size() >= EvLogMax)
+ {
+  EvLog.pop_front();
+  EvLogDropped++;
+ }
+
+ EvLog.push_back(StrPrintf("[frame %llu] %s: ", (unsigned long long)FrameCounter, (category & DBGEV_CD) ? "CD" : "DMA") + text);
+}
+
+struct AccessEntry
+{
+ uint64 frame;
+ uint32 pc;
+ uint32 addr;
+ uint32 value;
+ uint8 cpu;
+ uint8 size;
+ bool write;
+};
+
+struct AccessAgg
+{
+ uint64 count = 0;
+ uint64 first_frame = 0;
+ uint64 last_frame = 0;
+ uint32 min_addr = 0xFFFFFFFF;
+ uint32 max_addr = 0;
+ uint32 last_value = 0;
+ uint8 size = 0;
+ uint64 order = 0;	// When first seen.
+};
+
+static const size_t AccessLogMax = 100000;
+static std::deque<AccessEntry> AccessLog;
+static uint64 AccessLogDropped = 0;
+static std::map<uint64, AccessAgg> AccessAggs;	// Key: write << 40 | cpu << 32 | pc
+static uint64 AccessTotal = 0;
+static bool AccessLogOn = false;
+static std::vector<DebugAccessRange> AccessRangesSet;
+
+static void AccessLogCallback(unsigned cpu, uint32 pc, bool write, uint32 addr, unsigned size, uint32 value)
+{
+ if(AccessLog.size() >= AccessLogMax)
+ {
+  AccessLog.pop_front();
+  AccessLogDropped++;
+ }
+
+ AccessLog.push_back({ FrameCounter, pc, addr, value, (uint8)cpu, (uint8)size, write });
+ AccessTotal++;
+
+ AccessAgg& a = AccessAggs[((uint64)write << 40) | ((uint64)cpu << 32) | pc];
+
+ if(!a.count)
+ {
+  a.first_frame = FrameCounter;
+  a.order = AccessTotal;
+ }
+
+ a.count++;
+ a.last_frame = FrameCounter;
+ a.min_addr = std::min<uint32>(a.min_addr, addr);
+ a.max_addr = std::max<uint32>(a.max_addr, addr + size - 1);
+ a.last_value = value;
+ a.size = size;
+}
+
+static unsigned ParseCategories(const Value& args)
+{
+ const Value* v = args.Find("categories");
+ unsigned ret = 0;
+
+ if(!v || v->IsNull())
+  return DBGEV_CD | DBGEV_DMA;
+
+ if(!v->IsArray())
+  throw ToolError("\"categories\" must be an array such as [\"cd\", \"dma\"].");
+
+ for(size_t i = 0; i < v->Size(); i++)
+ {
+  const std::string c = (*v)[i].IsString() ? ToLower((*v)[i].AsString()) : "";
+
+  if(c == "cd")
+   ret |= DBGEV_CD;
+  else if(c == "dma")
+   ret |= DBGEV_DMA;
+  else
+   throw ToolError("Event categories are \"cd\" and \"dma\".");
+ }
+
+ return ret;
+}
+
+static DebuggerInfoStruct* DbgWithLogs(bool access)
+{
+ DebuggerInfoStruct* d = Dbg();
+
+ if(access ? !d->SetAccessLog : !d->SetEventLog)
+  throw ToolError(StrPrintf("This system doesn't have the %s log (only the Saturn does).", access ? "access" : "event"));
+
+ return d;
+}
+
+static std::string Tool_EventLogStart(const JobPtr& job, const Value& args)
+{
+ DebuggerInfoStruct* d = DbgWithLogs(false);
+
+ EvLogCategories = ParseCategories(args);
+
+ if(!EvLogCategories)
+  throw ToolError("No categories given.");
+
+ if(ArgBool(args, "clear", true))
+ {
+  EvLog.clear();
+  EvLogDropped = 0;
+ }
+
+ d->SetEventLog(EvLogCallback, EvLogCategories);
+
+ return StrPrintf("Logging %s events.  Let the game run (resume, run_frames, press_buttons), then call event_log_read.  The log keeps the newest %u lines.", (EvLogCategories == (DBGEV_CD | DBGEV_DMA)) ? "CD and DMA" : ((EvLogCategories & DBGEV_CD) ? "CD" : "DMA"), (unsigned)EvLogMax);
+}
+
+static std::string Tool_EventLogRead(const JobPtr& job, const Value& args)
+{
+ DebuggerInfoStruct* d = Dbg();
+
+ // Setting the log again makes the system write out events it holds back for merging.
+ if(EvLogCategories && d->SetEventLog)
+  d->SetEventLog(EvLogCallback, EvLogCategories);
+
+ const uint32 max = ArgU32(args, "max", false, 200);
+ const std::string filter = ToLower(ArgStr(args, "filter", false, ""));
+ const bool keep = ArgBool(args, "keep", false);
+
+ if(max < 1 || max > 5000)
+  throw ToolError("\"max\" must be from 1 to 5000.");
+
+ std::string out;
+ size_t shown = 0, matched = 0, i = 0;
+
+ for(; i < EvLog.size(); i++)
+ {
+  if(!filter.empty() && ToLower(EvLog[i]).find(filter) == std::string::npos)
+   continue;
+
+  matched++;
+
+  if(shown < max)
+  {
+   out += EvLog[i] + "\n";
+   shown++;
+
+   if(shown == max)
+   {
+    i++;
+    break;
+   }
+  }
+ }
+
+ // Lines up to i have been looked at; unless keep, they are removed (filtered-out ones too).
+ const size_t remaining = EvLog.size() - i;
+
+ if(!keep)
+  EvLog.erase(EvLog.begin(), EvLog.begin() + i);
+
+ std::string head = StrPrintf("%u line(s)%s", (unsigned)shown, filter.empty() ? "" : StrPrintf(" matching \"%s\"", filter.c_str()).c_str());
+
+ if(remaining)
+  head += StrPrintf("; %u more line(s) waiting", (unsigned)remaining);
+
+ if(EvLogDropped)
+  head += StrPrintf("; %llu older line(s) were dropped because the log was full", (unsigned long long)EvLogDropped);
+
+ head += EvLogCategories ? "; logging is on.\n" : "; logging is off.\n";
+
+ if(!shown)
+  out = "(nothing logged yet; the game has to run for events to happen)\n";
+
+ if(!keep)
+  EvLogDropped = 0;
+
+ return head + out;
+}
+
+static std::string Tool_EventLogStop(const JobPtr& job, const Value& args)
+{
+ DebuggerInfoStruct* d = DbgWithLogs(false);
+
+ d->SetEventLog(nullptr, 0);
+ EvLogCategories = 0;
+
+ return StrPrintf("Event logging stopped; %u line(s) are still in the log for event_log_read.", (unsigned)EvLog.size());
+}
+
+static std::string Tool_AccessLogStart(const JobPtr& job, const Value& args)
+{
+ DebuggerInfoStruct* d = DbgWithLogs(true);
+ const bool mirror = ArgBool(args, "mirror", true);
+ std::vector<DebugAccessRange> ranges;
+ std::vector<Value> specs;
+
+ if(HasArg(args, "ranges"))
+ {
+  const Value* rv = args.Find("ranges");
+
+  if(!rv->IsArray() || !rv->Size())
+   throw ToolError("\"ranges\" must be a non-empty array of {\"address\", \"end_address\", \"type\"}.");
+
+  for(size_t i = 0; i < rv->Size(); i++)
+   specs.push_back((*rv)[i]);
+ }
+ else
+  specs.push_back(args);
+
+ for(auto const& sv : specs)
+ {
+  if(!sv.IsObject())
+   throw ToolError("Each range must be an object such as {\"address\": \"0x06050000\", \"end_address\": \"0x06050FFF\", \"type\": \"read\"}.");
+
+  DebugAccessRange r;
+  const std::string type = ToLower(ArgStr(sv, "type", false, "both"));
+
+  r.start = ArgU32(sv, "address", true);
+  r.end = ArgU32(sv, "end_address", false, r.start);
+  r.read = (type == "read" || type == "both");
+  r.write = (type == "write" || type == "both");
+
+  if(!r.read && !r.write)
+   throw ToolError("\"type\" must be \"read\", \"write\" or \"both\".");
+
+  if(r.end < r.start)
+   throw ToolError("\"end_address\" is below \"address\".");
+
+  ranges.push_back(r);
+
+  uint32 m0, m1;
+
+  if(mirror && SaturnMirror(r.start, &m0) && SaturnMirror(r.end, &m1))
+  {
+   DebugAccessRange m = r;
+
+   m.start = m0;
+   m.end = m1;
+   ranges.push_back(m);
+  }
+ }
+
+ if(ArgBool(args, "clear", true))
+ {
+  AccessLog.clear();
+  AccessAggs.clear();
+  AccessLogDropped = 0;
+  AccessTotal = 0;
+ }
+
+ AccessRangesSet = ranges;
+ AccessLogOn = true;
+ d->SetAccessLog(AccessLogCallback, ranges);
+
+ std::string out = "Logging accesses to:";
+
+ for(auto const& r : ranges)
+  out += StrPrintf(" %08X-%08X(%s%s)", r.start, r.end, r.read ? "r" : "", r.write ? "w" : "");
+
+ out += "\nBoth SH-2s are watched, from the next frame on.  Emulation is slower while this is on.  Let the game run, then call access_log_read.";
+
+ return out;
+}
+
+static std::string Tool_AccessLogRead(const JobPtr& job, const Value& args)
+{
+ Dbg();
+
+ const std::string mode = ToLower(ArgStr(args, "mode", false, "summary"));
+ const uint32 max = ArgU32(args, "max", false, 100);
+ const bool keep = ArgBool(args, "keep", false);
+ std::string out;
+
+ if(max < 1 || max > 5000)
+  throw ToolError("\"max\" must be from 1 to 5000.");
+
+ if(mode == "summary")
+ {
+  std::vector<std::pair<uint64, const AccessAgg*>> v;
+
+  for(auto const& kv : AccessAggs)
+   v.push_back({ kv.first, &kv.second });
+
+  std::sort(v.begin(), v.end(), [](const std::pair<uint64, const AccessAgg*>& a, const std::pair<uint64, const AccessAgg*>& b) { return a.second->order < b.second->order; });
+
+  out += StrPrintf("%llu access(es) by %u instruction(s), in order of first access:\n", (unsigned long long)AccessTotal, (unsigned)v.size());
+
+  for(size_t i = 0; i < v.size() && i < max; i++)
+  {
+   const uint64 key = v[i].first;
+   const AccessAgg& a = *v[i].second;
+   const bool write = (key >> 40) & 1;
+   const unsigned cpu = (key >> 32) & 0xFF;
+   const uint32 pc = (uint32)key;
+
+   out += StrPrintf("%s %08X %-5s x%-6llu addr %08X", cpu ? "S" : "M", pc, write ? "write" : "read", (unsigned long long)a.count, a.min_addr);
+
+   if(a.max_addr != a.min_addr + a.size - 1)
+    out += StrPrintf("-%08X", a.max_addr);
+
+   out += StrPrintf("  %u-byte, last value %0*X, frames %llu-%llu", a.size, a.size * 2, a.last_value, (unsigned long long)a.first_frame, (unsigned long long)a.last_frame);
+
+   try
+   {
+    std::string dis;
+
+    WithCPU(cpu, [&]() { dis = Disasm1(pc, nullptr); });
+    out += "  | " + dis;
+   }
+   catch(ToolError&)
+   {
+   }
+
+   out += "\n";
+  }
+
+  if(v.size() > max)
+   out += StrPrintf("(%u more instruction(s); raise max to see them)\n", (unsigned)(v.size() - max));
+
+  out += "M/S: master/slave SH-2.  PC is the accessing instruction.\n";
+
+  if(!keep)
+  {
+   AccessAggs.clear();
+   AccessLog.clear();
+   AccessLogDropped = 0;
+   AccessTotal = 0;
+  }
+ }
+ else if(mode == "entries")
+ {
+  size_t n = 0;
+
+  out += StrPrintf("Oldest %u of %u logged access(es)%s:\n", (unsigned)std::min<size_t>(max, AccessLog.size()), (unsigned)AccessLog.size(), AccessLogDropped ? StrPrintf(" (%llu older ones dropped)", (unsigned long long)AccessLogDropped).c_str() : "");
+
+  for(; n < AccessLog.size() && n < max; n++)
+  {
+   const AccessEntry& e = AccessLog[n];
+
+   out += StrPrintf("[frame %llu] %s PC=%08X %s %08X = %0*X\n", (unsigned long long)e.frame, e.cpu ? "S" : "M", e.pc, e.write ? "write" : "read ", e.addr, e.size * 2, e.value);
+  }
+
+  if(!keep)
+  {
+   AccessLog.erase(AccessLog.begin(), AccessLog.begin() + n);
+   AccessLogDropped = 0;
+  }
+ }
+ else
+  throw ToolError("\"mode\" must be \"summary\" or \"entries\".");
+
+ out += AccessLogOn ? "Access logging is on.\n" : "Access logging is off.\n";
+
+ return out;
+}
+
+static std::string Tool_AccessLogStop(const JobPtr& job, const Value& args)
+{
+ DebuggerInfoStruct* d = DbgWithLogs(true);
+
+ d->SetAccessLog(nullptr, {});
+ AccessLogOn = false;
+ AccessRangesSet.clear();
+
+ return StrPrintf("Access logging stopped; %llu access(es) are still in the log for access_log_read.", (unsigned long long)AccessTotal);
+}
+
+//
 // Tool table.
 //
 struct ToolDef
@@ -2092,6 +2577,44 @@ static const ToolDef Tools[] =
    "Release buttons held with hold_buttons: the given buttons, all on a port, or (with no arguments) all.",
    "{\"type\":\"object\",\"properties\":{\"buttons\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"port\":{\"type\":\"integer\"}}}",
    Tool_ReleaseButtons, 5000 },
+
+ { "dump_memory",
+   "Write memory to a file, for analysis with scripts (relative search for custom text encodings, comparing dumps, finding pointer tables) without passing it through the conversation.  Default: the whole space, e.g. space workramh (1 MiB high work RAM) or vdp2vram.  Up to 64 MiB.",
+   "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the file to write (overwritten).\"},\"space\":{\"type\":\"string\",\"description\":\"Memory space (see list_memory_spaces).  Default: the CPU bus, which needs length.\"},\"address\":" ADDR_PROP("Start address in the space (default 0).") ",\"length\":{\"type\":\"integer\",\"description\":\"Bytes (default: to the end of the space).\"}},\"required\":[\"path\"]}",
+   Tool_DumpMemory, 60000 },
+
+ { "load_memory",
+   "Write a file's bytes into memory, e.g. to test a translated script block or patched font without rebuilding the disc.  Up to 16 MiB.  Reads back and reports bytes that didn't take (ROM, unmapped, registers).",
+   "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path of the file to read.\"},\"address\":" ADDR_PROP("Where to write it.") ",\"space\":{\"type\":\"string\"},\"file_offset\":{\"type\":\"integer\",\"description\":\"Start in the file (default 0).\"},\"length\":{\"type\":\"integer\",\"description\":\"Bytes (default: the rest of the file).\"}},\"required\":[\"path\",\"address\"]}",
+   Tool_LoadMemory, 60000 },
+
+ { "event_log_start",
+   "Saturn: start logging CD and/or DMA events, timestamped by frame.  cd: CD block commands (play, seek, read file, get sector data...) and, for each transfer to the host, the disc sectors it carried (FAD = LBA + 150) with the ISO9660 file and offset they belong to, the bytes read, and what read them (SCU DMA level and destination, SH-2 DMA channel and destination, or a CPU's copy loop).  dma: every SCU DMA and SH-2 DMA transfer, with source, destination and length.  This is how to trace data from the disc into RAM, including transfers breakpoints can't see.",
+   "{\"type\":\"object\",\"properties\":{\"categories\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"cd\",\"dma\"]},\"description\":\"Default both.\"},\"clear\":{\"type\":\"boolean\",\"description\":\"Empty the log first (default true).\"}}}",
+   Tool_EventLogStart, 5000 },
+
+ { "event_log_read",
+   "Read the event log, oldest first.  Lines read, and lines a filter skipped before the last one shown, are removed unless keep is true.  DMA logging can produce several lines a frame: use filter (case-insensitive text, e.g. \"CD\", \"0x0605\", \"source: CD\") to pick out lines.",
+   "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"Lines to return (default 200, at most 5000).\"},\"filter\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}}}",
+   Tool_EventLogRead, 5000 },
+
+ { "event_log_stop",
+   "Stop event logging.  What was logged stays readable.",
+   NOARGS, Tool_EventLogStop, 5000 },
+
+ { "access_log_start",
+   "Saturn: log every read and/or write, by an instruction of either SH-2, to address ranges, without stopping, e.g. to find all the code that reads a text buffer, or what writes a pointer.  Values read or written are recorded.  DMA accesses are not seen (use event_log_start with dma).  The cache-through mirror (address +/- 0x20000000) is covered unless mirror is false.  Emulation is slower while it is on.",
+   "{\"type\":\"object\",\"properties\":{\"address\":" ADDR_PROP("Start of a single range.") ",\"end_address\":" ADDR_PROP("End of a single range (inclusive, default address).") ",\"type\":{\"type\":\"string\",\"enum\":[\"read\",\"write\",\"both\"],\"description\":\"Default both.\"},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"address\":{\"type\":[\"string\",\"integer\"]},\"end_address\":{\"type\":[\"string\",\"integer\"]},\"type\":{\"type\":\"string\",\"enum\":[\"read\",\"write\",\"both\"]}}},\"description\":\"Several ranges, instead of address/end_address/type.\"},\"mirror\":{\"type\":\"boolean\"},\"clear\":{\"type\":\"boolean\",\"description\":\"Empty the log first (default true).\"}}}",
+   Tool_AccessLogStart, 5000 },
+
+ { "access_log_read",
+   "Read the access log.  summary (default): one line per accessing instruction (CPU, PC, read/write, count, address range, last value, frames, disassembly), in order of first access.  entries: individual accesses, oldest first.  The log is emptied unless keep is true.",
+   "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"summary\",\"entries\"]},\"max\":{\"type\":\"integer\",\"description\":\"Lines (default 100, at most 5000).\"},\"keep\":{\"type\":\"boolean\"}}}",
+   Tool_AccessLogRead, 10000 },
+
+ { "access_log_stop",
+   "Stop access logging.  What was logged stays readable.",
+   NOARGS, Tool_AccessLogStop, 5000 },
 };
 
 static const ToolDef* FindTool(const std::string& name)
@@ -2366,6 +2889,14 @@ void MCP_GT_GameStarted(void)
  Pending.clear();
  LastStopReason.clear();
  TempBPsSet = false;
+ EvLog.clear();
+ EvLogDropped = 0;
+ EvLogCategories = 0;
+ AccessLog.clear();
+ AccessAggs.clear();
+ AccessLogDropped = 0;
+ AccessTotal = 0;
+ AccessLogOn = false;
  CurFrame = MCP_Frame{ nullptr, nullptr, nullptr };
  GameRunning.store(true);
 }
@@ -2373,6 +2904,10 @@ void MCP_GT_GameStarted(void)
 void MCP_GT_GameClosing(void)
 {
  GameRunning.store(false);
+
+ // The system stops its logs when the game closes (its debugger is torn down).
+ EvLogCategories = 0;
+ AccessLogOn = false;
 
  std::lock_guard<std::mutex> lock(QMutex);
 
@@ -2407,7 +2942,7 @@ static const char* const ServerInstructions =
  "Typical use: pause, then step/step_over/run_to, disassemble, get_registers, read_memory; add_breakpoint (pc/read/write) then resume and wait_for_break; "
  "run_frames then screenshot to see the game; press_buttons (or hold_buttons/release_buttons) to play it, with button names from list_inputs.  Addresses are hex strings such as \"0x06004000\".  "
  "Saturn: two SH-2 CPUs (the debugger follows one; see set_active_cpu), text is usually Shift-JIS (read_memory format=text, search_memory text=...), "
- "high work RAM is at 0x06000000, low work RAM at 0x00200000, VDP2 VRAM at 0x05E00000.";
+ "high work RAM is at 0x06000000, low work RAM at 0x00200000, VDP2 VRAM at 0x05E00000.  To trace data from the disc: event_log_start (cd, dma) shows which disc file each CD transfer carried and where it went; access_log_start finds the code that reads or writes a buffer; dump_memory writes memory to files for scripts.";
 
 static Value ToolResult(const JobPtr& job)
 {
