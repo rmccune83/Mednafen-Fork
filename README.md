@@ -67,7 +67,8 @@ The other deinterlacers are still available. Set `video.deinterlacer weave` to g
 
 An optional [Model Context Protocol](https://modelcontextprotocol.io/) server lets an AI assistant such as Claude Code use Mednafen's debugger while you play. It was made for translating and reverse engineering Saturn games. The assistant can:
 
-- pause, step, step over, run to an address, and run a number of frames
+- load and close games, and fast-forward through intros, up to unthrottled
+- pause, resume, step, step over, run to an address, run a number of frames, and reset
 - set PC, read and write breakpoints (the same ones the debugger overlay, Alt+D, shows)
 - read registers of either SH-2, the SCU, CD block, VDP1 and VDP2
 - read, write and search memory, including Shift-JIS text
@@ -77,14 +78,18 @@ An optional [Model Context Protocol](https://modelcontextprotocol.io/) server le
 - dump memory to files and load files into memory
 - draw VRAM or any memory as tiles in colour RAM colours (to find a font and its format), show each background layer's map as character numbers, and list the VDP1 sprites with their patterns
 
-The server is off by default. It listens only on 127.0.0.1, so only programs on your computer can connect. To connect Claude Code:
+The server is off by default. It listens only on 127.0.0.1, so only programs on your computer can connect. To start Mednafen with it and connect Claude Code:
 
 ```
 mednafen -mcp.enable 1 "game.cue"
 claude mcp add --transport http mednafen http://127.0.0.1:8765/mcp
 ```
 
-Tool list, behaviour and limitations: [Documentation/mcp-server.md](Documentation/mcp-server.md).
+The game can be left off the command line. `mednafen -mcp.enable 1` then starts with no game, and the assistant loads one with `load_game`. The port is set by `mcp.port` (default 8765). For a run with no window or sound, see [Without sound, or without a window](Documentation/mcp-server.md#without-sound-or-without-a-window).
+
+The server has no password. While it is on, any program on your computer can connect, and the debugger can read and write emulated memory and save state files to any path. Turn it off when you are not using it. It refuses requests whose `Host` or `Origin` header is not `localhost`, `127.0.0.1` or `[::1]`, which stops web pages in a browser from using it.
+
+The 42 tools, their arguments and their limits are in [Documentation/mcp-server.md](Documentation/mcp-server.md).
 
 ## Settings
 
@@ -166,7 +171,7 @@ make -j"$(nproc)"
 ./src/mednafen
 ```
 
-The Linux build compiles and links, and `mednafen -help` runs. It has not been run with games, so the GPU renderer on Linux is untested.
+The Linux build compiles and links, and `mednafen -help` runs, but that was before the MCP server was added. The MCP server's files compile; the build with it has not been linked or run. It has not been run with games, so the GPU renderer on Linux is untested.
 
 ## Status
 
@@ -185,6 +190,7 @@ At scale 1, the GPU renderer's output matched the software VDP1 exactly in Zen N
 - The light gun crosshair is not adapted to enlarged output.
 - If the CPU writes to a framebuffer during a drawing pass, or a pass is aborted, that framebuffer is shown from the software renderer until the next complete pass into it.
 - Only the SDL video driver and OpenGL 3.3 are supported.
+- The MCP server has been tested on Windows only, with Saturn games, through curl and a Python MCP client. Its breakpoints and access log do not see DMA transfers.
 
 ## License
 

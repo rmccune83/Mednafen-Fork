@@ -1298,3 +1298,30 @@ The Windows zip was extracted and `mednafen.exe -help` printed the full help. On
 - The Linux build's `-help` ran with a fresh home folder, not with the user's settings.
 - Translations are not in the Windows zip: its build disables NLS (see M1).
 - No BIOS or firmware is in either package.
+
+---
+
+## Release 1.32.1.2: MCP server, README
+
+**Date:** 2026-12-17
+**Status:** Windows x86_64 package built from the code at `255677d` (unchanged since the build), tagged `1.32.1.2` on the README commit. Linux not rebuilt for this release: the Linux tarball from 2026-12-15 predates the MCP server.
+
+### Changes
+
+- `README.md`: the MCP section now lists `load_game`, `close_game`, fast-forward and reset; says the game can be left off the command line; points to the headless setup; and states that the server has no password. The Linux section says the MCP files compile but the build with them has not been linked or run. Known limitations say the MCP server was tested on Windows only and that its breakpoints and access log do not see DMA.
+- `mswin/package-msys2.sh` was run with the version on the command line (`1.32.1.2`). With no argument it takes the version from `Documentation/modules.def`, which says `1.32.1`, so the zip would have carried the same name as the 2026-12-15 build.
+
+### Results
+
+| Check | Result |
+|---|---|
+| Rebuild with `mswin/build-msys2.sh` | Exit 0, no errors; make had nothing to rebuild, so the binary matches the current source |
+| Package | `mednafen-1.32.1.2-win64.zip`, 47 entries, 8,952,887 bytes, SHA-256 `66a72c7d49385861b7f6b12917473b50940fc64b6ce951f69d9365872acd15f2` |
+| Packaged binary, extracted to an empty folder, headless, MCP on port 8798 | `initialize` returns version 1.32.1, `tools/list` 42 tools, `get_status` says no game is loaded |
+| Build-tree binary, headless, MCP on port 8799 | `load_game` (Zen Nihon Pro Wres, Rev A), `fast_forward` `"max"`, `run_frames` 1500, `screenshot` shows the title screen at 704x480 |
+
+### Not verified
+
+- Claude Code connecting to the server; the tests used curl and a Python MCP client, as before.
+- Any game on Linux, and the MCP server on Linux.
+- Mednafen's own config (`%USERPROFILE%\.mednafen\mednafen.cfg`) was not touched: the test instances used a scratch `MEDNAFEN_HOME`.
