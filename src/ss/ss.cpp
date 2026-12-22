@@ -50,6 +50,7 @@ using namespace Mednafen;
 #include "cdb.h"
 #include "vdp1.h"
 #include "vdp1_hwr.h"
+#include "subpix.h"
 #include "vdp2.h"
 #include "scu.h"
 #include "cart.h"
@@ -461,6 +462,7 @@ void SS_SetPhysMemMap(uint32 Astart, uint32 Aend, uint16* ptr, uint32 length, bo
 }
 
 #include "sh7095.inc"
+#include "subpix.inc"
 
 //
 // Running is:
@@ -695,7 +697,7 @@ void SS_RequestMLExit(void)
  #pragma GCC push_options
  #pragma GCC optimize("O2,no-unroll-loops,no-peel-loops,no-crossjumping")
 #endif
-template<bool EmulateICache, bool DebugMode>
+template<bool EmulateICache, bool DebugMode, bool FollowSubPix>
 static INLINE int32 RunLoop_INLINE(EmulateSpecStruct* espec)
 {
  sscpu_timestamp_t eff_ts = 0;
@@ -721,6 +723,9 @@ static INLINE int32 RunLoop_INLINE(EmulateSpecStruct* espec)
      DBG_CPUHandler<0>();
     }
 
+    if(FollowSubPix)
+     SUBPIX_Follow<0>();
+
     CPU[0].Step<0, EmulateICache, DebugMode>();
     CPU[0].DMA_BusTimingKludge();
 
@@ -737,6 +742,9 @@ static INLINE int32 RunLoop_INLINE(EmulateSpecStruct* espec)
      {
       if(DebugMode)
        DBG_CPUHandler<1>();
+
+      if(FollowSubPix)
+       SUBPIX_Follow<1>();
 
       CPU[1].Step<1, false, DebugMode>();
      }
@@ -755,16 +763,16 @@ static INLINE int32 RunLoop_INLINE(EmulateSpecStruct* espec)
  return eff_ts;
 }
 
-template<bool EmulateICache>
+template<bool EmulateICache, bool FollowSubPix>
 static NO_INLINE MDFN_HOT int32 RunLoop(EmulateSpecStruct* espec)
 {
- return RunLoop_INLINE<EmulateICache, false>(espec);
+ return RunLoop_INLINE<EmulateICache, false, FollowSubPix>(espec);
 }
 
-template<bool EmulateICache>
+template<bool EmulateICache, bool FollowSubPix>
 static NO_INLINE MDFN_COLD int32 RunLoop_Debug(EmulateSpecStruct* espec)
 {
- return RunLoop_INLINE<EmulateICache, true>(espec);
+ return RunLoop_INLINE<EmulateICache, true, FollowSubPix>(espec);
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -775,6 +783,7 @@ static NO_INLINE MDFN_COLD int32 RunLoop_Debug(EmulateSpecStruct* espec)
 void SS_Reset(bool powering_up)
 {
  SH7095_BusLock = 0;
+ SUBPIX_Reset();
 
  if(powering_up)
  {
@@ -875,18 +884,26 @@ static void Emulate(EmulateSpecStruct* espec_arg)
  //
  //
 #ifdef WANT_DEBUGGER
- #define RLTDAT(eic) RunLoop_Debug<eic>
+ #define RLTDAT(eic, fsp) RunLoop_Debug<eic, fsp>
 #else
- #define RLTDAT(eic) RunLoop<eic>
+ #define RLTDAT(eic, fsp) RunLoop<eic, fsp>
 #endif
- static int32 (*const rltab[2][2])(EmulateSpecStruct*) =
+ static int32 (*const rltab[2][2][2])(EmulateSpecStruct*) =
  {
-  //DebugMode=false  DebugMode=true
-  { RunLoop<false>, RLTDAT(false) },	// EmulateICache=false
-  { RunLoop<true>,  RLTDAT(true)  },	// EmulateICache=true
+  // FollowSubPix=false
+  {
+   //DebugMode=false        DebugMode=true
+   { RunLoop<false, false>, RLTDAT(false, false) },	// EmulateICache=false
+   { RunLoop<true, false>,  RLTDAT(true, false)  },	// EmulateICache=true
+  },
+  // FollowSubPix=true
+  {
+   { RunLoop<false, true>,  RLTDAT(false, true)  },
+   { RunLoop<true, true>,   RLTDAT(true, true)   },
+  }
  };
 #undef RLTDAT
- end_ts = rltab[NeedEmuICache][DBG_NeedCPUHooks()](espec);
+ end_ts = rltab[SUBPIX_Active][NeedEmuICache][DBG_NeedCPUHooks()](espec);
  assert(end_ts >= 0);
  ForceEventUpdates(end_ts);
  //
@@ -989,6 +1006,7 @@ static MDFN_COLD void Cleanup(void)
  CART_Kill();
 
  DBG_Kill();
+ SUBPIX_Kill();
  VDP1::HWR_Kill();
  VDP1::Kill();
  VDP2::Kill();
@@ -1515,7 +1533,9 @@ static void MDFN_COLD InitCommon(unsigned cpucache_emumode, unsigned horrible_ha
   STVIO_Init(sgi);
 
  VDP1::Init();
- VDP1::HWR_Init(MDFN_GetSettingUI("ss.vdp1.renderer"), MDFN_GetSettingUI("ss.vdp1.scale"), MDFN_GetSettingB("ss.vdp1.fill_gaps"), MDFN_GetSettingB("ss.vdp1.triangles"), MDFN_GetSettingB("ss.vdp1.mesh_blend"));
+ VDP1::HWR_Init(MDFN_GetSettingUI("ss.vdp1.renderer"), MDFN_GetSettingUI("ss.vdp1.scale"), MDFN_GetSettingB("ss.vdp1.fill_gaps"), MDFN_GetSettingB("ss.vdp1.triangles"), MDFN_GetSettingB("ss.vdp1.mesh_blend"), MDFN_GetSettingB("ss.vdp1.subpixel"));
+ // Only the hardware renderer has a use for it, and only when what it draws is displayed.
+ SUBPIX_Init(VDP1::HWR_Active && MDFN_GetSettingUI("ss.vdp1.scale") > 1 && MDFN_GetSettingB("ss.vdp1.subpixel"));
  VDP2::Init(PAL, vdp2_affinity);
  CDB_Init();
  SOUND_Init(cart_type == CART_STV);
@@ -2218,6 +2238,7 @@ static MDFN_COLD void StateAction(StateMem* sm, const unsigned load, const bool 
 
   CPU[0].PostStateLoad(load, RecordedNeedEmuICache, NeedEmuICache);
   CPU[1].PostStateLoad(load, RecordedNeedEmuICache, NeedEmuICache);
+  SUBPIX_Reset();
  }
 }
 
@@ -2521,6 +2542,7 @@ static const MDFNSetting SSSettings[] =
  { "ss.vdp1.scale", MDFNSF_NOFLAGS, gettext_noop("VDP1 OpenGL renderer resolution multiplier."), gettext_noop("Only has an effect with \"ss.vdp1.renderer opengl\".  At 1, the OpenGL renderer's output is only compared against the software renderer's, and is not displayed.  At 2 and above, sprites and polygons are drawn that many times larger in each direction and displayed in place of the software renderer's wherever possible; the rest of the picture is enlarged to match.  The emulated system is not affected.  Experimental.  Takes effect when a game is loaded."), MDFNST_UINT, "1", "1", "8" },
  { "ss.vdp1.fill_gaps", MDFNSF_NOFLAGS, gettext_noop("Fill small gaps between primitives when the VDP1 resolution multiplier is above 1."), gettext_noop("Pixels that nothing drew, with drawn pixels less than one original pixel apart on both sides, are given the value of one of those neighbors when the picture is displayed.  Such gaps come from polygons whose edges only meet after rounding to whole original pixels.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
  { "ss.vdp1.triangles", MDFNSF_NOFLAGS, gettext_noop("Draw opaque sprites and polygons as triangles when the VDP1 resolution multiplier is above 1(experimental)."), gettext_noop("Experimental, with known faults in some games.  Much faster than drawing them line by line, as the VDP1 does.  Textures and Gouraud shading follow the VDP1's stepping rules at the higher resolution, and polygons that share edges meet without gaps.  Sprites and polygons that read the framebuffer(half-transparency, shadow, MSB on), and a few unusual ones, are still drawn line by line.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
+ { "ss.vdp1.subpixel", MDFNSF_NOFLAGS, gettext_noop("Keep polygon edges from wobbling when the VDP1 resolution multiplier is above 1."), gettext_noop("The VDP1 only takes whole pixels, so games round the corners of their polygons, and in an enlarged picture the edges of anything that moves step and wobble.  With this on, the calculations both SH-2 CPUs make are followed to find what was rounded away, and polygons, distorted sprites and lines are drawn at the positions the game calculated.  Holes less than one original pixel wide where nothing was drawn, such as where a game left out a polygon that rounded to nothing, are filled when the picture is displayed.  Works for any game that calculates its vertices with the SH-2s; vertices for which nothing is found are drawn as before, as are normal and scaled sprites.  Slows emulation down by about 10 to 15 percent.  An enhancement, not what the hardware does; the emulated system is not affected.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
  { "ss.vdp1.mesh_blend", MDFNSF_NOFLAGS, gettext_noop("Draw mesh sprites and polygons half-transparent when the VDP1 resolution multiplier is above 1."), gettext_noop("Games use the VDP1's mesh mode(every other pixel, in a checkerboard) for shadows and see-through effects.  With this on, they're shown half-transparent instead: mixed half and half with what's under them, in the VDP1 framebuffer where both are RGB colors, and otherwise(palette colors, or background layers under them) when the VDP2 puts the picture together, by averaging each pixel of the mesh with the one beside it.  Mesh sprites and polygons are then drawn line by line.  An enhancement, not what the hardware does.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
 
  { "ss.affinity.vdp2", MDFNSF_NOFLAGS, gettext_noop("VDP2 rendering thread CPU affinity mask."), gettext_noop("Set to 0 to disable changing affinity."), MDFNST_UINT, "0", "0x0000000000000000", "0xFFFFFFFFFFFFFFFF" },

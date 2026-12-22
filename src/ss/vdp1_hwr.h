@@ -57,7 +57,7 @@ MDFN_HIDE extern int64 HWR_EmuWaitUS;
 // mesh_blend: draw mesh sprites and polygons half-transparent instead of as a checkerboard where possible; only has an
 // effect when scale is more than 1.
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend) MDFN_COLD;
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel) MDFN_COLD;
 void HWR_Kill(void) MDFN_COLD;
 
 // Discards any capture in progress(reset, save state load).
@@ -67,8 +67,8 @@ void HWR_Invalidate(void);
 void HWR_PassBegin(void);
 
 // Called once for each drawing command, after the software renderer's setup for the command has run, and before
-// any of its pixels are drawn.
-void HWR_CmdBegin(const uint16* cmd_data);
+// any of its pixels are drawn.  cmd_addr: where the command was fetched from, as an index into VRAM[].
+void HWR_CmdBegin(const uint16* cmd_data, const uint32 cmd_addr);
 
 // Called once for each drawing command, after the software renderer has drawn all of its pixels.
 void HWR_CmdEnd(const uint16* cmd_data);

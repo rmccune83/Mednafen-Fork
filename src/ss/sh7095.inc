@@ -562,6 +562,9 @@ INLINE void SH7095::DMA_DoTransfer(unsigned ch)
 	 buffer = BSC_BusRead<uint8>(sar & 0x07FFFFFF, false, &DMA_Timestamp);
 	 BSC_BusWrite<uint8>(dar & 0x07FFFFFF, buffer, false, &DMA_Timestamp);
 
+	 if(MDFN_UNLIKELY(SUBPIX_Active))
+	  SUBPIX_DMACopy(sar, dar, 1);
+
 	 sar += ainc[0][sm];
  	 dar += ainc[0][dm];
 	 tcr = (tcr - 1) & 0xFFFFFF;
@@ -574,6 +577,9 @@ INLINE void SH7095::DMA_DoTransfer(unsigned ch)
 
 	 buffer = BSC_BusRead<uint16>(sar & 0x07FFFFFE, false, &DMA_Timestamp);
 	 BSC_BusWrite<uint16>(dar & 0x07FFFFFE, buffer, false, &DMA_Timestamp);
+
+	 if(MDFN_UNLIKELY(SUBPIX_Active))
+	  SUBPIX_DMACopy(sar, dar, 2);
 
 	 if(MDFN_UNLIKELY((sar | dar) & 0x1))
 	 {
@@ -595,6 +601,9 @@ INLINE void SH7095::DMA_DoTransfer(unsigned ch)
 
 	 buffer = BSC_BusRead<uint32>(sar & 0x07FFFFFC, false, &DMA_Timestamp);
 	 BSC_BusWrite<uint32>(dar & 0x07FFFFFC, buffer, false, &DMA_Timestamp);
+
+	 if(MDFN_UNLIKELY(SUBPIX_Active))
+	  SUBPIX_DMACopy(sar, dar, 4);
 
 	 if(MDFN_UNLIKELY((sar | dar) & 0x3))
 	 {
@@ -632,6 +641,10 @@ INLINE void SH7095::DMA_DoTransfer(unsigned ch)
 	 for(unsigned i = 0; i < 4; i++)
 	 {
 	  BSC_BusWrite<uint32>(dar & 0x07FFFFFC, buffer[i], false, &DMA_Timestamp);
+
+	  if(MDFN_UNLIKELY(SUBPIX_Active))
+	   SUBPIX_DMACopy(sar - 0x10 + (i << 2), dar, 4);
+
 	  dar += ainc[2][dm];
 	  tcr = (tcr - 1) & 0xFFFFFF;
 	  if(MDFN_UNLIKELY(!tcr))

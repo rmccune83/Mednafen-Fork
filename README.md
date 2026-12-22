@@ -48,6 +48,20 @@ Games use the VDP1's mesh mode (every other pixel, in a checkerboard) for shadow
 
 This is an enhancement and not what the Saturn hardware does.
 
+### Steady polygon edges (enhancement)
+
+`ss.vdp1.subpixel`
+
+The Saturn's VDP1 only accepts whole-pixel positions, so games round the corners of their polygons. In an enlarged picture this makes edges step and wobble while they move, for example where the grass meets the wall in Sega Touring Car Championship. With this on, the emulator follows the games' own calculations on both SH-2 CPUs, works out what was rounded away, and draws polygons, distorted sprites and lines at the positions the game calculated.
+
+- It is not tied to particular games. In the six 3D games tested, 98% or more of the corner coordinates were recovered.
+- Corners it cannot recover are drawn as before. That includes games that calculate them with the SCU DSP.
+- Normal and scaled sprites, which most 2D games use, are left alone and still move in whole original pixels.
+- Holes less than one original pixel wide that nothing was drawn into are filled, because games leave out polygons that round to nothing.
+- It slowed emulation by 10 to 13% in the two games measured.
+
+This is an enhancement and not what the Saturn hardware does. The emulated state and savestates are not affected.
+
 ### Adaptive deinterlacer (default)
 
 `video.deinterlacer adaptive`
@@ -100,11 +114,12 @@ The 42 tools, their arguments and their limits are in [Documentation/mcp-server.
 | `ss.vdp1.fill_gaps` | 0 or 1 | `0` | Fills small cracks in the enlarged picture. |
 | `ss.vdp1.triangles` | 0 or 1 | `0` | Experimental. Draws opaque sprites and polygons as triangles. |
 | `ss.vdp1.mesh_blend` | 0 or 1 | `0` | Draws mesh shadows and see-through effects half-transparent. |
+| `ss.vdp1.subpixel` | 0 or 1 | `0` | Keeps the edges of moving polygons from stepping and wobbling in the enlarged picture. |
 | `video.deinterlacer` | `weave`, `bob`, `bob_offset`, `blend`, `blend_rg`, `adaptive` | `adaptive` | Deinterlacing for interlaced video. Upstream's default is `weave`. |
 | `mcp.enable` | 0 or 1 | `0` | Starts the MCP debug server on 127.0.0.1. Takes effect at startup. |
 | `mcp.port` | 1 to 65535 | `8765` | The MCP server's TCP port. |
 
-The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles` and `mesh_blend` only have an effect with `renderer opengl` and `scale` 2 or above.
+The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend` and `subpixel` only have an effect with `renderer opengl` and `scale` 2 or above.
 
 Example:
 
@@ -185,7 +200,7 @@ At scale 1, the GPU renderer's output matched the software VDP1 exactly in Zen N
 ## Known limitations
 
 - Triangle drawing has known faults in some games and is off by default.
-- Polygon corners are kept on whole original pixels, as the Saturn gives them. In some games, such as Sega Touring Car Championship, enlarged polygon edges step or wobble while moving (seen at 4x). Other emulators that upscale exhibit the same problem.
+- Enlarged polygon edges step or wobble while moving unless `ss.vdp1.subpixel` is on, because the Saturn gives polygon corners as whole original pixels. With it on, normal and scaled sprites still move in whole original pixels, and a few stray dots can appear in the first frames after a state is loaded.
 - Horizontal blend (`ss.h_blend`) is not applied above scale 1.
 - The light gun crosshair is not adapted to enlarged output.
 - If the CPU writes to a framebuffer during a drawing pass, or a pass is aborted, that framebuffer is shown from the software renderer until the next complete pass into it.

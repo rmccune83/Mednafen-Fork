@@ -18,7 +18,7 @@ Standing requirements:
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Linux: compiles (2026-12-15, WSL2), not run. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Linux: compiles (2026-12-15), not run; other GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
-| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
+| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Polygon edges can be kept from wobbling (`ss.vdp1.subpixel`, off by default, 2026-12-22; last entry). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
@@ -1236,7 +1236,7 @@ Started 2026-12-05. The installer is in the libretro tree under `tools/batocera/
 
 ### Status
 
-Investigated 2026-12-05 after the user saw it on Batocera at 4x; noted, nothing changed. Decision: leave it for now and keep it documented as a limit of enlarged output.
+Fixed in the fork on 2026-12-22 by the option `ss.vdp1.subpixel`; see the entry "Sub-pixel polygon corners" at the end. The libretro core still has the problem. The rest of this note is as written on 2026-12-05, when it was investigated after the user saw it on Batocera at 4x and left as a documented limit.
 
 ### What is seen
 
@@ -1258,7 +1258,9 @@ Headless runner (Windows, `RUNNER_PRESS` through the first-boot screens to the r
 
 The software renderer at 1x makes the same jumps on the same frames (boundary rows times 4 within the 1x staircase), so the enlarged renderer adds no movement of its own. The 4x boundary between the jumps is a straight line (one output row per about 11 columns). Analysis of the 4x frame: the sky is all flat 4x4 blocks (a VDP2 layer), the grass, wall and distant road have detail finer than a 1x pixel, so both sides of the edge are enlarged VDP1 polygons. A one-pixel teal line along parts of the boundary was seen and not explained.
 
-### Options (none taken)
+### Options (none taken at the time)
+
+Correction, 2026-12-22: option 1's "not possible" was wrong. The calculations can be followed on the SH-2s in general, without knowing the engine; option 2's shadow values are what was built, for all games instead of one.
 
 1. A general fix is not possible from the VDP1 side: the fraction is discarded in the game's own code. PS1 emulators recover it with PGXP because all PS1 geometry goes through the GTE; Saturn games do theirs in SH-2 code (some with the SCU DSP), different in every engine. No Saturn emulator with such a fix was found (searched 2026-12-05).
 2. A per-game fix for this one game may be possible: find where it turns positions into screen coordinates, keep the fraction (shadow values through the SH-2), and give it to the GPU renderer as an enhancement option. First step, with no change to the core: trace which instructions write the command table's corner coordinates and where the values come from. A division result used almost directly would make it plausible; much arithmetic in between would not. Costs speed and covers one engine.
@@ -1325,3 +1327,81 @@ The Windows zip was extracted and `mednafen.exe -help` printed the full help. On
 - Claude Code connecting to the server; the tests used curl and a Python MCP client, as before.
 - Any game on Linux, and the MCP server on Linux.
 - Mednafen's own config (`%USERPROFILE%\.mednafen\mednafen.cfg`) was not touched: the test instances used a scratch `MEDNAFEN_HOME`.
+
+---
+
+## Sub-pixel polygon corners (`ss.vdp1.subpixel`)
+
+**Date:** 2026-12-22
+**Status:** done on Windows (MSYS2 MINGW64, AMD RX 9070 XT), not committed. Emulated state identical to the previous binary in seven games. Off by default. Not built on Linux and not ported to the libretro core. No person has watched it in motion yet.
+
+Removes the stepping and wobbling of enlarged polygon edges described in "Note: polygon corners on whole pixels at scale above 1", for any game that calculates its corners on the SH-2s.
+
+### How it works
+
+- **An observer on the SH-2s.** Before each instruction on either CPU, a tracker works out the effect of that instruction on a "correction": the part of a value that rounding has lost. Corrections are kept beside every register, every halfword of work RAM and every halfword of VDP1 VRAM, and copied by the SH-2 and SCU DMA units. Nothing the emulated system can see is read back from them.
+- **Self-checking.** Each correction is stored with the integer it belongs to and is ignored if the integer there now is different, so an instruction that is not followed normally loses the correction instead of leaving a wrong one on a changed value (the exception is a new value that happens to equal the old one; the error is then limited to `SUBPIX_MAX`, 7 pixels, and none was seen).
+- **At the VDP1,** the renderer takes the corrections of a command's corner coordinates and adds them before multiplying by N. The software VDP1 never sees them.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/subpix.h`, `src/ss/subpix.inc` (new) | The tracker. `subpix.inc` is included by `ss.cpp`, so no makefile change. |
+| `src/ss/ss.cpp` | The setting; a `FollowSubPix` template parameter on `RunLoop`, so the loop used when the option is off has no added code; reset, init and kill. |
+| `src/ss/sh7095s_rsu.inc` | Follows the slave CPU in the full cache emulation loop. |
+| `src/ss/sh7095.inc`, `src/ss/scu.inc` | DMA copies corrections along with the data. |
+| `src/ss/vdp1.cpp`, `src/ss/vdp1_hwr.h` | The command's VRAM address is passed to `HWR_CmdBegin()`; `HWR_Init()` has a `subpixel` parameter. |
+| `src/ss/vdp1_hwr.cpp` | Corners with fractions in both drawing modes, the undrawn-only gap fill, and a line in the statistics with the share of coordinates known. |
+
+### Findings
+
+- **Software division has to be followed as a whole.** Sonic R divides with `DIV0S`/`DIV1`/`ROTCL` sequences. Followed one instruction at a time, `ROTCL` doubled the correction on every step, and only 8.5% of the race's coordinates were known. The tracker now recognises the sequence and works out the lost fraction from the dividend and divisor.
+- **Values updated every frame drift.** With `position += step`, the corrections kept adding up until they were rejected: coverage fell to about 50% within a minute in Sonic R and Touring Car. Each correction now carries the frame it came from, and corrections from different frames are never added together; the current frame's wins.
+- **Where a frame begins matters.** Taking the VDP1's drawing start as the boundary cut through the next frame's calculations in Sonic R and opened gaps in Sonic's head. When the corners reach VRAM in one short burst (under a quarter of the interval between draws), the boundary is now the first corner written. Which case applies is learned from the previous frame, so a few dots can appear just after a state is loaded.
+- **Real corrections can exceed one pixel.** Sonic R's coarse world units give up to 4.4 pixels near the camera, so the limit is 7 (`SUBPIX_MAX`). A limit of 2 rejected real ones.
+- **Games leave out polygons of zero height.** With exact corners those leave holes. `ss.vdp1.fill_gaps` closes them but also fills over thin polygons drawn earlier, which cut notches in edges. With `subpixel` on and `fill_gaps` off, the output pass fills only pixels that nothing drew, less than one original pixel wide, between two different primitives.
+- **Triangles mode** widened every polygon by half an original pixel. For exact corners it is half an enlarged pixel, otherwise the joints showed as steps.
+- **Normal and scaled sprites are left out on purpose,** because moving the tiles of a 2D picture separately could open seams between them.
+
+### Results
+
+At 4x unless stated. "Before" is the binary built before this work.
+
+| Check | Result |
+|---|---|
+| Emulated state after 600 frames: before, off, on, and on with `triangles` and `mesh_blend` | Identical in all seven games, apart from `SOUND run_until_time`, which also varies between runs of the binary from before |
+| Emulated state after 3,600 frames, Sonic R and Touring Car | Identical |
+| Setting off against before, pixels (Touring Car line by line, Sonic R triangles) | Every picture matches one the binary from before produces. Single-stepping gives either of two pictures from run to run, in both binaries |
+| Waku Waku 7 (2D), off against on, 60 frames | 0 pixels different |
+| Full cache emulation, forced on for the test | Touring Car 99.58% and Sonic R 96.79% of coordinates known, state identical |
+| Straightness of the wall/grass edge in Touring Car, 14 frames, off to on | Largest bend, average: 0.20 to 0.09 original pixels; worst frame: 1.0 to 0.3. RMS distance from a straight line: 0.131 to 0.091, of which the 4x pixel grid alone gives about 0.07 |
+| 2x and 8x, Touring Car, 40 frames each | Pictures looked at, intact |
+
+| Game | Coordinates known |
+|---|---|
+| Sega Touring Car Championship | 99.63% |
+| Sonic R | 99.17% |
+| Burning Rangers | 98.98% |
+| Zen Nihon Pro Wres featuring Virtua | 98.50% |
+| Choro Q Park | 99.34% |
+| Tactics Formula | 99.83% |
+| Waku Waku 7 (2D, normal and scaled sprites) | 0%, as expected |
+
+| Speed, best of 3 (fps) | Before | Off | On | Cost of on, against off |
+|---|---|---|---|---|
+| Touring Car | 178.7 | 181.8 | 163.2 | 10% |
+| Sonic R | 238.1 | 239.8 | 209.8 | 13% |
+
+### Known limits
+
+- Not followed: the SCU DSP, and byte moves, `SWAP.B`, `ROTL` and `ROTR`. Coordinates that go through them are drawn as before.
+- A game that writes commands straight to VRAM while the VDP1 starts drawing by itself every field can get a frame boundary in the middle of its calculations. Tiny mismatches between neighbouring polygons are then possible. Not seen in the games tried.
+- In triangles mode Touring Car shows a dark line across the road beside the car, where two road polygons meet (cause not traced). It is there with the option off as a solid line; with it on, dashes remain. Not present in the line-by-line mode.
+- Texture swimming on large close polygons is a separate effect and has not changed.
+
+### Not verified
+
+- The Linux build, and any GPU other than the RX 9070 XT. In particular the Intel laptop, where the emulation has less speed to spare.
+- Games that need full cache emulation in normal use, and games that calculate corners with the SCU DSP.
+- Scales 3, 5, 6 and 7.

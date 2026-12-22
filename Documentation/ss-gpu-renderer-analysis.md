@@ -346,6 +346,7 @@ A first version of both exists; the milestone log has the details and the measur
 - **The framebuffer lifecycle is not mirrored event by event.** Instead, the software framebuffer is compared with a copy taken when the last GPU pass into it ended. Equal means the GPU's enlarged framebuffer is current; anything else re-seeds it from the software framebuffer. One hook was added (`HWR_FrameStart`), none for erase.
 - **VDP2 mixing was not rewritten.** Each line is drawn as before; where enlarged sprite rows exist, the other layers' line buffers are widened and the existing sprite decode and `MixIt` run once per output row.
 - **Settings:** `ss.vdp1.scale` and `ss.vdp1.fill_gaps`.
+- **Corner positions:** whole original pixels, as the game gives them, unless `ss.vdp1.subpixel` is on (2026-12-22). That option recovers the fractions from the games' SH-2 calculations; see the milestone log.
 
 ### Gaps at higher resolution
 

@@ -63,6 +63,7 @@
 #include "vdp1.h"
 #include "vdp1_common.h"
 #include "vdp1_hwr.h"
+#include "subpix.h"
 
 #include <atomic>
 #include <vector>
@@ -140,7 +141,8 @@ enum
  PR_UX0, PR_UY0, PR_UX1, PR_UY1,	// User clip, as stored(13 bits).
  PR_FLAGS,
  PR_CLUT,		// Color lookup table as latched by the VDP1, 16 words(sprites in color mode 1 only).
- PR_SETUP = PR_CLUT + 16,	// PrimSetup(sprites and polygons only).
+ PR_FRAC = PR_CLUT + 16,	// What the game rounded away from the 8 coordinates("ss.vdp1.subpixel"); see SUBPIX_GetVRAM().
+ PR_SETUP = PR_FRAC + 8,	// PrimSetup(sprites and polygons only).
  //
  PR__COUNT = PR_SETUP + PrimSetupWords
 };
@@ -170,6 +172,13 @@ static struct
  bool textured;	// A sprite the GPU path took; VRAM writes while it's being drawn need to be placed.
  bool eos;	// State of FBCR's even/odd coordinate select bit as the render thread knows it for this sprite.
 } Pending;
+
+static struct
+{
+ uint64 total;		// Vertex coordinates of polygons, distorted sprites, and lines.
+ uint64 known;		// ...with a known fraction
+ uint64 nonzero;	// ...other than 0.
+} FracStats;
 
 static uint32 PassesSkipped;
 static uint32 PassesSinceReport;
@@ -311,7 +320,14 @@ static void ApplyForceModes(void)
 // the framebuffer can be written to a file instead, by setting HWR_DumpRequest to non-zero(from a debugger).
 //
 static unsigned Scale = 1;
-static bool FillGaps = false;
+// Which gaps the output pass fills; see OutPix() and FillUndrawn().
+enum
+{
+ FILL_NONE = 0,
+ FILL_ALL = 1,		// "ss.vdp1.fill_gaps"
+ FILL_UNDRAWN = 2	// Only pixels that nothing drew("ss.vdp1.subpixel" by itself).
+};
+static unsigned FillGaps = FILL_NONE;
 
 // At scale above 1, opaque sprites and polygons are drawn as triangles instead of line by line; see TriVertexShaderSrc.
 static bool Triangles = false;
@@ -674,10 +690,35 @@ static void AppendFallback(const uint16* cmd)
 }
 
 //
+// "ss.vdp1.subpixel": fractions of the vertices' coordinates, SUBPIX_UNKNOWN where there aren't any.
+//
+static void GetFractions(const uint16* cmd, const uint32 cmd_addr, int16* const f)
+{
+ const unsigned type = cmd[0] & 0x7;
+
+ for(unsigned i = 0; i < 8; i++)
+  f[i] = SUBPIX_UNKNOWN;
+
+ if(!SUBPIX_Active || type < 0x2)
+  return;
+
+ const unsigned count = (type == 0x6) ? 4 : 8;
+
+ SUBPIX_GetVRAM(cmd_addr + 0x6, &cmd[0x6], count, f);
+
+ for(unsigned i = 0; i < count; i++)
+ {
+  FracStats.total++;
+  FracStats.known += (f[i] != SUBPIX_UNKNOWN);
+  FracStats.nonzero += (f[i] != SUBPIX_UNKNOWN && f[i] != 0);
+ }
+}
+
+//
 // Decides if a drawing command is something the GPU path handles, and if so, records it.
 // Returns true if the command is taken care of(which includes it not drawing anything at all).
 //
-static bool SetupPrim(const uint16* cmd)
+static bool SetupPrim(const uint16* cmd, const uint32 cmd_addr)
 {
  const uint16 mode = cmd[0x2];
 
@@ -766,6 +807,8 @@ static bool SetupPrim(const uint16* cmd)
  else
   memset(&r[PR_CLUT], 0, 16 * sizeof(uint16));
 
+ GetFractions(cmd, cmd_addr, (int16*)&r[PR_FRAC]);
+
  if((cmd[0] & 0x7) <= 0x4)
  {
   PrimSetup ps;
@@ -817,6 +860,9 @@ static void PrintStats(void)
   MDFN_printf("[VDP1-HWR]  primitives drawn as triangles: %llu of %llu; sprites and polygons drawn line by line because they read the framebuffer=%llu, VRAM was written while drawing=%llu, texture mode=%llu, end codes=%llu, no area=%llu, not convex=%llu\n", (unsigned long long)s.tri_prims, (unsigned long long)s.prims,
 	(unsigned long long)s.tri_rejects[0], (unsigned long long)s.tri_rejects[1], (unsigned long long)s.tri_rejects[2], (unsigned long long)s.tri_rejects[3], (unsigned long long)s.tri_rejects[4], (unsigned long long)s.tri_rejects[5]);
 
+ if(FracStats.total)
+  MDFN_printf("[VDP1-HWR]  vertex coordinates of polygons, distorted sprites, and lines=%llu, of which with a known fraction=%llu(%.2f%%), other than 0=%llu(%.2f%%)\n", (unsigned long long)FracStats.total, (unsigned long long)FracStats.known, 100.0 * FracStats.known / FracStats.total, (unsigned long long)FracStats.nonzero, 100.0 * FracStats.nonzero / FracStats.total);
+
  if(FallbackReasons[0] | FallbackReasons[1] | FallbackReasons[2] | FallbackReasons[3])
   MDFN_printf("[VDP1-HWR]  software copies by reason(all passes): framebuffer mode=%u, system clip=%u, coordinates out of range=%u, too large=%u\n", FallbackReasons[0], FallbackReasons[1], FallbackReasons[2], FallbackReasons[3]);
 
@@ -860,6 +906,9 @@ struct HookTimer
 void HWR_PassBegin(void)
 {
  HookTimer ht;
+
+ if(SUBPIX_Active)
+  SUBPIX_DrawStart();
 
  PassChunkPrims = 0;
  PassValid = false;
@@ -912,14 +961,14 @@ void HWR_PassBegin(void)
  VRAMDirtyMax = 0;
 }
 
-void HWR_CmdBegin(const uint16* cmd_data)
+void HWR_CmdBegin(const uint16* cmd_data, const uint32 cmd_addr)
 {
  if(!PassValid)
   return;
 
  Pending.valid = true;
  Pending.textured = false;
- Pending.gpu = SetupPrim(cmd_data);
+ Pending.gpu = SetupPrim(cmd_data, cmd_addr);
  Pending.textured = Pending.gpu && !(cmd_data[0] & 0x4);
  Pending.eos = (bool)(FBCR & FBCR_EOS);
 }
@@ -1831,12 +1880,16 @@ void main()
 // At scale above 1(and "ss.vdp1.triangles"), opaque sprites and polygons are drawn as one instance each, of two
 // triangles that cover the primitive with room to spare; the fragment shader decides exactly which pixels are part of
 // it, and what the VDP1 would put there.  Everything is worked out at the original size, from the original vertices
-// (at the centers of their pixels), for the center of each enlarged pixel:
+// (at the centers of their pixels, or with "ss.vdp1.subpixel", where the game calculated them), for the center of each
+// enlarged pixel:
 //
 //	* Coverage: the quadrilateral, made larger by half an original pixel in each direction(every point within half a
 //	  pixel of it, horizontally and vertically).  That's what the VDP1's lines cover, with the pixels they pass
 //	  through and the extra pixel at each step; a rectangle covers exactly the blocks its original pixels became, and
 //	  primitives that meet at the original size meet when enlarged(not only those that share vertices).
+//	  With the vertices where the game calculated them, primitives that share vertices meet exactly, and only half
+//	  an enlarged pixel is added(as for primitives drawn line by line at the enlarged size); half an original pixel
+//	  would show as steps where the edges of two such primitives continue each other.
 //
 //	* Texture and Gouraud shading: the VDP1 draws a quadrilateral as lines from one edge(A to D) to the other(B to C),
 //	  stepping through texture rows from line to line and through texels along each line, so the texture coordinates
@@ -1858,6 +1911,8 @@ enum
  TI_TEXLO, TI_TEXHI, TI_TW, TI_TH,	// Texture address in VRAM split into 9-bit halves; width and height in texels.
  TI_UX0, TI_UY0, TI_UX1, TI_UY1,	// User clip(framebuffer pixels)
  TI_SCX, TI_SCY, TI_FLAGS, TI_DMAX,	// System clip(framebuffer pixels); flags(TIF_*); steps along the edges.
+ TI_FX0, TI_FY0, TI_FX1, TI_FY1,	// What to add to vertices A and B, in 1/256 pixel("ss.vdp1.subpixel"; otherwise 0).
+ TI_FX2, TI_FY2, TI_FX3, TI_FY3,	// ...C and D.
  //
  TI__COUNT
 };
@@ -1868,7 +1923,9 @@ enum : int16
  TIF_HINV = 0x4,
  TIF_VINV = 0x8,
  TIF_HSS = 0x10,	// High-speed shrink
- TIF_EOS = 0x20		// Even/odd coordinate select(FBCR) as it was for the primitive
+ TIF_EOS = 0x20,	// Even/odd coordinate select(FBCR) as it was for the primitive
+ TIF_CCW = 0x40,	// Vertices go around counterclockwise(as displayed).
+ TIF_EXACT = 0x80	// Vertices are where the game calculated them, and it's not a rectangle: covers only half an enlarged pixel more.
 };
 
 static const char* const TriVertexShaderSrc = R"(#version 330 core
@@ -1879,6 +1936,8 @@ layout(location = 3) in ivec4 aM;
 layout(location = 4) in ivec4 aT;
 layout(location = 5) in ivec4 aU;
 layout(location = 6) in ivec4 aS;
+layout(location = 7) in ivec4 aF0;
+layout(location = 8) in ivec4 aF1;
 uniform int uScale;
 flat out vec4 vV0;	// vertices A, B
 flat out vec4 vV1;	// C, D
@@ -1892,18 +1951,11 @@ flat out ivec4 vS;	// system clip x, y, edge steps, orientation(1 or -1)
 const int Corner[6] = int[6](0, 1, 2, 0, 2, 3);
 void main()
 {
- ivec2 v[4] = ivec2[4](aV0.xy, aV0.zw, aV1.xy, aV1.zw);
- int area2 = 0;
-
- for(int k = 0; k < 4; k++)
- {
-  ivec2 a = v[k];
-  ivec2 b = v[(k + 1) & 3];
-
-  area2 += a.x * b.y - b.x * a.y;
- }
-
- int orient = (area2 >= 0) ? 1 : -1;
+ // (Exact: there are no more than 21 bits in a coordinate.)
+ vec4 p0 = vec4(aV0) + vec4(aF0) * (1.0 / 256.0);
+ vec4 p1 = vec4(aV1) + vec4(aF1) * (1.0 / 256.0);
+ vec2 v[4] = vec2[4](p0.xy, p0.zw, p1.xy, p1.zw);
+ int orient = ((aS.z & 0x40) == 0) ? 1 : -1;
  //
  // Move the corner out so that both of its edges are well beyond the half pixel of coverage(the quadrilateral is
  // convex; vertices that coincide with this one are skipped over).
@@ -1925,23 +1977,18 @@ void main()
   inx = (inx + 1) & 3;
 
  float S = float(uScale);
- vec2 d0 = normalize(vec2(v[i] - v[ip]));
- vec2 d1 = normalize(vec2(v[inx] - v[i]));
+ vec2 d0 = normalize(v[i] - v[ip]);
+ vec2 d1 = normalize(v[inx] - v[i]);
  vec2 n0 = float(orient) * vec2(d0.y, -d0.x);
  vec2 n1 = float(orient) * vec2(d1.y, -d1.x);
- vec2 pos = (vec2(v[i]) + 0.5) * S + (n0 + n1) * ((0.75 * S + 1.0) / max(1.0 + dot(n0, n1), 1.0 / 4096.0));
+ vec2 pos = (v[i] + 0.5) * S + (n0 + n1) * ((0.75 * S + 1.0) / max(1.0 + dot(n0, n1), 1.0 / 4096.0));
 
  gl_Position = vec4(pos.x / (256.0 * S) - 1.0, pos.y / (128.0 * S) - 1.0, 0.0, 1.0);
 
- vec2 o0 = vec2(aV0.xy);
- vec2 o1 = vec2(aV0.zw);
- vec2 o2 = vec2(aV1.xy);
- vec2 o3 = vec2(aV1.zw);
-
- vV0 = vec4(aV0);
- vV1 = vec4(aV1);
- vQ0 = vec4(o0, o1 - o0);
- vQ1 = vec4(o3 - o0, o0 - o1 + o2 - o3);
+ vV0 = p0;
+ vV1 = p1;
+ vQ0 = vec4(v[0], v[1] - v[0]);
+ vQ1 = vec4(v[3] - v[0], v[0] - v[1] + v[2] - v[3]);
  vG = aG & 0x7FFF;
  vM = aM & 0xFFFF;
  vT = ivec4((aT.x & 511) | ((aT.y & 511) << 9), aT.z, aT.w, aS.z);
@@ -2033,9 +2080,10 @@ void main()
  // half a pixel, and no further outside each edge than (|n.x| + |n.y|) / 2 for the edge's unit normal n.)
  //
  {
+  float hp = ((vT.w & 0x80) != 0) ? (0.5 / float(uScale)) : 0.5;
   vec2 v[4] = vec2[4](vV0.xy, vV0.zw, vV1.xy, vV1.zw);
-  vec2 bmin = min(min(v[0], v[1]), min(v[2], v[3])) - 0.5;
-  vec2 bmax = max(max(v[0], v[1]), max(v[2], v[3])) + 0.5;
+  vec2 bmin = min(min(v[0], v[1]), min(v[2], v[3])) - hp;
+  vec2 bmax = max(max(v[0], v[1]), max(v[2], v[3])) + hp;
 
   if(any(lessThan(q, bmin)) || any(greaterThan(q, bmax)))
    discard;
@@ -2045,7 +2093,7 @@ void main()
    vec2 a = v[k];
    vec2 ed = v[(k + 1) & 3] - a;
 
-   if(cr(ed, q - a) * float(vS.w) < -0.5 * (abs(ed.x) + abs(ed.y)) - 1.0e-3)
+   if(cr(ed, q - a) * float(vS.w) < -hp * (abs(ed.x) + abs(ed.y)) - 1.0e-3)
     discard;
   }
  }
@@ -2345,6 +2393,66 @@ uint key(ivec2 p, ivec2 sz, out bool mesh, out bool marea)
 }
 
 //
+// uFill == 2("ss.vdp1.subpixel"): with the vertices where the game calculated them, primitives that share vertices meet
+// exactly, and what's narrower than an original pixel but was drawn is really that narrow, so nothing is filled there(it
+// would eat into the edges).  What's left are holes where a game left a polygon out because it had no height or width in
+// whole pixels; most games don't draw anything else there.  Those are filled, by the same rules as below.
+//
+uvec4 FillUndrawn(ivec2 f, uvec4 c)
+{
+ ivec2 sz = textureSize(uFB, 0);
+ bool m, ma;
+
+ if(key(f, sz, m, ma) != 0u)
+  return c;
+
+ bool hole = (((f.x / uScale) ^ (f.y / uScale)) & 1) != 0;
+ ivec2 src = f;
+ int best_len = uScale;
+
+ for(int axis = 0; axis < 2; axis++)
+ {
+  ivec2 d = (axis == 0) ? ivec2(1, 0) : ivec2(0, 1);
+  uint a = 0u, b = 0u;
+  bool ha = false, hb = false;
+  int l = 0, r = 0;
+
+  for(int i = 1; i < MAX_SCALE; i++)
+  {
+   if(a == 0u)
+   {
+    a = key(f - d * i, sz, m, ma);
+    ha = (hole && m) || ma;
+    l = i;
+   }
+
+   if(b == 0u)
+   {
+    b = key(f + d * i, sz, m, ma);
+    hb = hole && m;
+    r = i;
+   }
+  }
+
+  int len = l + r - 1;
+
+  if(a != 0u && b != 0u && a != b && !ha && !hb && len < best_len)
+  {
+   best_len = len;
+   src = f - d * l;
+  }
+ }
+
+ if(src != f)
+ {
+  c = texelFetch(uFB, src, 0);
+  c.g = 2u;
+ }
+
+ return c;
+}
+
+//
 // A run of pixels narrower than one original pixel(horizontally or vertically) is a gap if the pixels on both sides of
 // it were drawn by two different primitives, both drawn later than anything in the run(or the run was never drawn).
 // That's where edges that only meet after rounding to whole original pixels(T-junctions) fall apart at the higher
@@ -2363,6 +2471,9 @@ uint key(ivec2 p, ivec2 sz, out bool mesh, out bool marea)
 uvec4 OutPix(ivec2 f)
 {
  uvec4 c = texelFetch(uFB, f, 0);
+
+ if(uFill == 2)
+  return FillUndrawn(f, c);
 
  if(uFill != 0)
  {
@@ -2643,7 +2754,7 @@ static bool RT_InitGL(void)
    const auto subst = [&fs](const char* from, const std::string& to) { const size_t pos = fs.find(from); if(pos != std::string::npos) fs.replace(pos, strlen(from), to); };
 
    subst("uniform int uScale;", "const int uScale = " + std::to_string(Scale) + ";");
-   subst("uniform int uFill;", std::string("const int uFill = ") + ((FillGaps && Scale > 1) ? "1" : "0") + ";");
+   subst("uniform int uFill;", std::string("const int uFill = ") + std::to_string((Scale > 1) ? FillGaps : FILL_NONE) + ";");
    subst("uniform int uMask;", std::string("const int uMask = ") + (MeshBlend ? "1" : "0") + ";");
    subst("const int MAX_SCALE = 8;", "const int MAX_SCALE = " + std::to_string(std::max<unsigned>(2, Scale)) + ";");
 
@@ -2663,7 +2774,7 @@ static bool RT_InitGL(void)
   glUseProgram(GLFillProg);
   glUniform1i(glGetUniformLocation(GLFillProg, "uFB"), TU_SCRATCH);
   glUniform1i(glGetUniformLocation(GLFillProg, "uScale"), Scale);
-  glUniform1i(glGetUniformLocation(GLFillProg, "uFill"), FillGaps && Scale > 1);
+  glUniform1i(glGetUniformLocation(GLFillProg, "uFill"), (Scale > 1) ? FillGaps : FILL_NONE);
   GLFillEpochLoc = glGetUniformLocation(GLFillProg, "uEpoch");
 
   if(!(GLProg = RT_MakeProgram(VertexShaderSrc, FragmentShaderSrc)))
@@ -3165,48 +3276,99 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
 }
 
 //
+// "ss.vdp1.subpixel": where in their original pixels the vertices are, in units of 1/SUBPIX_ONE pixel.
+//
+// frac: what the game rounded away from each coordinate, or SUBPIX_UNKNOWN; see SUBPIX_GetVRAM().  Most games round down,
+// so that on average it's half a pixel, which is also what the middle of a pixel's block amounts to; that's what's used
+// where nothing is known.
+//
+// Returns 1 or 2 if it's a rectangle with horizontal and vertical sides: 1 if the first side(A to B) is horizontal, 2 if
+// it's vertical.  Otherwise 0.
+//
+static unsigned VertexFractions(const unsigned type, const unsigned n, const int32 (*v)[2], const int16* const frac, int32 (*f)[2])
+{
+ bool any = false;
+
+ for(unsigned i = 0; i < n * 2; i++)
+  any |= (frac[i] != SUBPIX_UNKNOWN && frac[i] != 0);
+
+ // If all there is is whole numbers, they weren't calculated in fractions of a pixel to begin with.
+ for(unsigned i = 0; i < n * 2; i++)
+  f[i >> 1][i & 1] = (any && frac[i] != SUBPIX_UNKNOWN) ? frac[i] : (SUBPIX_ONE / 2);
+
+ if(type > 0x4 || n != 4)
+  return 0;
+
+ // Whether two vertices are really in the same column or row.
+ auto const same = [&](const unsigned a, const unsigned b, const unsigned xy) -> bool
+ {
+  return v[a][xy] == v[b][xy] && abs(f[a][xy] - f[b][xy]) <= (SUBPIX_ONE / 64);
+ };
+
+ // ...and if they are, they have to stay there.
+ if(same(0, 1, 1) && same(2, 3, 1) && same(0, 3, 0) && same(1, 2, 0))
+ {
+  f[1][1] = f[0][1];
+  f[3][1] = f[2][1];
+  f[3][0] = f[0][0];
+  f[2][0] = f[1][0];
+  return 1;
+ }
+
+ if(same(0, 1, 0) && same(2, 3, 0) && same(0, 3, 1) && same(1, 2, 1))
+ {
+  f[1][0] = f[0][0];
+  f[3][0] = f[2][0];
+  f[3][1] = f[0][1];
+  f[2][1] = f[1][1];
+  return 2;
+ }
+
+ return 0;
+}
+
+//
 // Scale experiment: vertices in framebuffer pixels.  A pixel of the original becomes a block of Scale x Scale pixels, so
 // something that covered columns x0 through x1 has to cover Scale * x0 through Scale * x1 + (Scale - 1).  That's done
 // for primitives that are rectangles with horizontal and vertical sides(or else 2D games would have gaps between
-// their tiles); the vertices of anything else are just moved to the middle of their blocks, so that primitives that
-// share vertices keep sharing them.
+// their tiles), and the rectangle as a whole is moved by its fraction; the vertices of anything else are just moved to
+// where they are in their blocks(the middle, if that isn't known), so that primitives that share vertices keep sharing
+// them.
 //
-static void ScaleVerts(const unsigned type, const unsigned n, int32 (*v)[2])
+// rect, f: from VertexFractions().
+//
+static void ScaleVerts(const unsigned rect, const unsigned n, int32 (*v)[2], const int32 (*f)[2])
 {
  const int32 S = Scale;
 
- if(type <= 0x4 && n == 4)
+ if(rect)
  {
-  const bool ra = (v[0][1] == v[1][1] && v[2][1] == v[3][1] && v[0][0] == v[3][0] && v[1][0] == v[2][0]);
-  const bool rb = (v[0][0] == v[1][0] && v[2][0] == v[3][0] && v[0][1] == v[3][1] && v[1][1] == v[2][1]);
+  const bool ra = (rect == 1);
+  // Which vertices are on the far side, per axis.
+  unsigned side_x = ra ? 0x6 : 0xC;	// Bit per vertex
+  unsigned side_y = ra ? 0xC : 0x6;
 
-  if(ra || rb)
+  if(ra ? (v[0][0] > v[1][0]) : (v[0][0] > v[2][0]))
+   side_x ^= 0xF;
+
+  if(ra ? (v[0][1] > v[2][1]) : (v[0][1] > v[1][1]))
+   side_y ^= 0xF;
+
+  for(unsigned i = 0; i < 4; i++)
   {
-   // Which vertices are on the far side, per axis.
-   unsigned side_x = ra ? 0x6 : 0xC;	// Bit per vertex
-   unsigned side_y = ra ? 0xC : 0x6;
-
-   if(ra ? (v[0][0] > v[1][0]) : (v[0][0] > v[2][0]))
-    side_x ^= 0xF;
-
-   if(ra ? (v[0][1] > v[2][1]) : (v[0][1] > v[1][1]))
-    side_y ^= 0xF;
-
-   for(unsigned i = 0; i < 4; i++)
-   {
-    v[i][0] = v[i][0] * S + (((side_x >> i) & 1) ? (S - 1) : 0);
-    v[i][1] = v[i][1] * S + (((side_y >> i) & 1) ? (S - 1) : 0);
-   }
-   return;
+   v[i][0] = v[i][0] * S + (((f[i][0] - SUBPIX_ONE / 2) * S) >> 12) + (((side_x >> i) & 1) ? (S - 1) : 0);
+   v[i][1] = v[i][1] * S + (((f[i][1] - SUBPIX_ONE / 2) * S) >> 12) + (((side_y >> i) & 1) ? (S - 1) : 0);
   }
+  return;
  }
 
  for(unsigned i = 0; i < n; i++)
  {
-  v[i][0] = v[i][0] * S + (S >> 1);
-  v[i][1] = v[i][1] * S + (S >> 1);
+  v[i][0] = v[i][0] * S + ((f[i][0] * S) >> 12);
+  v[i][1] = v[i][1] * S + ((f[i][1] * S) >> 12);
  }
 }
+static_assert(SUBPIX_ONE == (1 << 12), "SUBPIX_ONE changed; shifts need to be adjusted.");
 
 // EdgeStepper::Setup() without the 13-bit arithmetic(which Step() doesn't depend on, as long as nothing overflows).
 static void WideEdgeSetup(EdgeStepper& e, const bool gourauden, const line_vertex& p0, const line_vertex& p1, const int32 dmax)
@@ -3303,9 +3465,9 @@ static bool RT_TexHasEndCodePairs(const unsigned cm, const uint32 tex_base, cons
 
 //
 // Adds a sprite or polygon as triangles(see TriVertexShaderSrc), if it can be.  p: Gouraud values at the vertices(in
-// .g); ov: original vertices.
+// .g); ov: original vertices; rect, f: from VertexFractions().
 //
-static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex* p, const int32 (*ov)[2], const uint32 tex_base, const int32 dmax1, const bool textured, const uint16* vp, const uint16* const ve)
+static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex* p, const int32 (*ov)[2], const unsigned rect, const int32 (*f)[2], const uint32 tex_base, const int32 dmax1, const bool textured, const uint16* vp, const uint16* const ve)
 {
  const uint16 mode = pr.mode;
  const unsigned cm = (mode >> 3) & 0x7;
@@ -3347,7 +3509,26 @@ static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex*
   }
  }
 
- if(const unsigned shape = QuadShape(ov))
+ // Vertices relative to the centers of their original pixels, and their positions, in units of 1/256 pixel.
+ int32 fo[4][2];
+ int32 fv[4][2];
+ int64 area2 = 0;
+ bool exact = false;
+
+ for(unsigned i = 0; i < 4; i++)
+ {
+  for(unsigned xy = 0; xy < 2; xy++)
+  {
+   fo[i][xy] = (f[i][xy] - SUBPIX_ONE / 2) >> 4;
+   fv[i][xy] = (ov[i][xy] * 256) + fo[i][xy];
+   exact |= (!rect && fo[i][xy]);
+  }
+ }
+
+ for(unsigned i = 0; i < 4; i++)
+  area2 += (int64)fv[i][0] * fv[(i + 1) & 3][1] - (int64)fv[(i + 1) & 3][0] * fv[i][1];
+
+ if(const unsigned shape = QuadShape(fv))
  {
   PassTriRejects[3 + shape]++;
   return false;
@@ -3363,6 +3544,8 @@ static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex*
  {
   rec[TI_X0 + (i << 1)] = ov[i][0];
   rec[TI_Y0 + (i << 1)] = ov[i][1];
+  rec[TI_FX0 + (i << 1)] = fo[i][0];
+  rec[TI_FY0 + (i << 1)] = fo[i][1];
   rec[TI_G0 + i] = (int16)p[i].g;
  }
 
@@ -3380,7 +3563,7 @@ static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex*
  rec[TI_UY1] = (pr.uy1 & 0x3FF) * S + (S - 1);
  rec[TI_SCX] = (pr.scx & 0x3FF) * S + (S - 1);
  rec[TI_SCY] = (pr.scy & 0x3FF) * S + (S - 1);
- rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr.eos ? TIF_EOS : 0);
+ rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr.eos ? TIF_EOS : 0) | ((area2 < 0) ? TIF_CCW : 0) | (exact ? TIF_EXACT : 0);
  rec[TI_DMAX] = dmax1;
 
  TriBuf.insert(TriBuf.end(), rec, rec + TI__COUNT);
@@ -3414,11 +3597,15 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
  {
   int32 v[4][2];
   int32 ov[4][2];
+  int32 f[4][2];
   line_vertex p[4];
 
   ComputeVerts(cmd, (int16)r[PR_LX], (int16)r[PR_LY], v);
   memcpy(ov, v, sizeof(v));
-  ScaleVerts(cmd[0] & 0x7, 4, v);
+
+  const unsigned rect = VertexFractions(cmd[0] & 0x7, 4, v, (const int16*)&r[PR_FRAC], f);
+
+  ScaleVerts(rect, 4, v, f);
 
   for(unsigned i = 0; i < 4; i++)
   {
@@ -3447,7 +3634,7 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
    p[2].g = t1.g.Current();
   }
 
-  if(Triangles && RT_AddTriQuad(pr, cmd, p, ov, tex_base, dmax1, textured, vp, ve))
+  if(Triangles && RT_AddTriQuad(pr, cmd, p, ov, rect, f, tex_base, dmax1, textured, vp, ve))
    return;
 
   dmax =                      abs(p[3].x - p[0].x);
@@ -3547,6 +3734,9 @@ static void RT_AddLines(const RPrim& pr, const uint16* r)
  const uint32 num_lines = (cmd[0] & 0x1) ? 4 : 1;
  const int32 lx = (int16)r[PR_LX];
  const int32 ly = (int16)r[PR_LY];
+ int32 f[4][2];
+
+ VertexFractions(cmd[0] & 0x7, 4, nullptr, (const int16*)&r[PR_FRAC], f);
 
  for(uint32 iter = 0; iter < num_lines; iter++)
  {
@@ -3569,12 +3759,19 @@ static void RT_AddLines(const RPrim& pr, const uint16* r)
   {
    //
    // Scale experiment: as many lines side by side as it takes to cover the blocks of pixels that the pixels of the
-   // original line have become.
+   // original line have become.  Moved by how far the vertices are from the middle of their pixels.
    //
-   const line_vertex base[2] = { lp[0], lp[1] };
    const int32 S = Scale;
-   const int32 dx = base[1].x - base[0].x;
-   const int32 dy = base[1].y - base[0].y;
+   int32 base[2][2];
+
+   for(unsigned i = 0; i < 2; i++)
+   {
+    base[i][0] = lp[i].x * S + (((f[(iter + i) & 3][0] - SUBPIX_ONE / 2) * S) >> 12);
+    base[i][1] = lp[i].y * S + (((f[(iter + i) & 3][1] - SUBPIX_ONE / 2) * S) >> 12);
+   }
+
+   const int32 dx = base[1][0] - base[0][0];
+   const int32 dy = base[1][1] - base[0][1];
    const bool ymaj = (abs(dy) > abs(dx));
    const int32 dmaj = ymaj ? dy : dx;
 
@@ -3583,8 +3780,8 @@ static void RT_AddLines(const RPrim& pr, const uint16* r)
     for(unsigned i = 0; i < 2; i++)
     {
      const bool low_end = (dmaj >= 0) ? (i == 0) : (i == 1);
-     const int32 maj = (ymaj ? base[i].y : base[i].x) * S + (low_end ? 0 : (S - 1));
-     const int32 mnr = (ymaj ? base[i].x : base[i].y) * S + j;
+     const int32 maj = base[i][ymaj] + (low_end ? 0 : (S - 1));
+     const int32 mnr = base[i][!ymaj] + j;
 
      lp[i].x = ymaj ? mnr : maj;
      lp[i].y = ymaj ? maj : mnr;
@@ -3664,6 +3861,14 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
   int32 v[4][2];
   const unsigned n = ComputeVerts(cmd, (int16)r[PR_LX], (int16)r[PR_LY], v);
   int32 x0 = 0x7FFFFFFF, y0 = 0x7FFFFFFF, x1 = -0x7FFFFFFF, y1 = -0x7FFFFFFF;
+  int32 margin = 0;
+
+  // How far the vertices are from where the command has them, rounded up.
+  for(unsigned i = 0; i < 8; i++)
+   if((int16)r[PR_FRAC + i] != SUBPIX_UNKNOWN)
+    margin = std::max<int32>(margin, (abs((int16)r[PR_FRAC + i]) + SUBPIX_ONE - 1) / SUBPIX_ONE);
+
+  margin++;
 
   for(unsigned i = 0; i < n; i++)
   {
@@ -3676,10 +3881,10 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
   // See RT_RMWLine().
   RT_Flush();
   RMW.full_valid = false;
-  RMW.x0 = (x0 - 1) * (int32)Scale;
-  RMW.y0 = (y0 - 1) * (int32)Scale;
-  RMW.x1 = (x1 + 2) * (int32)Scale - 1;
-  RMW.y1 = (y1 + 2) * (int32)Scale - 1;
+  RMW.x0 = (x0 - margin) * (int32)Scale;
+  RMW.y0 = (y0 - margin) * (int32)Scale;
+  RMW.x1 = (x1 + 1 + margin) * (int32)Scale - 1;
+  RMW.y1 = (y1 + 1 + margin) * (int32)Scale - 1;
 
   // A mesh drawn half-transparent reads the framebuffer as it was before the primitive, for all of its lines.
   if(pr.mblend)
@@ -4386,7 +4591,7 @@ static int RThreadEntry(void* data)
 //
 //
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend)
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel)
 {
  HWR_Active = false;
 
@@ -4418,7 +4623,7 @@ void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gap
    ForceModes = atoi(fm);
 
   Scale = std::min<unsigned>(8, std::max<unsigned>(1, scale));
-  FillGaps = fill_gaps;
+  FillGaps = fill_gaps ? FILL_ALL : (subpixel ? FILL_UNDRAWN : FILL_NONE);
 
   Triangles = (Scale > 1) && triangles;
   MeshBlend = (Scale > 1) && mesh_blend;
@@ -4458,7 +4663,7 @@ void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gap
 
   MDFN_printf(_("VDP1 hardware renderer: OpenGL (%s)\n"), RTInfo);
   if(Scale > 1)
-   MDFN_printf(_(" Drawing at %ux for display%s; no comparison against the software renderer is made.\n"), Scale, FillGaps ? _(", filling gaps") : "");
+   MDFN_printf(_(" Drawing at %ux for display%s; no comparison against the software renderer is made.\n"), Scale, (FillGaps == FILL_ALL) ? _(", filling gaps") : "");
   else
    MDFN_printf(_(" Comparison against the software renderer only; displayed output is unaffected.\n"));
   if(ForceModes)

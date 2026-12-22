@@ -779,7 +779,7 @@ static INLINE void DoDrawing(void)
      if(!(CommandData[0] & 0x8))
      {
       if(MDFN_UNLIKELY(HWR_Active))
-       HWR_CmdBegin(CommandData);
+       HWR_CmdBegin(CommandData, CurCommandAddr);
 
       for(;;)
       {

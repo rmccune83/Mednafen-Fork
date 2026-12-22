@@ -1602,6 +1602,9 @@ static INLINE void DMA_Write(DMALevelS* d, uint32 DB)
  const uint32 A = d->CurWriteAddr &~ (sizeof(T) - 1);
  int32 WriteOverhead = 0;
 
+ if(MDFN_UNLIKELY(SUBPIX_Active))	// DMA_Read() has already moved on.
+  SUBPIX_DMACopy(d->CurReadBase + d->CurReadSub - sizeof(T), A, sizeof(T));
+
  //printf("Write: %zu %08x %08x\n", sizeof(T), A, DB);
  if(WriteBus == 0)
  {
