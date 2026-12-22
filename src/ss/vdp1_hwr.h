@@ -56,8 +56,10 @@ MDFN_HIDE extern int64 HWR_EmuWaitUS;
 // line; only has an effect when scale is more than 1.
 // mesh_blend: draw mesh sprites and polygons half-transparent instead of as a checkerboard where possible; only has an
 // effect when scale is more than 1.
+// sprite_filter: smooth the stair-stepped edges in sprites(see SpriteFilterSrc in vdp1_hwr.cpp); only has an effect when
+// scale is more than 1.
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel) MDFN_COLD;
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel, const bool sprite_filter) MDFN_COLD;
 void HWR_Kill(void) MDFN_COLD;
 
 // Discards any capture in progress(reset, save state load).

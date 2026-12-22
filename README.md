@@ -62,6 +62,19 @@ The Saturn's VDP1 only accepts whole-pixel positions, so games round the corners
 
 This is an enhancement and not what the Saturn hardware does. The emulated state and savestates are not affected.
 
+### Smooth sprites (enhancement)
+
+`ss.vdp1.sprite_filter`
+
+Enlarging polygons gives them sharper edges, but the artwork of a 2D sprite has no more detail to show, so its slanted and curved edges become stairs of large square pixels. With this on, the corners of the stairs are cut off or filled in, using the edge detection rules of the xBR scaling filter. Only colours that are already in the sprite or next to it are used, so nothing is blurred.
+
+- Characters made of many small sprites are smooth across the joins, as long as the sprites are not zoomed. Zoomed and rotated sprites are smoothed one by one.
+- Textures in 3D games are smoothed too. The effect there is small, and dithering in a texture can turn into small waves.
+- Background layers (VDP2), which often include text, are not smoothed. Neither are mesh shadows.
+- No slowdown was measured at 4x. At 8x it cost up to 14%, in a 640 x 448 interlaced game.
+
+This is an enhancement and not what the Saturn hardware does. The emulated state and savestates are not affected.
+
 ### Adaptive deinterlacer (default)
 
 `video.deinterlacer adaptive`
@@ -115,11 +128,12 @@ The 42 tools, their arguments and their limits are in [Documentation/mcp-server.
 | `ss.vdp1.triangles` | 0 or 1 | `0` | Experimental. Draws opaque sprites and polygons as triangles. |
 | `ss.vdp1.mesh_blend` | 0 or 1 | `0` | Draws mesh shadows and see-through effects half-transparent. |
 | `ss.vdp1.subpixel` | 0 or 1 | `0` | Keeps the edges of moving polygons from stepping and wobbling in the enlarged picture. |
+| `ss.vdp1.sprite_filter` | 0 or 1 | `0` | Smooths the stair-stepped edges in enlarged sprites. |
 | `video.deinterlacer` | `weave`, `bob`, `bob_offset`, `blend`, `blend_rg`, `adaptive` | `adaptive` | Deinterlacing for interlaced video. Upstream's default is `weave`. |
 | `mcp.enable` | 0 or 1 | `0` | Starts the MCP debug server on 127.0.0.1. Takes effect at startup. |
 | `mcp.port` | 1 to 65535 | `8765` | The MCP server's TCP port. |
 
-The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend` and `subpixel` only have an effect with `renderer opengl` and `scale` 2 or above.
+The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend`, `subpixel` and `sprite_filter` only have an effect with `renderer opengl` and `scale` 2 or above.
 
 Example:
 
@@ -201,6 +215,7 @@ At scale 1, the GPU renderer's output matched the software VDP1 exactly in Zen N
 
 - Triangle drawing has known faults in some games and is off by default.
 - Enlarged polygon edges step or wobble while moving unless `ss.vdp1.subpixel` is on, because the Saturn gives polygon corners as whole original pixels. With it on, normal and scaled sprites still move in whole original pixels, and a few stray dots can appear in the first frames after a state is loaded.
+- With `ss.vdp1.sprite_filter` on, zoomed sprites whose pattern has rows cut short by end codes are not smoothed, and joins between zoomed sprites can still show steps.
 - Horizontal blend (`ss.h_blend`) is not applied above scale 1.
 - The light gun crosshair is not adapted to enlarged output.
 - If the CPU writes to a framebuffer during a drawing pass, or a pass is aborted, that framebuffer is shown from the software renderer until the next complete pass into it.

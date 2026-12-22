@@ -1417,6 +1417,20 @@ uint8 PeekCRAM(uint32 addr)
  return (addr & 1) ? (uint8)v : (uint8)(v >> 8);
 }
 
+void GetSpriteColorState(SpriteColorState* s)
+{
+ static_assert(sizeof(s->cram) == sizeof(CRAM), "SpriteColorState::cram has the wrong size.");
+
+ memcpy(s->cram, CRAM, sizeof(s->cram));
+ s->cram_mode = CRAM_Mode;
+ s->spctl = RawRegs[0xE0 >> 1];
+ s->sdctl = RawRegs[0xE2 >> 1];
+ s->craofb = RawRegs[0xE6 >> 1];
+
+ for(unsigned i = 0; i < 4; i++)
+  s->pris[i] = RawRegs[(0xF0 >> 1) + i];
+}
+
 // The registers at 0x05F80000 as last written (debugger use; read-only registers such as TVSTAT and the counters
 // give what was written to them, not their live value).
 uint8 PeekReg(uint32 addr)

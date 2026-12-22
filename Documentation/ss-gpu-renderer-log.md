@@ -18,7 +18,7 @@ Standing requirements:
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Linux: compiles (2026-12-15, WSL2), not run. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Linux: compiles (2026-12-15), not run; other GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
-| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Polygon edges can be kept from wobbling (`ss.vdp1.subpixel`, off by default, 2026-12-22; last entry). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
+| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Polygon edges can be kept from wobbling (`ss.vdp1.subpixel`, off by default, 2026-12-22), and the edges in sprites smoothed (`ss.vdp1.sprite_filter`, off by default, 2026-12-22). Sprites the game does not zoom are enlarged to exact blocks (2026-12-22; last entry). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
@@ -1405,3 +1405,120 @@ At 4x unless stated. "Before" is the binary built before this work.
 - The Linux build, and any GPU other than the RX 9070 XT. In particular the Intel laptop, where the emulation has less speed to spare.
 - Games that need full cache emulation in normal use, and games that calculate corners with the SCU DSP.
 - Scales 3, 5, 6 and 7.
+
+---
+
+## Smooth sprites (`ss.vdp1.sprite_filter`)
+
+**Date:** 2026-12-22
+**Status:** done on Windows (MSYS2 MINGW64, AMD RX 9070 XT), not committed. Off by default. Emulated state identical to the software renderer's in five games. Not built on Linux and not ported to the libretro core. The user has seen the offline mock-up, not yet the option in the emulator.
+
+Smooths the stairs that slanted and curved edges in a sprite's artwork become when enlarged. VDP1 sprites only; background layers are not touched.
+
+### How it works
+
+- **Edge rules of xBR (level 2), without its blending.** Each enlarged pixel gets the framebuffer word of the original pixel it is in, or of one beside it. Words are never mixed: they hold a palette index, priority and colour calculation bits, and only the VDP2 turns them into colours. So the VDP2 renderer needed no changes.
+- **Colours are only used to find the edges.** The emulation thread sends colour RAM and the sprite registers along with each pass and each output copy; the render thread turns them into a table with the colour of all 65,536 words, rebuilt only when something changed.
+- **Sprites that are not zoomed** are filtered in the output pass, on the framebuffer. Characters are put together from small tiles (16 x 16 in Waku Waku 7), and edges have to continue across them. The pixels of these sprites are marked (`CAT_BLOCKS`), and only edges with a marked pixel on at least one side are touched, so polygons are left alone.
+- **All other sprites** (zoomed, rotated, distorted) are filtered on their pattern as they are drawn, both line by line and as triangles. In the framebuffer the shape of their texels is already lost.
+- **Meshes** are left out: the rules would turn the checkerboard into diagonal strokes.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/vdp1_hwr.cpp` | `SpriteFilterSrc`, made part of three fragment shaders when the option is on; `RT_SetupFilter()` decides per sprite; `BlockSteps()`; `RT_SetColors()` and `OP_COLORS` for the colour table; a displayed framebuffer is also copied again when only the colours changed. |
+| `src/ss/vdp2.cpp`, `src/ss/vdp2.h` | `GetSpriteColorState()`: colour RAM and the sprite registers, read only. |
+| `src/ss/vdp1_hwr.h`, `src/ss/ss.cpp` | The setting, and a parameter of `HWR_Init()`. |
+
+### Findings
+
+- **Line by line, unzoomed sprites were not enlarged evenly.** The VDP1's stepping rule, applied at Nx, gives the first and last texel of a line half the room of the others. A 16-pixel tile at 4x came out with texels 3, 4 and 5 pixels wide. Any direction in which a sprite is not zoomed now gets exact steps (`BlockSteps()`). At first that was only with the option on; since later the same day it no longer depends on it (next entry).
+- **Each direction has to be handled separately.** Waku Waku 7's floor shadows are 16 x 16 tiles squashed to 16 x 4. With exact steps only for sprites unzoomed in both directions, their columns stuck out one pixel from behind a character's shoe.
+- **Many "scaled sprite" commands are not zoomed at all:** nearly all of Waku Waku 7's are 16 x 16 drawn at 16 x 16.
+- **The filter costs the VDP2 thread more than the GPU.** When the rows of an enlarged pixel are the same, the enlarged mix copies the row above; at smoothed edges they differ. In Astra Superstars at 8x the output pass went from 0.64 to 0.76 ms, but waiting for the VDP2 thread from 3.6 to 4.6 ms per frame.
+
+### Results
+
+At 4x unless stated. "Before" is the binary built before this work. Scenes: three from Waku Waku 7, three from Astra Superstars, two each from GunBlaze-S, Burning Rangers and Sonic R; 8 to 300 frames after loading a state.
+
+| Check | Result |
+|---|---|
+| Emulated state: software renderer, before, off, on | Identical in all 12 scenes |
+| Emulated state, on against off, with `triangles`, `fill_gaps`, `mesh_blend`, `subpixel`, and all four | Identical (four scenes) |
+| Setting off against before, pixels, two frames per scene | Identical |
+| The same with the four other options on | Identical, except one frame of Sonic R's menu. Both binaries give two different pictures there: the rarer one 5 times in 180 (before) and 8 in 180 (now) |
+| Against the offline mock-up, Waku Waku 7 portrait | 0.007% of pixels differ, where the unfiltered pictures agree |
+| Line by line against triangles, filter on | 0 to 0.04% of pixels differ (three scenes) |
+| Motion: pixels that change with the filter on where nothing within three original pixels changes with it off, per frame, 60 frames (3D games: 30) | Waku Waku 7: 0.2; Astra Superstars: 0.9 and 1.7 (of 5 million); GunBlaze-S, Burning Rangers, Sonic R: 0 |
+| 2x, 3x and 8x; all other options on; `MDFN_SS_VDP1_HWR_FORCEMODES` | Pictures looked at, intact |
+
+| Speed, 1,200 frames, median of 3 (fps) | 4x off | 4x on | 8x off | 8x on |
+|---|---|---|---|---|
+| Waku Waku 7 | 278 | 279 | 261 | 246 |
+| Astra Superstars (640 x 448 interlaced) | 225 | 218 | 67 | 58 |
+| GunBlaze-S | 341 | 350 | 249 | 241 |
+| Burning Rangers | 137 | 140 | 101 | 99 |
+| Sonic R | 176 | 176 | 106 | 110 |
+
+A second run of Astra Superstars at 8x gave 68 and 64. Differences of up to 4% are within the variation between runs.
+
+### Known limits
+
+- Zoomed sprites are smoothed one by one, so steps can remain where the tiles of a zoomed character meet.
+- Zoomed sprites with a pattern row that has two or more end codes are not filtered: what follows the second one is not part of the sprite.
+- Dithering in textures and sprites can turn into small waves (seen on Sonic R's track).
+- Pixels taken from the software renderer (unsupported commands, a framebuffer the CPU wrote to) are not filtered.
+- In games that draw characters with VDP1 and put text or large artwork on VDP2 layers, the two look different side by side.
+
+### Not verified
+
+- The Linux build, and any GPU or driver other than the RX 9070 XT's. The shaders have not been through a separate GLSL validator. Speed on the Intel laptop is unknown.
+- Games with pre-rendered sprites, and games that use sprite windows or 24-bit colour RAM with the filter on.
+- Scales 5, 6 and 7.
+
+---
+
+## Even enlargement of unzoomed sprites
+
+**Date:** 2026-12-22
+**Status:** done on Windows (MSYS2 MINGW64, AMD RX 9070 XT), not committed. No setting: applies at every scale above 1. Not built on Linux and not ported to the libretro core.
+
+Found while building the sprite filter. Drawn line by line, a sprite that the game does not zoom was enlarged with texels of different sizes: at 4x, 3, 4 or 5 pixels wide or high. Now each of its texels is a block of exactly N x N pixels.
+
+### Cause
+
+The VDP1 steps through a pattern with an error counter that gives the first and last texel half the room of the others. At 1x, with one texel per pixel, that makes no difference. At Nx the same rule ran over N times as many pixels, and the difference showed.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/vdp1_hwr.cpp` | `RT_SetupExact()`, split off from `RT_SetupFilter()`: finds the directions in which a sprite has one texel per original pixel, whether or not the filter is on. Those use `BlockSteps()`. Marking sprites for the filter (`CAT_BLOCKS`) still depends on the option. |
+
+Sprites that the game zooms, rotates or distorts are stepped as before. Scale 1 is not affected.
+
+### Results
+
+At 4x with all options off, unless stated. Same 12 scenes as in the previous entry. "Before" is the build with the sprite filter, without this change.
+
+| Check | Result |
+|---|---|
+| Against the software renderer's picture with each pixel enlarged N x N: scenes with only unzoomed sprites (Waku Waku 7 portrait, Astra Superstars versus screen, both GunBlaze-S scenes) | **Identical**; before, 0.10 to 2.53% of pixels differed |
+| The same at 2x, 3x, 5x and 8x (three of those scenes) | Identical |
+| The same, Waku Waku 7 fights (zoomed shadows) | 0.05 and 0.08% differ; before, 1.8 and 1.6% |
+| Line by line against triangles, Waku Waku 7 fights | 0.01 and 0.03% differ; before, 1.7 and 1.5% |
+| Emulated state against the software renderer: all options off, sprite filter on, the four other options on | Identical in all 12 scenes |
+| Pixels with the sprite filter on, against before | Identical, except one frame of Astra Superstars (see below) |
+| Scale 1, Waku Waku 7, 600 frames | 0 mismatched pixels in 589 passes |
+| Speed at 4x, Waku Waku 7 and Astra Superstars | No difference: about 235 fps in both builds |
+
+### Findings
+
+- **Triangles mode had it too, in part.** It still draws some sprites line by line: half-transparent, shadow and mesh ones (Burning Rangers' controller panel), and any sprite during whose drawing the game writes to VRAM. In Waku Waku 7 that second case is 31,390 of 45,152 primitives in 301 passes, so nearly every character and logo had uneven pixels there as well. With this change, 1.4% of the pixels of its fights changed in triangles mode, and what differs from the enlarged software picture went from 1.4% to 0.05%.
+- **One frame of Astra Superstars' versus screen comes out in two ways**, in every build including the one from before the sprite filter, and once in 120 tries with the software renderer. In the rarer picture, one field's rows of the interlaced "PRESS START" text are missing. So it is in how two fields are put together for a screenshot, not in the VDP1 renderer. Cause not looked for.
+
+### Not verified
+
+- Unzoomed sprites turned by 90 degrees. The code handles them, but none of the scenes was checked for one.
+- The Linux build, and other GPUs.

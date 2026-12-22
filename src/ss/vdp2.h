@@ -151,6 +151,22 @@ uint8 PeekVRAM(uint32 addr) MDFN_COLD;
 void PokeVRAM(uint32 addr, const uint8 val) MDFN_COLD;
 uint8 PeekCRAM(uint32 addr) MDFN_COLD;
 uint8 PeekReg(uint32 addr) MDFN_COLD;
+
+//
+// What it takes to tell which color the VDP2 makes of a word in the VDP1's framebuffer; for the hardware VDP1 renderer's
+// sprite filter.  16-bit members only, so that it can be compared and passed on as an array of words.
+//
+struct SpriteColorState
+{
+ uint16 cram[2048];	// As stored: in the modes with 24-bit colors, the upper halves of all colors, then the lower halves.
+ uint16 cram_mode;	// CRAM_Mode; 2 and 3 are the modes with 24-bit colors.
+ uint16 spctl;
+ uint16 sdctl;
+ uint16 craofb;
+ uint16 pris[4];	// PRISA through PRISD
+};
+
+void GetSpriteColorState(SpriteColorState* s);
 void MakeDump(const std::string& path) MDFN_COLD;
 
 INLINE uint32 PeekLine(void) { MDFN_HIDE extern int32 VCounter; return VCounter; }

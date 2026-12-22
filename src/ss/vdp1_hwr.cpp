@@ -63,6 +63,7 @@
 #include "vdp1.h"
 #include "vdp1_common.h"
 #include "vdp1_hwr.h"
+#include "vdp2.h"
 #include "subpix.h"
 
 #include <atomic>
@@ -113,6 +114,7 @@ enum : uint16
  // GPU primitive count, fallback count, followed by FBWords framebuffer words to compare against.
  OP_TARGET,	// Start of a pass: framebuffer number, whether the GPU's copy of it is still current(no upload follows), whether a new epoch begins.
  OP_PRESENT,	// Make the output copy of a framebuffer: framebuffer number, sequence number(low 16 bits, high bits).
+ OP_COLORS,	// What the VDP2 currently makes of framebuffer words("ss.vdp1.sprite_filter"): a VDP2::SpriteColorState, ColorStateWords words.
  OP_DUMPREQ,	// Scale experiment: write the framebuffer to a file at the end of this pass.
  OP_END
 };
@@ -131,6 +133,7 @@ struct PrimSetup
 };
 
 enum : size_t { PrimSetupWords = (sizeof(PrimSetup) + 1) / 2 };
+enum : size_t { ColorStateWords = sizeof(VDP2::SpriteColorState) / sizeof(uint16) };
 
 enum
 {
@@ -215,7 +218,11 @@ enum : unsigned
 
  // Not a category: set on the GPU's pixels(above the 8 bits of category) where a mesh, or its hole, is to be mixed by
  // the VDP2 renderer("ss.vdp1.mesh_blend"); passed on to it in the output copies.
- CAT_MESHAREA  = 0x100
+ CAT_MESHAREA  = 0x100,
+
+ // Likewise("ss.vdp1.sprite_filter"): set on the pixels of sprites that aren't zoomed, whose original pixels are exact blocks
+ // of Scale x Scale pixels.
+ CAT_BLOCKS    = 0x200
 };
 
 static struct
@@ -337,6 +344,9 @@ static bool Triangles = false;
 // fragment shader, and HWR_DisplayRows().
 static bool MeshBlend = false;
 
+// At scale above 1, the edges in sprites are smoothed; see SpriteFilterSrc.
+static bool SpriteFilter = false;
+
 // Words per row of the output copies: 352 * Scale pixels, and with MeshBlend the bitmap of pixels the VDP2 renderer is
 // to mix as a mesh(one bit each).
 static unsigned PresentRowWords = 352;
@@ -367,6 +377,7 @@ static struct
  unsigned which;
  uint32 gen;
  uint32 seq;
+ VDP2::SpriteColorState colors;	// Only with SpriteFilter.
 } LastPresent;
 
 static MThreading::Sem* QSpaceSem = nullptr;
@@ -605,6 +616,22 @@ static bool AppendVRAM(const uint32 addr, const uint32 count, const bool at = fa
  b[o + 3] = count & 0xFFFF;
  b[o + 4] = count >> 16;
  memcpy(&b[o + 5], &VRAM[addr], count * sizeof(uint16));
+
+ return true;
+}
+
+static bool AppendColors(void)
+{
+ const size_t o = AppendWords(1 + ColorStateWords);
+ VDP2::SpriteColorState s;
+
+ if(o == (size_t)-1)
+  return false;
+
+ VDP2::GetSpriteColorState(&s);
+
+ (*CurPass)[o + 0] = OP_COLORS;
+ memcpy(&(*CurPass)[o + 1], &s, sizeof(s));
 
  return true;
 }
@@ -954,6 +981,9 @@ void HWR_PassBegin(void)
    AppendUpload(0, 0, FBW, FBH);
  }
 
+ if(PassValid && SpriteFilter)
+  AppendColors();
+
  if(PassValid)
   AppendVRAM(0, VRAMWords);
 
@@ -1143,8 +1173,18 @@ void HWR_FrameStart(void)
  if(!LastEndValid[disp] || memcmp(FB[disp], LastEnd[disp], sizeof(LastEnd[0])))
   return;
 
+ // The sprite filter depends on the colors, too(they may all have been black, and are being faded in now).
+ VDP2::SpriteColorState colors;
+ bool same_colors = true;
+
+ if(SpriteFilter)
+ {
+  VDP2::GetSpriteColorState(&colors);
+  same_colors = LastPresent.valid && !memcmp(&colors, &LastPresent.colors, sizeof(colors));
+ }
+
  // Same contents as last time?
- if(LastPresent.valid && LastPresent.which == disp && LastPresent.gen == LastEndGen[disp])
+ if(LastPresent.valid && LastPresent.which == disp && LastPresent.gen == LastEndGen[disp] && same_colors)
  {
   DispSeq = LastPresent.seq;
   return;
@@ -1158,7 +1198,7 @@ void HWR_FrameStart(void)
  try
  {
   b->clear();
-  b->resize(4);
+  b->resize(4 + (SpriteFilter ? (1 + ColorStateWords) : 0));
  }
  catch(...)
  {
@@ -1169,10 +1209,20 @@ void HWR_FrameStart(void)
  if(!++PresentSeqCounter)
   PresentSeqCounter++;
 
- (*b)[0] = OP_PRESENT;
- (*b)[1] = disp;
- (*b)[2] = PresentSeqCounter & 0xFFFF;
- (*b)[3] = PresentSeqCounter >> 16;
+ uint16* d = b->data();
+
+ if(SpriteFilter)
+ {
+  *d++ = OP_COLORS;
+  memcpy(d, &colors, sizeof(colors));
+  d += ColorStateWords;
+  LastPresent.colors = colors;
+ }
+
+ d[0] = OP_PRESENT;
+ d[1] = disp;
+ d[2] = PresentSeqCounter & 0xFFFF;
+ d[3] = PresentSeqCounter >> 16;
 
  if(!Enqueue(b))
  {
@@ -1385,6 +1435,7 @@ enum : uint32
  HGL_STREAM_DRAW = 0x88E0,
  HGL_STREAM_READ = 0x88E1,
  HGL_RGBA8 = 0x8058,
+ HGL_RGBA8UI = 0x8D7C,
  HGL_BGRA = 0x80E1,
  HGL_UNSIGNED_BYTE = 0x1401,
  HGL_PIXEL_PACK_BUFFER = 0x88EB,
@@ -1411,7 +1462,8 @@ enum : unsigned
  TU_BG,		// Copy of the framebuffer for primitives that read it.
  TU_CLUT,	// Color lookup tables of the sprites being drawn, one per row.
  TU_SCRATCH,	// Whatever is being uploaded to(normally the framebuffer).
- TU_OUTPUT	// Output copy of the framebuffer.
+ TU_OUTPUT,	// Output copy of the framebuffer.
+ TU_COLORS	// Colors of all framebuffer words, 256 per row("ss.vdp1.sprite_filter"); see RT_SetColors().
 };
 
 //
@@ -1425,7 +1477,7 @@ enum
  IN_TEADJ, IN_NSTOP, IN_FLAGS, IN_CAT,			// ...; number of texture steps at which the second end code is hit.
  IN_SCX, IN_SCY, IN_TEXLO, IN_TEXHI,			// System clip; address of the texture row in VRAM, split into 9-bit halves.
  IN_UX0, IN_UY0, IN_UX1, IN_UY1,			// User clip
- IN_PRIM, IN_PAD0, IN_PAD1, IN_PAD2,			// Number of the primitive since the framebuffer's epoch began(low 16 bits); unused.
+ IN_PRIM, IN_FSIZE, IN_FROW, IN_FROWPOS,		// Number of the primitive since the framebuffer's epoch began(low 16 bits); for sprites to be filtered as they're drawn(otherwise 0), width in texels / 8 | height << 6, texture row, and position in the row(0...256).
  //
  IN__COUNT
 };
@@ -1435,6 +1487,131 @@ enum : int16
  INF_AA       = 0x1,	// Anti-aliasing pixels(sprites and polygons, not lines).
  INF_TEXTURED = 0x2
 };
+
+//
+// "ss.vdp1.sprite_filter": smooths the stairs that slanted and curved edges in a sprite's artwork are when enlarged, with
+// the edge detection rules of xBR(level 2; by Hyllian), but without its blending: the VDP1 deals in framebuffer words that
+// only the VDP2 turns into colors, and that carry priority and color calculation bits too, so two of them can't be mixed.
+// Each enlarged pixel gets the word of the original pixel it's in, or that of one next to it.  Colors(as of when the drawing
+// began or the picture was displayed; see OP_COLORS) are only looked at to decide where the edges are.
+//
+// It's done in two places:
+//
+//	* Sprites that aren't zoomed(CAT_BLOCKS), in the output pass, on the framebuffer.  Characters are put together from
+//	  many of those, often no larger than 16x16, and edges have to continue from one to the next.  Each of their original
+//	  pixels is exactly one block of enlarged pixels(see BlockSteps()), so the original picture is still there to be
+//	  looked at.
+//
+//	* All other sprites as they're drawn, on their pattern: what's in the framebuffer was already drawn at the higher
+//	  resolution, and has lost the shape of the texels.
+//
+// The shader that this is made part of provides:
+//	FWord(): framebuffer word of the original pixel(or texel) at an offset from the current one, or FNOTHING.
+//	FAllowed(): whether the word at an offset may be used in place of the current one.
+//
+static const char* const SpriteFilterSrc = R"(
+#define SPRITE_FILTER 1
+uniform usampler2D uColors;	// For each framebuffer word: luma, color differences, kind; see RT_SetColors().
+const uint FNOTHING = 0x10000u;	// Transparent texel
+
+uint FWord(ivec2 o);
+bool FAllowed(ivec2 o);
+
+uvec4 FColor(uint w)
+{
+ return (w == FNOTHING) ? uvec4(0u, 0u, 0u, 255u) : texelFetch(uColors, ivec2(int(w & 255u), int(w >> 8)), 0);
+}
+
+// Twice xBR's color distance(so that it's a whole number).
+int FDist(uvec4 a, uvec4 b)
+{
+ ivec3 d = abs(ivec3(a.rgb) - ivec3(b.rgb));
+
+ return (a.a != b.a) ? 320 : (2 * d.x + d.y + d.z);
+}
+
+//
+// p: position in the original pixel, 0 to 1.  Returns the offset of the original pixel whose word is to be used.
+//
+// The current pixel is E.  Each of its corners is looked at in turn, with these pixels around it(turned accordingly):
+//
+//	. B C .
+//	D E F F4
+//	G H I I4
+//	. H5 I5 .
+//
+ivec2 EdgeFilter(vec2 p)
+{
+ const int EQ = 24;	// Colors closer than this are the same.
+ uint we = FWord(ivec2(0));
+ ivec2 ret = ivec2(0);
+ int best = -1;
+
+ p -= 0.5;
+
+ for(int r = 0; r < 4; r++)
+ {
+  ivec2 x = ivec2((r == 0) ? 1 : ((r == 2) ? -1 : 0), (r == 1) ? 1 : ((r == 3) ? -1 : 0));	// Towards F
+  ivec2 y = ivec2(-x.y, x.x);	// Towards H
+  float px = dot(p, vec2(x));
+  float py = dot(p, vec2(y));
+  // Beyond the line that would cut off this corner, for an edge at 45 degrees, a flat one, and a steep one?
+  bool in_e = (px + py) > 0.5;
+  bool in_l = (px + 2.0 * py) > 0.5;
+  bool in_u = (2.0 * px + py) > 0.5;
+
+  if(!in_e && !in_l && !in_u)
+   continue;
+
+  if(FWord(x) == we || FWord(y) == we)
+   continue;
+
+  if(!FAllowed(x) && !FAllowed(y))
+   continue;
+
+  uvec4 e = FColor(we);
+  uvec4 b = FColor(FWord(-y));
+  uvec4 c = FColor(FWord(x - y));
+  uvec4 d = FColor(FWord(-x));
+  uvec4 f = FColor(FWord(x));
+  uvec4 g = FColor(FWord(y - x));
+  uvec4 h = FColor(FWord(y));
+  uvec4 i = FColor(FWord(x + y));
+  uvec4 f4 = FColor(FWord(2 * x));
+  uvec4 i4 = FColor(FWord(2 * x + y));
+  uvec4 h5 = FColor(FWord(2 * y));
+  uvec4 i5 = FColor(FWord(x + 2 * y));
+  int ec = FDist(e, c), eg = FDist(e, g), ei = FDist(e, i), ef = FDist(e, f), eh = FDist(e, h);
+  int fb = FDist(f, b), fi4 = FDist(f, i4), hd = FDist(h, d), hi5 = FDist(h, i5);
+
+  // Is there an edge between E and I(from H to F), rather than one that E and I are both on?
+  if((ec + eg + FDist(i, h5) + FDist(i, f4) + 4 * FDist(h, f)) >= (hd + hi5 + fi4 + fb + 4 * ei))
+   continue;
+
+  if(!((fb >= EQ && FDist(f, c) >= EQ) || (hd >= EQ && FDist(h, g) >= EQ) ||
+	(ei < EQ && ((FDist(f, f4) >= EQ && fi4 >= EQ) || (FDist(h, h5) >= EQ && hi5 >= EQ))) || eg < EQ || ec < EQ))
+   continue;
+
+  int fg = FDist(f, g), hc = FDist(h, c);
+  bool flat_edge = (2 * fg <= hc) && eg >= EQ && FDist(d, g) >= EQ;
+  bool steep_edge = (2 * hc <= fg) && ec >= EQ && FDist(b, c) >= EQ;
+
+  if(in_e || (in_l && flat_edge) || (in_u && steep_edge))
+  {
+   ivec2 o = (ef <= eh) ? x : y;
+   int strength = min(ef, eh);
+
+   if(strength > best && FAllowed(o))
+   {
+    best = strength;
+    ret = o;
+   }
+  }
+ }
+
+ return ret;
+}
+)";
 
 static const char* const VertexShaderSrc = R"(#version 330 core
 layout(location = 0) in ivec4 aP;
@@ -1459,6 +1636,9 @@ flat out ivec3 vGi;	// ...whole steps per pixel(signed)
 flat out ivec3 vGinc;	// ...error increment
 flat out ivec3 vGadj;	// ...error adjustment
 flat out ivec3 vGe0;	// ...initial error
+#ifdef SPRITE_FILTER
+flat out ivec4 vF;	// pattern to be filtered: width(0 if it isn't to be), height, row, position in the row(0...256)
+#endif
 void main()
 {
  int dx = aP.z - aP.x;
@@ -1490,6 +1670,9 @@ void main()
 
  // Primitive number, for the gap filling in the output pass(uSerialBase + gl_InstanceID would be the line number).
  vSerial = aX.x & 0xFFFF;
+#ifdef SPRITE_FILTER
+ vF = ivec4((aX.y & 63) << 3, (aX.y >> 6) & 255, aX.z, aX.w);
+#endif
  vP = ivec4(aP.x, aP.y, aT2.z, aT2.w);
  vL = ivec4(xmaj ? 1 : 0, ada, adb, aoff);
  vL2 = ivec4(ainc, binc, aat, (aC.z & 511) | ((aC.w & 511) << 9));
@@ -1605,6 +1788,9 @@ flat in ivec3 vGinc;
 flat in ivec3 vGadj;
 flat in ivec3 vGe0;
 flat in int vSerial;
+#ifdef SPRITE_FILTER
+flat in ivec4 vF;
+#endif
 // Framebuffer word, category of the primitive, number of the line within the pass(for debugging), and epoch.  These go into
 // one render target on purpose: with separate targets, an Intel driver was seen to end up with the value of one line
 // in one target and of another line in the other target, where two consecutive lines drew the same pixel.
@@ -1635,6 +1821,51 @@ int gapply(int pix, int g)
 
  return (pix & 0x8000) | r | (gr << 5) | (b << 10);
 }
+
+#ifdef SPRITE_FILTER
+int fcol;	// Column of the current texel(its row is vF.z).
+
+bool FAllowed(ivec2 o)
+{
+ return true;
+}
+
+// Same as in main(), except that end codes don't end anything(sprites where they would aren't filtered).
+uint FWord(ivec2 o)
+{
+ int cm = (vM.x >> 3) & 7;
+ bool ecd = (vM.x & 0x80) != 0;
+ bool spd = (vM.x & 0x40) != 0;
+ int t = clamp(fcol + o.x, 0, vF.x - 1);
+ int base = vL2.w + (clamp(vF.z + o.y, 0, vF.y - 1) - vF.z) * (vF.x >> ((cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0)));
+ int c;
+
+ if(cm <= 1)
+ {
+  c = (vram(base + (t >> 2)) >> (((t & 3) ^ 3) << 2)) & 0xF;
+
+  if((!ecd && c == 0xF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return (cm == 0) ? uint(c | (vM.y & 0xFFF0)) : texelFetch(uCLUT, ivec2(c, vM.y), 0).r;
+ }
+ else if(cm <= 4)
+ {
+  int m = (cm == 2) ? 0x3F : ((cm == 3) ? 0x7F : 0xFF);
+
+  c = (vram(base + (t >> 1)) >> (((t & 1) ^ 1) << 3)) & 0xFF;
+
+  if((!ecd && c == 0xFF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return uint((c & m) | (vM.y & 0xFFFF & ~m));
+ }
+
+ c = vram(base + t);
+
+ return ((!ecd && (c & 0xC000) == 0x4000) || (!spd && c < 0x4000)) ? FNOTHING : uint(c);
+}
+#endif
 
 void main()
 {
@@ -1728,6 +1959,21 @@ void main()
   bool ecd = (mode & 0x80) != 0;
   bool spd = (mode & 0x40) != 0;
   int rtd;
+
+#ifdef SPRITE_FILTER
+  if(vF.x != 0)
+  {
+   // How far it is from the step to this texel to the step to the next one.
+   float u = (vM.z > 0) ? clamp(float(vT.z + (k - 1) * vT.w + vM.z) / float(vM.z) - float(n), 0.0, 1.0) : 0.5;
+
+   fcol = t;
+
+   ivec2 o = EdgeFilter(vec2((vT.y >= 0) ? u : (1.0 - u), float(vF.w) / 256.0));
+
+   t += o.x;
+   base += o.y * (vF.x >> ((cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0)));
+  }
+#endif
 
   if(cm <= 1)
   {
@@ -1925,6 +2171,7 @@ enum : int16
  TIF_HSS = 0x10,	// High-speed shrink
  TIF_EOS = 0x20,	// Even/odd coordinate select(FBCR) as it was for the primitive
  TIF_CCW = 0x40,	// Vertices go around counterclockwise(as displayed).
+ TIF_FILTER = 0x100,	// "ss.vdp1.sprite_filter": to be filtered as it's drawn.
  TIF_EXACT = 0x80	// Vertices are where the game calculated them, and it's not a rectangle: covers only half an enlarged pixel more.
 };
 
@@ -2040,6 +2287,63 @@ int vstep(float pos, float len, int d)
 
  return clamp(n, 0, d);
 }
+
+#ifdef SPRITE_FILTER
+// How far into step n(what vstep() returned for the same arguments) that is, 0 to 1.
+float vstepf(float pos, float len, int d, int n)
+{
+ if(d <= 0)
+  return 0.5;
+
+ float fd = float(d);
+ float x = (len > fd) ? (pos * fd / (len - 1.0) + (len - 2.0) / (2.0 * (len - 1.0))) : ((pos + 0.5) * (fd + 1.0) / len);
+
+ return clamp(x - float(n), 0.0, 1.0);
+}
+
+ivec2 ftexel;	// Column and row of the current texel.
+
+bool FAllowed(ivec2 o)
+{
+ return true;
+}
+
+// Same as in main().
+uint FWord(ivec2 o)
+{
+ int cm = (vM.x >> 3) & 7;
+ bool ecd = (vM.x & 0x80) != 0;
+ bool spd = (vM.x & 0x40) != 0;
+ int t = clamp(ftexel.x + o.x, 0, vT.y - 1);
+ int base = vT.x + clamp(ftexel.y + o.y, 0, vT.z - 1) * (vT.y >> ((cm <= 1) ? 2 : ((cm <= 4) ? 1 : 0)));
+ int c;
+
+ if(cm <= 1)
+ {
+  c = (vram(base + (t >> 2)) >> (((t & 3) ^ 3) << 2)) & 0xF;
+
+  if((!ecd && c == 0xF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return uint((cm == 0) ? (c | (vM.y & 0xFFF0)) : vram(((vM.y & 0xFFFC) << 2) | c));
+ }
+ else if(cm <= 4)
+ {
+  int m = (cm == 2) ? 0x3F : ((cm == 3) ? 0x7F : 0xFF);
+
+  c = (vram(base + (t >> 1)) >> (((t & 1) ^ 1) << 3)) & 0xFF;
+
+  if((!ecd && c == 0xFF) || (!spd && c == 0))
+   return FNOTHING;
+
+  return uint((c & m) | (vM.y & 0xFFFF & ~m));
+ }
+
+ c = vram(base + t);
+
+ return ((!ecd && (c & 0xC000) == 0x4000) || (!spd && c < 0x4000)) ? FNOTHING : uint(c);
+}
+#endif
 
 // Gouraud value(one component) at position 'pos' of 'len' pixels, going from g0 to g1.
 int gstep(int g0, int g1, float pos, float len)
@@ -2199,6 +2503,17 @@ void main()
    tx = (vstep(cpos_d, len, (vT.y - 1) >> 1) << 1) | ((vT.w >> 5) & 1);
   else
    tx = vstep(cpos_d, len, vT.y - 1);
+#ifdef SPRITE_FILTER
+  if((vT.w & 0x100) != 0)
+  {
+   ftexel = ivec2(tx, row);
+
+   ivec2 o = EdgeFilter(vec2(vstepf(cpos_d, len, vT.y - 1, tx), vstepf(((vT.w & 8) != 0) ? (rows - 1.0 - rpos) : rpos, rows, vT.z - 1, row)));
+
+   tx += o.x;
+   row += o.y;
+  }
+#endif
   int base = vT.x + row * (vT.y >> shift);
   int color = vM.y;
   bool ecd = (mode & 0x80) != 0;
@@ -2295,6 +2610,10 @@ static uint32 FBPrims[2];	// Primitives drawn into each framebuffer since its ep
 static uint32 CurPrimSerial;	// Number of the primitive being drawn, stored with each pixel; at most 0xFFFE.
 static unsigned CurWhich;
 static int32 GLEpochLoc, GLFillEpochLoc;
+static uint32 GLColorsTex;
+static VDP2::SpriteColorState ColorsState;	// What GLColorsTex was made from.
+static bool ColorsValid;
+static uint8 ColorsBuf[0x10000][4];
 static uint32 GLTexFB[2], GLFBOFB[2];	// One per VDP1 framebuffer; GLTex and GLFBO are the ones being drawn into.
 
 enum : unsigned { CLUTRowsMax = 1024 };
@@ -2549,6 +2868,49 @@ uvec4 OutPix(ivec2 f)
  return c;
 }
 
+#ifdef SPRITE_FILTER
+ivec2 fpix;	// Current original pixel.
+uint fcat;	// Its category.
+
+// An original pixel is a block of uScale x uScale pixels.  The one in the middle stands for it; at the edges of polygons
+// and such, where the block isn't of one piece, that's most likely what the original pixel would have been.
+uvec4 FTexel(ivec2 o)
+{
+ return texelFetch(uFB, clamp(fpix + o, ivec2(0), textureSize(uFB, 0) / uScale - 1) * uScale + uScale / 2, 0);
+}
+
+uint FWord(ivec2 o)
+{
+ return FTexel(o).r;
+}
+
+// Only the edges of(and in) sprites made of blocks, and none that a mesh is involved in.
+bool FAllowed(ivec2 o)
+{
+ uint c = FTexel(o).g;
+
+ return (c & 0x120u) == 0u && ((c | fcat) & 0x200u) != 0u;
+}
+
+// c: what OutPix() returned for f.
+uvec4 FilterPix(ivec2 f, uvec4 c)
+{
+ fpix = f / uScale;
+
+ uvec4 t = FTexel(ivec2(0));
+
+ // Leave it alone if it was filled in, is part of a mesh, or wasn't drawn by what the middle of the block was drawn by.
+ if(c.g == 2u || ((c.g | t.g) & 0x120u) != 0u || c.b != t.b || c.a != t.a)
+  return c;
+
+ fcat = t.g;
+
+ ivec2 o = EdgeFilter((vec2(f - fpix * uScale) + 0.5) / float(uScale));
+
+ return (o != ivec2(0)) ? FTexel(o) : c;
+}
+#endif
+
 #ifdef PACKED
 //
 // "ss.vdp1.mesh_blend": each row of the output copy is followed by a bitmap of the pixels to be mixed as a mesh by the
@@ -2591,14 +2953,26 @@ void main()
  }
  else
  {
+#ifdef SPRITE_FILTER
+  ivec2 f0 = ivec2(p.x * 2 + 0, p.y);
+  ivec2 f1 = ivec2(p.x * 2 + 1, p.y);
+
+  w0 = FilterPix(f0, OutPix(f0)).r;
+  w1 = FilterPix(f1, OutPix(f1)).r;
+#else
   w0 = OutPix(ivec2(p.x * 2 + 0, p.y)).r;
   w1 = OutPix(ivec2(p.x * 2 + 1, p.y)).r;
+#endif
  }
 
  // Memory order of GL_BGRA: B, G, R, A = low and high byte of w0, low and high byte of w1.
  oPacked = vec4(float(w1 & 0xFFu), float(w0 >> 8), float(w0 & 0xFFu), float(w1 >> 8)) * (1.0 / 255.0);
 #else
+#ifdef SPRITE_FILTER
+ oOut = FilterPix(p, OutPix(p));
+#else
  oOut = OutPix(p);
+#endif
 #endif
 }
 )";
@@ -2656,6 +3030,17 @@ static uint32 MakeTexture(const unsigned unit, const uint32 iformat, const int32
  glTexImage2D(HGL_TEXTURE_2D, 0, iformat, w, h, 0, format, HGL_UNSIGNED_SHORT, nullptr);
 
  return tex;
+}
+
+// A fragment shader with SpriteFilterSrc made part of it, if it's going to be used.
+static std::string FilterShader(const char* fs_src)
+{
+ std::string ret = fs_src;
+
+ if(SpriteFilter)
+  ret.insert(ret.find('\n') + 1, SpriteFilterSrc);
+
+ return ret;
 }
 
 static bool RT_InitGL(void)
@@ -2739,6 +3124,10 @@ static bool RT_InitGL(void)
  GLTex = GLTexFB[0];
  GLFBO = GLFBOFB[0];
 
+ if(SpriteFilter)
+  GLColorsTex = MakeTexture(TU_COLORS, HGL_RGBA8UI, 256, 256, HGL_RGBA_INTEGER);
+ ColorsValid = false;
+
  // Row 0 of the texture is line 0 of the VDP1 framebuffer; there's no vertical flip anywhere.
  glViewport(0, 0, FBW * Scale, FBH * Scale);
  //
@@ -2750,7 +3139,7 @@ static bool RT_InitGL(void)
   // unroll its loops to the exact bounds(and leaves a plain copy when not filling); much faster on some GPUs.
   //
   {
-   std::string fs = FillFragmentShaderSrc;
+   std::string fs = FilterShader(FillFragmentShaderSrc);
    const auto subst = [&fs](const char* from, const std::string& to) { const size_t pos = fs.find(from); if(pos != std::string::npos) fs.replace(pos, strlen(from), to); };
 
    subst("uniform int uScale;", "const int uScale = " + std::to_string(Scale) + ";");
@@ -2768,22 +3157,32 @@ static bool RT_InitGL(void)
 
    glUseProgram(GLPackProg);
    glUniform1i(glGetUniformLocation(GLPackProg, "uFB"), TU_SCRATCH);
+   glUniform1i(glGetUniformLocation(GLPackProg, "uColors"), TU_COLORS);
    GLPackEpochLoc = glGetUniformLocation(GLPackProg, "uEpoch");
   }
 
   glUseProgram(GLFillProg);
   glUniform1i(glGetUniformLocation(GLFillProg, "uFB"), TU_SCRATCH);
+  glUniform1i(glGetUniformLocation(GLFillProg, "uColors"), TU_COLORS);
   glUniform1i(glGetUniformLocation(GLFillProg, "uScale"), Scale);
   glUniform1i(glGetUniformLocation(GLFillProg, "uFill"), (Scale > 1) ? FillGaps : FILL_NONE);
   GLFillEpochLoc = glGetUniformLocation(GLFillProg, "uEpoch");
 
-  if(!(GLProg = RT_MakeProgram(VertexShaderSrc, FragmentShaderSrc)))
-   return false;
+  {
+   std::string vs = VertexShaderSrc;
+
+   if(SpriteFilter)
+    vs.insert(vs.find('\n') + 1, "#define SPRITE_FILTER 1\n");
+
+   if(!(GLProg = RT_MakeProgram(vs.c_str(), FilterShader(FragmentShaderSrc).c_str())))
+    return false;
+  }
 
   glUseProgram(GLProg);
   glUniform1i(glGetUniformLocation(GLProg, "uVRAM"), TU_VRAM);
   glUniform1i(glGetUniformLocation(GLProg, "uBg"), TU_BG);
   glUniform1i(glGetUniformLocation(GLProg, "uCLUT"), TU_CLUT);
+  glUniform1i(glGetUniformLocation(GLProg, "uColors"), TU_COLORS);
   glUniform1i(glGetUniformLocation(GLProg, "uScale"), Scale);
   glUniform1i(glGetUniformLocation(GLProg, "uMeshBlend"), MeshBlend);
   GLSerialBaseLoc = glGetUniformLocation(GLProg, "uSerialBase");
@@ -2817,11 +3216,12 @@ static bool RT_InitGL(void)
  if(Triangles)
  {
 
-  if(!(GLTriProg = RT_MakeProgram(TriVertexShaderSrc, TriFragmentShaderSrc)))
+  if(!(GLTriProg = RT_MakeProgram(TriVertexShaderSrc, FilterShader(TriFragmentShaderSrc).c_str())))
    return false;
 
   glUseProgram(GLTriProg);
   glUniform1i(glGetUniformLocation(GLTriProg, "uVRAM"), TU_VRAM);
+  glUniform1i(glGetUniformLocation(GLTriProg, "uColors"), TU_COLORS);
   glUniform1i(glGetUniformLocation(GLTriProg, "uScale"), Scale);
   GLTriEpochLoc = glGetUniformLocation(GLTriProg, "uEpoch");
   glUseProgram(GLProg);
@@ -2943,7 +3343,11 @@ static void RT_KillGL(void)
 
   if(GLVRAMTex)
    glDeleteTextures(1, &GLVRAMTex);
+
+  if(GLColorsTex)
+   glDeleteTextures(1, &GLColorsTex);
  }
+ GLColorsTex = 0;
 
  GLProg = GLVBO = GLVAO = GLFBO = GLTex = GLBgTex = GLVRAMTex = GLCLUTTex = 0;
 
@@ -3003,6 +3407,13 @@ struct RPrim
  bool eos;
  bool mblend;	// Mesh drawn half-transparent("ss.vdp1.mesh_blend"): reads one copy of the framebuffer, made before the primitive.
  uint8 cat;
+ //
+ bool exact_w, exact_h;	// Enlarged, but not zoomed by the game in the direction of the pattern's rows, or columns: use BlockSteps().
+ //
+ // "ss.vdp1.sprite_filter"; see RT_SetupFilter().
+ //
+ bool blocks;	// exact_w and exact_h, so texels come out as exact blocks, which get marked CAT_BLOCKS.
+ int16 fsize, frow, frowpos;	// Filtered as it's drawn: IN_FSIZE, IN_FROW and IN_FROWPOS, the last two for the next line.  Otherwise 0.
 };
 
 static INLINE bool RT_TexelIsEndCode(const unsigned cm, const uint32 base, const uint32 t)
@@ -3089,6 +3500,23 @@ static void RT_RMWLine(const line_vertex& p0, const line_vertex& p1)
   RT_CopyBg(std::min<int32>(ax, bx) - 1, std::min<int32>(ay, by) - 1, std::max<int32>(ax, bx) + 1, std::max<int32>(ay, by) + 1);
   RMW.full_valid = false;	// Whatever comes next has to flush this line, and make a new copy.
  }
+}
+
+//
+// Sets a stepper up to go from tstart to tend with a step of 'sf' every Scale pixels(or lines), for sprites that aren't
+// zoomed(in that direction).  At the enlarged size, the VDP1's own rule gives the first and last texel half the room of the
+// others(as it does for any enlarged sprite), so that texels don't line up with the original pixels, and are not all the same
+// size: 3, 4 or 5 pixels at 4x.
+//
+// (Everything is doubled so that error is where the middle of a pixel is, for the sprite filter.)
+//
+static INLINE void BlockSteps(VileTex& t, const int32 tstart, const int32 tend, const int32 sf)
+{
+ t.t = tstart * sf;
+ t.tinc = (tend >= tstart) ? sf : -sf;
+ t.error = 1 - 2 * (int32)Scale;
+ t.error_inc = 2;
+ t.error_adj = 2 * Scale;
 }
 
 //
@@ -3199,7 +3627,7 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
  rec[IN_TEADJ] = 0;
  rec[IN_NSTOP] = 0x7FFF;
  rec[IN_FLAGS] = (aa ? INF_AA : 0) | (textured ? INF_TEXTURED : 0);
- rec[IN_CAT] = pr.cat;
+ rec[IN_CAT] = pr.cat | (pr.blocks ? CAT_BLOCKS : 0);
  rec[IN_SCX] = c_scx;
  rec[IN_SCY] = c_scy;
  rec[IN_TEXLO] = tex_base & 0x1FF;
@@ -3209,7 +3637,7 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
  rec[IN_UX1] = c_ux1;
  rec[IN_UY1] = c_uy1;
  rec[IN_PRIM] = (int16)CurPrimSerial;
- rec[IN_PAD0] = rec[IN_PAD1] = rec[IN_PAD2] = 0;
+ rec[IN_FSIZE] = rec[IN_FROW] = rec[IN_FROWPOS] = 0;
 
  if(textured)
  {
@@ -3221,6 +3649,16 @@ static bool RT_AddLine(const RPrim& pr, line_vertex p0, line_vertex p1, const bo
    t.Setup(max_adx_ady + 1, p0.t >> 1, p1.t >> 1, 2, pr.eos);
   else
    t.Setup(max_adx_ady + 1, p0.t, p1.t);
+
+  if(pr.exact_w)
+   BlockSteps(t, p0.t, p1.t, 1);
+
+  if(!hss)
+  {
+   rec[IN_FSIZE] = pr.fsize;
+   rec[IN_FROW] = pr.frow;
+   rec[IN_FROWPOS] = pr.frowpos;
+  }
 
   if(cm == 1)
   {
@@ -3551,7 +3989,7 @@ static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex*
 
  rec[TI_MODE] = (int16)mode;
  rec[TI_COLOR] = (int16)pr.color;
- rec[TI_CAT] = pr.cat;
+ rec[TI_CAT] = pr.cat | (pr.blocks ? CAT_BLOCKS : 0);
  rec[TI_PRIM] = (int16)CurPrimSerial;
  rec[TI_TEXLO] = tex_base & 0x1FF;
  rec[TI_TEXHI] = (tex_base >> 9) & 0x1FF;
@@ -3563,13 +4001,70 @@ static bool RT_AddTriQuad(const RPrim& pr, const uint16* cmd, const line_vertex*
  rec[TI_UY1] = (pr.uy1 & 0x3FF) * S + (S - 1);
  rec[TI_SCX] = (pr.scx & 0x3FF) * S + (S - 1);
  rec[TI_SCY] = (pr.scy & 0x3FF) * S + (S - 1);
- rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr.eos ? TIF_EOS : 0) | ((area2 < 0) ? TIF_CCW : 0) | (exact ? TIF_EXACT : 0);
+ rec[TI_FLAGS] = (textured ? TIF_TEXTURED : 0) | (((cmd[0] >> 4) & 0x1) ? TIF_HINV : 0) | (((cmd[0] >> 5) & 0x1) ? TIF_VINV : 0) | ((mode & 0x1000) ? TIF_HSS : 0) | (pr.eos ? TIF_EOS : 0) | ((area2 < 0) ? TIF_CCW : 0) | (exact ? TIF_EXACT : 0) | (pr.fsize ? TIF_FILTER : 0);
  rec[TI_DMAX] = dmax1;
 
  TriBuf.insert(TriBuf.end(), rec, rec + TI__COUNT);
  PassTriPrims++;
 
  return true;
+}
+
+//
+// Finds out in which directions an enlarged sprite has one texel for each original pixel(see BlockSteps()).  ov: original
+// vertices; rect, f: from VertexFractions().
+//
+static void RT_SetupExact(RPrim& pr, const uint16* cmd, const int32 (*ov)[2], const unsigned rect, const int32 (*f)[2])
+{
+ const int32 w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+ const int32 h = cmd[0x5] & 0xFF;
+ const unsigned wa = (rect == 1) ? 0 : 1;	// Axis that the rows of the pattern are along.
+
+ if(!rect)
+  return;
+
+ for(unsigned i = 0; i < 4; i++)
+ {
+  if(f[i][0] != SUBPIX_ONE / 2 || f[i][1] != SUBPIX_ONE / 2)	// Not where the command has it.
+   return;
+ }
+
+ pr.exact_w = (abs(ov[1][wa] - ov[0][wa]) == (w - 1));
+ pr.exact_h = (abs(ov[3][!wa] - ov[0][!wa]) == (h - 1));
+}
+
+//
+// "ss.vdp1.sprite_filter": decides how a sprite is going to be filtered(see SpriteFilterSrc), after RT_SetupExact().  v:
+// enlarged vertices.
+//
+static void RT_SetupFilter(RPrim& pr, const uint16* cmd, const int32 (*v)[2], const uint32 tex_base)
+{
+ const unsigned cm = (pr.mode >> 3) & 0x7;
+ const int32 w = ((cmd[0x5] >> 8) & 0x3F) << 3;
+ const int32 h = cmd[0x5] & 0xFF;
+
+ if(!w || !h || cm >= 6)
+  return;
+
+ pr.blocks = pr.exact_w && pr.exact_h;
+
+ if(pr.blocks)
+  return;
+
+ // There's nothing to smooth unless texels come out larger than one pixel, and where some are left out, those next to each
+ // other in the pattern aren't on the screen.
+ const auto len = [&](const unsigned a, const unsigned b) -> int32 { return std::max<int32>(abs(v[a][0] - v[b][0]), abs(v[a][1] - v[b][1])) + 1; };
+ const int32 lw = std::max<int32>(len(0, 1), len(3, 2));
+ const int32 lh = std::max<int32>(len(0, 3), len(1, 2));
+
+ if(lw < w || lh < h || (lw == w && lh == h))
+  return;
+
+ // What comes after the second end code in a row isn't part of the sprite, but the filter wouldn't know.
+ if(!(pr.mode & 0x80) && RT_TexHasEndCodePairs(cm, tex_base, w, h))
+  return;
+
+ pr.fsize = (w >> 3) | (h << 6);
 }
 
 static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint16* const ve)
@@ -3606,6 +4101,14 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
   const unsigned rect = VertexFractions(cmd[0] & 0x7, 4, v, (const int16*)&r[PR_FRAC], f);
 
   ScaleVerts(rect, 4, v, f);
+
+  if(textured)
+  {
+   RT_SetupExact(pr, cmd, ov, rect, f);
+
+   if(SpriteFilter)
+    RT_SetupFilter(pr, cmd, v, tex_base);
+  }
 
   for(unsigned i = 0; i < 4; i++)
   {
@@ -3656,6 +4159,9 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
    tv[1 ^ v_inv] = h ? (h - 1) : 0;
 
    big_t.Setup(dmax + 1, tv[0], tv[1], w >> spr_w_shift_tab[cm]);
+
+   if(pr.exact_h)
+    BlockSteps(big_t, tv[0], tv[1], w >> spr_w_shift_tab[cm]);
   }
  }
 
@@ -3705,7 +4211,21 @@ static void RT_AddQuad(RPrim& pr, const uint16* r, const uint16*& vp, const uint
   }
 
   if(textured)
-   line_tex_base = tex_base + big_t.PreStep();
+  {
+   const int32 row_offs = big_t.PreStep();
+
+   line_tex_base = tex_base + row_offs;
+
+   if(pr.fsize)
+   {
+    // As in the fragment shader: how far it is from the step to this row to the step to the next one.
+    const int32 adj = big_t.error_adj;
+    const int32 pos = (adj > 0) ? (int32)std::min<int64>(256, std::max<int64>(0, (int64)256 * (big_t.error - big_t.error_inc + adj) / adj)) : 128;
+
+    pr.frow = row_offs / abs(big_t.tinc);
+    pr.frowpos = (big_t.tinc >= 0) ? pos : (256 - pos);
+   }
+  }
 
   if((pr.cat & CAT_RMW) && !pr.mblend)
    RT_RMWLine(lp[0], lp[1]);
@@ -3823,6 +4343,8 @@ static void RT_AddPrim(const uint16* r, const uint16*& vp, const uint16* const v
  const bool msb_on = (bool)(pr.mode & 0x8000);
  const bool rmw = msb_on || (pr.mode & 0x1);
 
+ pr.exact_w = pr.exact_h = pr.blocks = false;
+ pr.fsize = pr.frow = pr.frowpos = 0;
  pr.mblend = MeshBlend && (pr.mode & 0x8100) == 0x100;
  pr.cat = CAT_GPU | type;
 
@@ -4199,7 +4721,7 @@ static void RT_WideEnd(const uint16* ref, const unsigned prims, const unsigned f
    fp.write(ref, FBWords * sizeof(uint16));
    fp.close();
 
-   if(FillGaps)
+   if(FillGaps || SpriteFilter)
    {
     // The same, after the output pass.
     RT_OutputBegin(CurWhich);
@@ -4383,6 +4905,102 @@ static void RT_ApplyVRAM(const uint16* p)
  }
 }
 
+//
+// Works out what color each of the 65536 framebuffer words is displayed as, for the sprite filter to tell edges by; see
+// T_DrawSpriteData() in vdp2_render.cpp.  p: a VDP2::SpriteColorState.  Anything drawn so far must have been flushed.
+//
+// Bytes: luma, color differences(+ 128), and the kind of word: 0 if there's nothing to see, 1 for a color, 2 for a shadow on
+// what's underneath.  The others are 0 unless it's a color.
+//
+static void RT_SetColors(const uint16* p)
+{
+ if(ColorsValid && !memcmp(p, &ColorsState, sizeof(ColorsState)))
+  return;
+
+ memcpy(&ColorsState, p, sizeof(ColorsState));
+ ColorsValid = true;
+ //
+ // Priority number, whether the highest bit is a shadow(or sprite window) bit, dot color; by sprite type.
+ //
+ static const struct { uint8 pr_shift, pr_mask; bool sd; uint16 dc_mask; } types[0x10] =
+ {
+  { 14, 0x3, false, 0x7FF }, { 13, 0x7, false, 0x7FF }, { 14, 0x1, true,  0x7FF }, { 13, 0x3, true,  0x7FF },
+  { 13, 0x3, true,  0x3FF }, { 12, 0x7, true,  0x7FF }, { 12, 0x7, true,  0x3FF }, { 12, 0x7, true,  0x1FF },
+  {  7, 0x1, false, 0x07F }, {  7, 0x1, false, 0x03F }, {  6, 0x3, false, 0x03F }, {  0, 0x0, false, 0x03F },
+  {  7, 0x1, false, 0x0FF }, {  7, 0x1, false, 0x0FF }, {  6, 0x3, false, 0x0FF }, {  0, 0x0, false, 0x0FF }
+ };
+ const VDP2::SpriteColorState& s = ColorsState;
+ const unsigned type = s.spctl & 0xF;
+ const bool win = s.spctl & 0x10;
+ const bool rgb_mode = s.spctl & 0x20;
+ const unsigned cao = ((s.craofb >> 4) & 0x7) << 8;
+ const auto& ty = types[type];
+ const uint32 shadow = 2U << 24;
+ uint32 pal[2][2048];	// [1]: darkened by the sprite's own shadow bit
+ bool vis[8];
+ const auto yuv = [](const int32 r, const int32 g, const int32 b) -> uint32
+ {
+  const uint32 y = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+  const uint32 u = (-11076 * r - 21692 * g + 32768 * b + 128 * 65536 + 32767) >> 16;
+  const uint32 v = (32768 * r - 27460 * g - 5308 * b + 128 * 65536 + 32767) >> 16;
+
+  return y | (u << 8) | (v << 16) | (1U << 24);
+ };
+ const auto yuv15 = [&yuv](const uint32 c) -> uint32 { return yuv((c & 0x1F) << 3, ((c >> 5) & 0x1F) << 3, ((c >> 10) & 0x1F) << 3); };
+
+ for(unsigned i = 0; i < 2048; i++)
+ {
+  if(s.cram_mode >= 2)
+  {
+   const uint16 hi = s.cram[i & 0x3FF];
+   const uint16 lo = s.cram[0x400 | (i & 0x3FF)];
+
+   pal[0][i] = yuv(lo & 0xFF, lo >> 8, hi & 0xFF);
+   pal[1][i] = yuv((lo & 0xFF) >> 1, lo >> 9, (hi & 0xFF) >> 1);
+  }
+  else
+  {
+   pal[0][i] = yuv15(s.cram[i]);
+   pal[1][i] = yuv15((s.cram[i] >> 1) & 0x3DEF);
+  }
+ }
+
+ for(unsigned i = 0; i < 8; i++)
+  vis[i] = (bool)((s.pris[i >> 1] >> ((i & 1) << 3)) & 0x7);
+
+ for(unsigned w = 0; w < 0x10000; w++)
+ {
+  uint32 c;
+
+  if(rgb_mode && (w & 0x8000))
+  {
+   const bool tp = (type & 0x8) ? !(w & 0xFF) : (win && type >= 0x2 && !(w & 0x7FFF));
+
+   c = (tp || !vis[0]) ? 0 : yuv15(w);
+  }
+  else
+  {
+   const unsigned src = (type & 0x8) ? (w & 0xFF) : w;
+   const unsigned dc = src & ty.dc_mask;
+   const bool sd = ty.sd && (src & 0x8000);
+
+   if(!src || !vis[(src >> ty.pr_shift) & ty.pr_mask])
+    c = 0;
+   else if(dc == (ty.dc_mask & ~1U))
+    c = shadow;
+   else if(sd && !(src & 0x7FFF))
+    c = (!win && (s.sdctl & 0x100)) ? shadow : 0;
+   else
+    c = pal[sd && !win][(cao + dc) & 0x7FF];
+  }
+
+  MDFN_en32lsb(ColorsBuf[w], c);
+ }
+
+ glActiveTexture(HGL_TEXTURE0 + TU_COLORS);
+ glTexSubImage2D(HGL_TEXTURE_2D, 0, 0, 0, 256, 256, HGL_RGBA_INTEGER, HGL_UNSIGNED_BYTE, ColorsBuf);
+}
+
 static void RT_RenderPass(const PassBuf& b)
 {
  const uint16* p = b.data();
@@ -4468,6 +5086,12 @@ static void RT_RenderPass(const PassBuf& b)
    case OP_PRESENT:
 	RT_Present(p[0], p[1] | ((uint32)p[2] << 16));
 	p += 3;
+	break;
+
+   case OP_COLORS:
+	RT_Flush();
+	RT_SetColors(p);
+	p += ColorStateWords;
 	break;
 
    case OP_VRAM:
@@ -4591,7 +5215,7 @@ static int RThreadEntry(void* data)
 //
 //
 //
-void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel)
+void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gaps, const bool triangles, const bool mesh_blend, const bool subpixel, const bool sprite_filter)
 {
  HWR_Active = false;
 
@@ -4627,6 +5251,7 @@ void HWR_Init(const unsigned renderer, const unsigned scale, const bool fill_gap
 
   Triangles = (Scale > 1) && triangles;
   MeshBlend = (Scale > 1) && mesh_blend;
+  SpriteFilter = (Scale > 1) && sprite_filter;
   PresentRowWords = 352 * Scale + (MeshBlend ? 352 * Scale / 16 : 0);
   HWR_DumpRequest = 0;
 
