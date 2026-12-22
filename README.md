@@ -15,7 +15,7 @@ The VDP1 draws sprites and polygons on the GPU, using OpenGL 3.3 core in its own
 - At scale 1 the GPU output is only compared against the software renderer, with statistics printed to the console. The picture shown is the software one, so this mode is for checking, not speed.
 - If OpenGL cannot be initialized, the core falls back to the software renderer.
 
-### Enlarged output
+### Enlarged output (upscaling)
 
 `ss.vdp1.scale` (1 to 8)
 
