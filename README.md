@@ -2,7 +2,7 @@
 
 This is a fork of [Mednafen](https://mednafen.github.io/) 1.32.1 that adds an experimental OpenGL renderer for the Sega Saturn's VDP1 and an enlarged, higher-resolution output for Saturn games. It also changes the default deinterlacer from weave to adaptive, and adds an optional MCP server so AI assistants can use the debugger. The rest of Mednafen is unchanged.
 
-With the GPU renderer off, the Saturn emulation and savestates match upstream 1.32.1. This was checked in the project's tests. Interlaced pictures differ by default because of the deinterlacer change; see [Adaptive deinterlacer](#adaptive-deinterlacer-default) below.
+With the GPU renderer off and `ss.cpu_cache` left at `auto`, the Saturn emulation and savestates match upstream 1.32.1. This was checked in the project's tests. Interlaced pictures differ by default because of the deinterlacer change; see [Adaptive deinterlacer](#adaptive-deinterlacer-default) below.
 
 ## What the fork adds
 
@@ -88,6 +88,20 @@ At scales above 1, each sub-row of the enlarged picture is deinterlaced on its o
 
 The other deinterlacers are still available. Set `video.deinterlacer weave` to get upstream's default.
 
+### Full CPU cache emulation for every game (accuracy)
+
+`ss.cpu_cache full`
+
+To save time, Mednafen reads the instructions of most Saturn games straight from memory, at no cost in emulated time. Code then runs faster than on a real Saturn, and a game or patch that forgets to clear the CPU cache after changing its own code still works. Mednafen can emulate the cache completely, but only does so for the games in its internal database. With this on, it does so for every game.
+
+- It is closer to a real Saturn, but not cycle-accurate. Bus, DMA and VDP timing are as approximate as before.
+- It is useful for testing translation patches and homebrew, because it shows some faults that would otherwise only appear on a real Saturn.
+- It lowered the unthrottled frame rate by 13 to 16% in the four games measured.
+- Savestates can be loaded with either setting, whichever one they were saved with.
+- "Digital Monster Version S" is known to hang with it, according to Mednafen's own notes.
+
+To use another value for one game, put `ss.cpu_cache auto` (or `full`) in a file named after the game's disc image, for example `pgconfig/Sonic R (USA, Brazil).ss.cfg` in the Mednafen base directory.
+
 ### MCP debug server
 
 `mcp.enable 1`
@@ -131,11 +145,12 @@ The 42 tools, their arguments and their limits are in [Documentation/mcp-server.
 | `ss.vdp1.sprite_filter` | 0 or 1 | `0` | Smooths the stair-stepped edges in enlarged sprites. |
 | `ss.vdp2.rotation_hires` | 0 or 1 | `0` | Draws ground, water and other rotating VDP2 backgrounds at the full output resolution. |
 | `ss.vdp2.threads` | 0 to 8 | `1` | Number of CPU threads that draw the enlarged picture. More threads are faster, mostly at 4x and above and with `rotation_hires`, and use more of the processor. 0 picks one for every two logical processors, at most 4. The picture is the same with any number, apart from one rare case described in the milestone log. |
+| `ss.cpu_cache` | `auto`, `full` | `auto` | `full` emulates the CPU caches completely for every game, for timing closer to a real Saturn. `auto` does so only for the games in the internal database. |
 | `video.deinterlacer` | `weave`, `bob`, `bob_offset`, `blend`, `blend_rg`, `adaptive` | `adaptive` | Deinterlacing for interlaced video. Upstream's default is `weave`. |
 | `mcp.enable` | 0 or 1 | `0` | Starts the MCP debug server on 127.0.0.1. Takes effect at startup. |
 | `mcp.port` | 1 to 65535 | `8765` | The MCP server's TCP port. |
 
-The `ss.vdp1` and `ss.vdp2` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend`, `subpixel`, `sprite_filter`, `rotation_hires` and `threads` only have an effect with `renderer opengl` and `scale` 2 or above.
+The `ss.vdp1`, `ss.vdp2` and `ss.cpu_cache` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend`, `subpixel`, `sprite_filter`, `rotation_hires` and `threads` only have an effect with `renderer opengl` and `scale` 2 or above.
 
 Example:
 

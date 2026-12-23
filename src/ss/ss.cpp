@@ -1276,6 +1276,12 @@ static void MDFN_COLD InitCommon(unsigned cpucache_emumode, unsigned horrible_ha
  const char* cart_rom_path_sname = nullptr;
 
  //
+ // Full CPU cache emulation for every game, instead of only for the games in the internal database, if the user wants it.
+ //
+ if(MDFN_GetSettingUI("ss.cpu_cache") != CPUCACHE_EMUMODE__COUNT)
+  cpucache_emumode = MDFN_GetSettingUI("ss.cpu_cache");
+
+ //
  // Handle debug overrides for CPU cache emulation mode and horrible hacks.
  //
  {
@@ -2446,6 +2452,14 @@ static const MDFNSetting_EnumList DBGMask_List[] =
 };
 #endif
 
+static const MDFNSetting_EnumList CPUCache_List[] =
+{
+ { "auto",	CPUCACHE_EMUMODE__COUNT,	gettext_noop("Automatic"), gettext_noop("Emulate instruction fetches through the caches only for games that the internal database lists as needing it, and data accesses for all games.") },
+ { "full",	CPUCACHE_EMUMODE_FULL,		gettext_noop("Full"), gettext_noop("Emulate the caches completely for every game.") },
+
+ { NULL, 0 },
+};
+
 static const MDFNSetting_EnumList CEM_List[] =
 {
  { "data_cb",	CPUCACHE_EMUMODE_DATA_CB,	gettext_noop("Data only, with high-level bypass") },
@@ -2524,6 +2538,8 @@ static const MDFNSetting SSSettings[] =
  { "ss.cart.ultraman_path", MDFNSF_EMU_STATE | MDFNSF_CAT_PATH, gettext_noop("Path to Ultraman ROM image."), NULL, MDFNST_STRING, "mpr-19367-mx.ic1" },
  { "ss.cart.satar4mp_path", MDFNSF_EMU_STATE | MDFNSF_CAT_PATH | MDFNSF_SUPPRESS_DOC | MDFNSF_NONPERSISTENT, gettext_noop("Path to Action Replay 4M Plus firmware image."), NULL, MDFNST_STRING, "satar4mp.bin" },
 // { "ss.cart.modem_port", MDFNSF_NOFLAGS, gettext_noop("TCP/IP port to use for modem emulation."), gettext_noop("A value of \"0\" disables network access."), MDFNST_UINT, "4920", "0", "65535" },
+
+ { "ss.cpu_cache", MDFNSF_EMU_STATE | MDFNSF_UNTRUSTED_SAFE, gettext_noop("SH-2 CPU cache emulation."), gettext_noop("With \"auto\", instruction fetches in most games take no memory time and always see what is in memory at the moment, so code runs faster than it does on a real Saturn, and a missing cache purge can go unnoticed.  \"full\" is closer to the real Saturn in both respects, at the cost of higher host CPU usage.  It is still not cycle-accurate, and \"Digital Monster Version S\" is known to hang with it.\n\nTakes effect when a game is loaded.  ST-V games and bootable cart ROM images always use full emulation."), MDFNST_ENUM, "auto", NULL, NULL, NULL, NULL, CPUCache_List },
 
  { "ss.midi", MDFNSF_EMU_STATE, gettext_noop("MIDI I/O connection."), NULL, MDFNST_ENUM, "none", NULL, NULL, NULL, NULL, MIDI_IO_List },
  

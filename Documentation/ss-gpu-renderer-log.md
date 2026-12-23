@@ -1669,3 +1669,49 @@ The machine's own speed varied by up to a third during the day, so only numbers 
 
 - Games on Linux, and other processors. The Intel laptop was only imitated, by allowing 8 of the 16 logical processors here.
 - Rewinding by hand. State loading during play and the per-frame state saving of the rewind function were covered.
+
+---
+
+## Full CPU cache emulation as a setting (`ss.cpu_cache`)
+
+**Date:** 2026-12-23
+**Status:** done on Windows (MSYS2 MINGW64, Ryzen 7 9850X3D), not committed. Not built on Linux. Not part of the GPU renderer; recorded here because this is the fork's log.
+
+The Saturn core is not cycle-accurate. `src/ss/sh7095.inc` itself says that "overall timing is extremely approximate". One large simplification can be switched off with code that already exists: for most games, instruction fetches skip the SH-2's cache and take no memory time. Upstream emulates the cache completely only for the games in its database (`db.cpp`), because of the processor load.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/ss.cpp` | `ss.cpu_cache`: `auto` (default, as before) or `full` (every game). Applied in `InitCommon()`. The debug override `ss.dbg_cem`, which is not saved, still wins over it. |
+| `README.md` | Description, and how to set it for one game. |
+
+### Results
+
+| Check | Result |
+|---|---|
+| `auto` against the build from before, 4 games, same button presses | All 36 pictures and 36 states identical |
+| `full` against the old build with `-ss.dbg_cem full`, same play | All 36 pictures and 36 states identical |
+| OpenGL at 4x, with and without `ss.vdp1.subpixel`, against software, in both modes | All 144 states identical, leaving out the preview picture that a state file contains |
+| States saved in one mode and loaded in the other, both ways, 4 games | The games play on |
+| Saved in `mednafen.cfg`; overridden by a per-game file; invalid value refused | Works |
+| 21 games from power-on, 7,300 frames each, in both modes | No crash or hang; the same screens in both, with small shifts in time |
+
+Frames per second, unthrottled, software renderer, median of 3:
+
+| Game | `auto` | `full` |
+|---|---|---|
+| Sonic R | 180 | 156 |
+| Street Racer | 170 | 144 |
+| Zen Nihon Pro Wres | 140 | 120 |
+| Burning Rangers | 160 | 135 |
+
+### Findings
+
+- **Tighter synchronization is affordable here, but does nothing alone.** A test build updated the SCU, VDP1 and sound at least every 2 cycles instead of every 64 to 1,019, on top of `full`. It ran at 72 to 89 fps in three of these games, 1.6 to 1.7 times slower than `full`. How each part spends its time would have to be modelled as well.
+- State files contain a preview picture. Comparisons between renderers have to skip it.
+
+### Not verified
+
+- Linux, the Intel laptop, netplay, and play beyond the first two minutes of each game.
+- "Digital Monster Version S", which hangs with full emulation according to a comment in `db.cpp`. ST-V games.
