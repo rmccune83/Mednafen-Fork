@@ -60,6 +60,7 @@
 #endif
 
 #include <time.h>
+#include <unistd.h>
 
 namespace Mednafen
 {
@@ -782,6 +783,18 @@ bool Sem_Post(Sem* sem) noexcept
 }
 
 #endif
+
+unsigned CPU_Count(void) noexcept
+{
+#ifdef _SC_NPROCESSORS_ONLN
+ const long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+ if(n > 0)
+  return n;
+#endif
+
+ return 1;
+}
 
 }
 }

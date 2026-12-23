@@ -99,7 +99,7 @@ void HWR_FrameStart(void);
 uint32 HWR_DisplaySeq(void);
 
 //
-// For the thread that draws the display: waits for the copy that HWR_DisplaySeq() promised, and returns a pointer to the
+// For the threads that draw the display: waits for the copy that HWR_DisplaySeq() promised, and returns a pointer to the
 // rows that correspond to line 'line' of the original framebuffer: *scale rows of 352 * *scale words each, *pitch
 // words apart.  Returns a null pointer if the copy couldn't be made.  The pointer stays good until the frame after the
 // next one has begun.

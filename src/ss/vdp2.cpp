@@ -905,14 +905,14 @@ void Init(const bool IsPAL, const uint64 affinity)
  VDP2REND_Init(IsPAL, affinity);
 }
 
-void SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale, const bool rotation_hires)
+void SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale, const bool rotation_hires, const unsigned threads)
 {
  if(PAL)
   gi->fps = 65536 * 256 * (1734687500.0 / 61 / 4 / 455 / ((313 + 312.5) / 2.0));
  else
   gi->fps = 65536 * 256 * (1746818181.8 / 61 / 4 / 455 / ((263 + 262.5) / 2.0));
 
- VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend, out_scale, rotation_hires);
+ VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend, out_scale, rotation_hires, threads);
 }
 
 void Kill(void)

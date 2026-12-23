@@ -33,6 +33,12 @@
 #include "vdp1_hwr.h"
 
 #include <atomic>
+#include <type_traits>
+#include <stddef.h>
+
+#ifdef __SSE2__
+ #include <emmintrin.h>
+#endif
 
 namespace MDFN_IEN_SS
 {
@@ -50,28 +56,157 @@ static bool DoHBlend;
 //
 static unsigned OutScale = 1;
 enum : unsigned { OutScaleMax = 8 };
-static int64 WideT[8];	// Microseconds: all of DrawLine(), waiting for the enlarged sprite rows, widening, sprite + window, mixing, comparing, sprite data, rotation layer.
-static uint64 WideLines[2];	// Lines drawn, lines drawn with enlarged sprite rows.
-static uint64 WidePix[2];	// Output pixels in rows with enlarged sprite data, and of those, how many had to be mixed.
-static bool OutScaleSplit;
+static bool RotHires;		// "ss.vdp2.rotation_hires"; only with OutScale > 1.
+static bool OutScaleSplit;	// Debugging aid(environment variable MDFN_SS_VDP2_SPLIT): left half of each line from the software renderer.
 static bool PerfReport;		// MDFN_SS_PERF: frame rate and waiting times every 600 frames.
-static int64 PerfEndWaitUS;	// Debugging aid(environment variable MDFN_SS_VDP2_SPLIT): left half of each line from the software renderer.
-static uint32 ScaleTmp[704 + 64];	// A line at its original size, on its way to being enlarged.
+static int64 PerfEndWaitUS;
 static int LineVisFirst, LineVisLast;
 static uint32 NextOutLine;
 static bool Clock28M;
 static unsigned VisibleLines;
 static VDP2Rend_LIB LIB[256];
-static uint16 VRAM[262144];
-static uint16 CRAM[2048];
+static INLINE int64 PerfTime(void)
+{
+ return MDFN_UNLIKELY(PerfReport) ? Time::MonoUS() : 0;
+}
 
-static uint8 HRes, VRes;
-static bool BorderMode;
-static uint8 InterlaceMode;
+static const uint16 DummyTileNT[8 * 8 * 4 / sizeof(uint16)] = { 0 };
+
+// Which of 16 words are different, by bit.
+static INLINE uint32 WideDiff16(const uint16* const a, const uint16* const b)
+{
+#ifdef __SSE2__
+ const __m128i d0 = _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(a + 0)), _mm_loadu_si128((const __m128i*)(b + 0)));
+ const __m128i d1 = _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)(a + 8)), _mm_loadu_si128((const __m128i*)(b + 8)));
+
+ return _mm_movemask_epi8(_mm_packs_epi16(d0, d1)) ^ 0xFFFF;
+#else
+ uint32 ret = 0;
+
+ for(unsigned i = 0; i < 16; i += 4)
+ {
+  uint64 a4, b4;
+
+  memcpy(&a4, a + i, sizeof(a4));
+  memcpy(&b4, b + i, sizeof(b4));
+
+  if(MDFN_UNLIKELY(a4 != b4))
+  {
+   for(unsigned s = 0; s < 4; s++)
+    ret |= (uint32)(a[i + s] != b[i + s]) << (i + s);
+  }
+ }
+
+ return ret;
+#endif
+}
+
+#ifdef __SSE2__
+// From 64 bits compared as two halves for each of 4 64-bit values, to a bit for each value whose halves are both the same.
+static INLINE uint32 WideMaskBits(const __m128i c0, const __m128i c1)
+{
+ const __m128 f0 = _mm_castsi128_ps(c0);
+ const __m128 f1 = _mm_castsi128_ps(c1);
+
+ return _mm_movemask_ps(_mm_and_ps(_mm_shuffle_ps(f0, f1, 0x88), _mm_shuffle_ps(f0, f1, 0xDD)));
+}
+#endif
+
+// Which of the first count(up to 8) values are the same, by bit; higher bits are undefined.  a[count] must exist, if count is odd.
+template<unsigned count>
+static INLINE uint32 WideEqual(const uint64* const a, const uint64* const b)
+{
+#ifdef __SSE2__
+ const auto cmp = [a, b](const unsigned n) { return _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)&a[(n < count) ? n : 0]), _mm_loadu_si128((const __m128i*)&b[(n < count) ? n : 0])); };
+ uint32 ret = WideMaskBits(cmp(0), cmp(2));
+
+ if(count > 4)
+  ret |= WideMaskBits(cmp(4), cmp(6)) << 4;
+
+ return ret;
+#else
+ uint32 ret = 0;
+
+ for(unsigned n = 0; n < count; n++)
+  ret |= (uint32)(a[n] == b[n]) << n;
+
+ return ret;
+#endif
+}
+
+// Likewise, with one value to compare with, after masking.
+template<unsigned count>
+static INLINE uint32 WideEqual(const uint64* const a, const uint64 mask, const uint64 b)
+{
+#ifdef __SSE2__
+ const __m128i m = _mm_set1_epi64x(mask);
+ const __m128i r = _mm_set1_epi64x(b);
+ const auto cmp = [a, m, r](const unsigned n) { return _mm_cmpeq_epi32(_mm_and_si128(_mm_loadu_si128((const __m128i*)&a[(n < count) ? n : 0]), m), r); };
+ uint32 ret = WideMaskBits(cmp(0), cmp(2));
+
+ if(count > 4)
+  ret |= WideMaskBits(cmp(4), cmp(6)) << 4;
+
+ return ret;
+#else
+ uint32 ret = 0;
+
+ for(unsigned n = 0; n < count; n++)
+  ret |= (uint32)((a[n] & mask) == b) << n;
+
+ return ret;
+#endif
+}
+
+// Stores v at those of the first count(up to 8) places whose bits are set.
+template<unsigned count>
+static INLINE void WideFill(uint32* const p, const uint32 bits, const uint32 v)
+{
+#ifdef __SSE2__
+ if(count > 3)
+ {
+  const __m128i vv = _mm_set1_epi32(v);
+  const __m128i b = _mm_set1_epi32(bits);
+
+  for(unsigned n = 0; n + 4 <= count; n += 4)
+  {
+   const __m128i sel = n ? _mm_set_epi32(0x80, 0x40, 0x20, 0x10) : _mm_set_epi32(0x8, 0x4, 0x2, 0x1);
+   const __m128i m = _mm_cmpeq_epi32(_mm_and_si128(b, sel), sel);
+   const __m128i old = _mm_loadu_si128((const __m128i*)&p[n]);
+
+   _mm_storeu_si128((__m128i*)&p[n], _mm_or_si128(_mm_and_si128(m, vv), _mm_andnot_si128(m, old)));
+  }
+ }
+
+ for(unsigned n = count & ~3; n < count; n++)
+#else
+ for(unsigned n = 0; n < count; n++)
+#endif
+  p[n] = ((bits >> n) & 1) ? v : p[n];
+}
+
+//
+// Everything a line is drawn from, and the code that draws it.  Each rendering thread has one of these to itself, with its own copy
+// of the VDP2's memory and registers; see RThreadEntry().
+//
+struct LineRenderer
+{
+
+int64 WideT[8];	// Microseconds: all of DrawLine(), waiting for the enlarged sprite rows, widening, sprite + window, mixing, comparing, sprite data, rotation layer.
+uint64 WideLines[2];	// Lines drawn, lines drawn with enlarged sprite rows.
+uint64 WidePix[2];	// Output pixels in rows with enlarged sprite data, and of those, how many had to be mixed.
+uint32 ScaleTmp[704 + 64];	// A line at its original size, on its way to being enlarged.
+
+uint16 VRAM[262144];
+uint16 CRAM[2048];
+
+uint8 HRes, VRes;
+bool BorderMode;
+uint8 InterlaceMode;
 enum { IM_NONE, IM_ILLEGAL, IM_SINGLE, IM_DOUBLE };
 
-static bool CRKTE;
-static uint8 CRAM_Mode;
+bool CRKTE;
+uint8 CRAM_Mode;
 enum
 {
  CRAM_MODE_RGB555_1024	= 0,
@@ -79,88 +214,87 @@ enum
  CRAM_MODE_RGB888_1024	= 2,
  CRAM_MODE_ILLEGAL	= 3
 };
-static uint8 VRAM_Mode;
-static uint8 RDBS_Mode;
+uint8 VRAM_Mode;
+uint8 RDBS_Mode;
 
-static uint8 VCPRegs[4][8];
-static const uint16 DummyTileNT[8 * 8 * 4 / sizeof(uint16)] = { 0 };
+uint8 VCPRegs[4][8];
 
-static uint32 UserLayerEnableMask;
+uint32 UserLayerEnableMask;
 //
 //
 //
-static uint16 BGON;
-static uint16 MZCTL;
-static uint8 MosaicVCount;
+uint16 BGON;
+uint16 MZCTL;
+uint8 MosaicVCount;
 
-static uint8 SFSEL;
-static uint16 SFCODE;
+uint8 SFSEL;
+uint16 SFCODE;
 
-static uint16 CHCTLA;
-static uint16 CHCTLB;
+uint16 CHCTLA;
+uint16 CHCTLB;
 
-static uint16 BMPNA;
-static uint8 BMPNB;
+uint16 BMPNA;
+uint8 BMPNB;
 
-static uint16 PNCN[4];
-static uint16 PNCNR;
+uint16 PNCN[4];
+uint16 PNCNR;
 
-static uint16 PLSZ;
-static uint16 MPOFN;
-static uint16 MPOFR;
+uint16 PLSZ;
+uint16 MPOFN;
+uint16 MPOFR;
 
-static uint8 MapRegs[4][4];
-static uint8 RotMapRegs[2][16];
+uint8 MapRegs[4][4];
+uint8 RotMapRegs[2][16];
 //
-static uint16 XScrollI[4], YScrollI[4];
-static uint8 XScrollF[2], YScrollF[2];
+uint16 XScrollI[4], YScrollI[4];
+uint8 XScrollF[2], YScrollF[2];
 
-static uint16 ZMCTL;
-static uint16 SCRCTL;
-static uint32 LineScrollAddr[2];
-static uint32 VCScrollAddr;
-static uint32 VCLast[2];
+uint16 ZMCTL;
+uint16 SCRCTL;
+uint32 LineScrollAddr[2];
+uint32 VCScrollAddr;
+uint32 VCLast[2];
 
-static uint16 XCoordInc[2], YCoordInc[2];
-static uint32 YCoordAccum[2];
-static uint32 MosEff_YCoordAccum[2];
+uint16 XCoordInc[2], YCoordInc[2];
+uint32 YCoordAccum[2];
+uint32 MosEff_YCoordAccum[2];
 
-static uint32 CurXScrollIF[2];
-static uint32 CurYScrollIF[2];
-static uint16 CurXCoordInc[2];
-static uint32 CurLSA[2];
+uint32 CurXScrollIF[2];
+uint32 CurYScrollIF[2];
+uint16 CurXCoordInc[2];
+uint32 CurLSA[2];
 
-static uint16 NBG23_YCounter[2];
-static uint16 MosEff_NBG23_YCounter[2];
+uint16 NBG23_YCounter[2];
+uint16 MosEff_NBG23_YCounter[2];
 //
-static uint8 RPMD;
-static uint8 KTCTL[2];
-static uint16 OVPNR[2];
+uint8 RPMD;
+uint8 KTCTL[2];
+uint16 OVPNR[2];
 //
-static uint32 BKTA;
-static uint32 CurBackTabAddr;
-static uint16 CurBackColor;
+uint32 BKTA;
+uint32 CurBackTabAddr;
+uint16 CurBackColor;
 
-static uint32 LCTA;
-static uint32 CurLCTabAddr;
-static uint16 CurLCColor;
+uint32 LCTA;
+uint32 CurLCTabAddr;
+uint16 CurLCColor;
 
-static uint8 LineColorEn;
+uint8 LineColorEn;
 
-static uint16 SFPRMD;
-static uint16 CCCTL;
-static uint16 SFCCMD;
+uint16 SFPRMD;
+uint16 CCCTL;
+uint16 SFCCMD;
 //
-static uint8 NBGPrioNum[4];
-static uint8 RBG0PrioNum;
+uint8 NBGPrioNum[4];
+uint8 RBG0PrioNum;
 
-static uint8 NBGCCRatio[4];
-static uint8 RBG0CCRatio;
-static uint8 LineColorCCRatio;
-static uint8 BackCCRatio;
+uint8 NBGCCRatio[4];
+uint8 RBG0CCRatio;
+uint8 LineColorCCRatio;
+uint8 BackCCRatio;
 
 //
-static struct
+struct
 {
  uint16 XStart, XEnd;
  uint32 LineWinAddr;
@@ -171,7 +305,7 @@ static struct
  uint32 CurLineWinAddr;
 } Window[2];
 
-static uint8 WinControl[8];
+uint8 WinControl[8];
 enum
 {
  WINLAYER_NBG0 = 0,
@@ -184,27 +318,27 @@ enum
  WINLAYER_CC = 7,
 };
 
-static std::array<unsigned, 5> WinPieces;
+std::array<unsigned, 5> WinPieces;
 //
-static uint8 SpriteCCCond;
-static uint8 SpriteCCNum;
-static uint8 SPCTL_Low;
+uint8 SpriteCCCond;
+uint8 SpriteCCNum;
+uint8 SPCTL_Low;
 
-static uint16 SDCTL;
+uint16 SDCTL;
 
-static uint8 SpritePrioNum[8];
-static uint8 SpriteCCRatio[8];
+uint8 SpritePrioNum[8];
+uint8 SpriteCCRatio[8];
 
-static uint8 SpriteCCLUT[8];	// Temp optimization data
-static uint8 SpriteCC3Mask; 	// Temp optimization data
+uint8 SpriteCCLUT[8];	// Temp optimization data
+uint8 SpriteCC3Mask; 	// Temp optimization data
 
 //
-static uint8 CRAMAddrOffs_NBG[4];
-static uint8 CRAMAddrOffs_RBG0;
-static uint8 CRAMAddrOffs_Sprite;
+uint8 CRAMAddrOffs_NBG[4];
+uint8 CRAMAddrOffs_RBG0;
+uint8 CRAMAddrOffs_Sprite;
 //
-static uint8 ColorOffsEn;
-static uint8 ColorOffsSel;
+uint8 ColorOffsEn;
+uint8 ColorOffsSel;
 
 //enum
 //{
@@ -212,11 +346,12 @@ static uint8 ColorOffsSel;
 // COLOFFS_ENSEL_NBG1 = 0,
 //};
 
-static int32 ColorOffs[2][3];	// [A,B] [R << 0, G << 8, B << 16]
+int32 ColorOffs[2][3];	// [A,B] [R << 0, G << 8, B << 16]
 
 template<bool IsRot>
 struct TileFetcher
 {
+ const uint16* VRAM;	// Set by Start().
  unsigned CRAOffs;
 
  bool BMSCC;
@@ -249,8 +384,9 @@ struct TileFetcher
  // n=0...3, NBG0...3
  // n=4, RBG0
  // n=5, RBG1
- INLINE void Start(const unsigned n, const bool bmen, const unsigned map_offset, const uint8* map_regs)
+ INLINE void Start(const LineRenderer& lr, const unsigned n, const bool bmen, const unsigned map_offset, const uint8* map_regs)
  {
+  VRAM = lr.VRAM;
   BMOffset = map_offset << 16;
   BMWShift = ((BMSize & 2) ? 10 : 9);
   BMWMask = (1U << BMWShift) - 8;
@@ -285,15 +421,15 @@ struct TileFetcher
   // Kludgeyness:
   for(unsigned bank = 0; bank < 4; bank++)
   {
-   const unsigned esb = bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1));
-   const uint8 rdbs = (RDBS_Mode >> (esb << 1)) & 0x3;
+   const unsigned esb = bank & (2 | ((lr.VRAM_Mode >> (bank >> 1)) & 1));
+   const uint8 rdbs = (lr.RDBS_Mode >> (esb << 1)) & 0x3;
 
    if(IsRot)
    {
-    if(!(BGON & 0x20) || n == 4)
+    if(!(lr.BGON & 0x20) || n == 4)
     {
-     nt_ok[bank] = (rdbs == RDBS_NAME) && (bank < 2 || !(BGON & 0x20));
-     cg_ok[bank] = (rdbs == RDBS_CHAR) && (bank < 2 || !(BGON & 0x20));
+     nt_ok[bank] = (rdbs == RDBS_NAME) && (bank < 2 || !(lr.BGON & 0x20));
+     cg_ok[bank] = (rdbs == RDBS_CHAR) && (bank < 2 || !(lr.BGON & 0x20));
     }
     else
     {
@@ -306,18 +442,18 @@ struct TileFetcher
     nt_ok[bank] = false;
     cg_ok[bank] = false;
 
-    if((BGON & 0x20) && (bank & 0x2))
+    if((lr.BGON & 0x20) && (bank & 0x2))
     {
      //
     }
-    else if(!(BGON & 0x10) || rdbs == RDBS_UNUSED)
+    else if(!(lr.BGON & 0x10) || rdbs == RDBS_UNUSED)
     {
-     for(unsigned ac = 0; ac < ((HRes & 0x6) ? 4 : 8); ac++)
+     for(unsigned ac = 0; ac < ((lr.HRes & 0x6) ? 4 : 8); ac++)
      {
-      if(VCPRegs[esb][ac] == (VCP_NBG0_CG + n))
+      if(lr.VCPRegs[esb][ac] == (VCP_NBG0_CG + n))
        cg_ok[bank] = true;
 
-      if(VCPRegs[esb][ac] == (VCP_NBG0_NT + n))
+      if(lr.VCPRegs[esb][ac] == (VCP_NBG0_NT + n))
        nt_ok[bank] = true;
      }
     }
@@ -474,7 +610,7 @@ struct RotVars
  TileFetcher<true> tf;
 };
 
-static struct
+struct
 {
  uint64 spr[704 * OutScaleMax];
  uint64 rbg0[704 * OutScaleMax];
@@ -502,8 +638,6 @@ static struct
 // mix, instead of one per original pixel.  What DrawLine() needs for it is kept here, as the line buffers above share memory
 // with what the rotation layers are drawn from.
 //
-static bool RotHires;
-
 enum { WR_XSP = 0, WR_YSP, WR_XP, WR_YP, WR_DX, WR_DY, WR_KX, WR_KY, WR_COUNT };
 
 struct WideRotLine
@@ -524,7 +658,7 @@ struct WideRotLayer
  bool uniform;		// One parameter set and one coefficient for the whole line.
  int32 k[2][2][352 + 1];	// Coefficients: [parameter set][this line, the next line][original pixel], only [0] if uniform.
 
- void (*draw)(WideRotLayer* wl);
+ void (LineRenderer::*draw)(WideRotLayer* wl);
  uint32 pix_base_or;
  uint32 prio_max;	// Highest priority a pixel of the layer can have, as in bits 8 ... 15 of a line buffer entry.
  uint8 sf_layer;	// For MakeSFCodeLUT().
@@ -537,10 +671,18 @@ struct WideRotLayer
  uint64 win[704][2];	// What the windows do to the layer, as WideWinMask; coefficient transparency, too.
  uint64 ref[704];	// The original resolution line's entries.
 
- uint64 row[704 * OutScaleMax];	// The current output row.
+ //
+ // Per output pixel: the last row drawn, what was there before that, map coordinates for this row and the last one, and the
+ // parameter set(not if uniform).
+ //
+ uint64 row[704 * OutScaleMax + 8];
+ uint64 before[704 * OutScaleMax];
+ uint32 ix[2][704 * OutScaleMax];
+ uint32 iy[2][704 * OutScaleMax];
+ uint8 p[704 * OutScaleMax];
 };
 
-static struct
+struct
 {
  // From SetupRotVars().
  bool bank_tab[4];
@@ -562,23 +704,36 @@ static struct
  bool wide_sw;		// Use the enlarged sprite data's sprite window bit.
 
  //
- // For one output row.  Runs of output pixels to draw the layers for: first, and one past the last.  Then, for the layer
- // being drawn, map coordinates and parameter set(not if uniform) by output pixel.
+ // For one output row.  Runs of output pixels to work out coordinates or draw the layers for: first, and one past the last.
  //
  uint16 runs[704 * 2][2];
  unsigned run_count;
- uint32 ix[704 * OutScaleMax];
- uint32 iy[704 * OutScaleMax];
- uint8 p[704 * OutScaleMax];
+ unsigned cur;		// Which of the layers' coordinates are this row's.
  //
- // Original pixels of the row to look at output pixel by output pixel: those where the sprite data is the original
- // resolution line's but the layers may differ, and those with different sprite data(and whether the layers can make a
- // difference there).
+ // Original pixels whose output pixels in the row depend on the layers, by bit which of those have different sprite data from the
+ // last row's(all if there's nothing to compare with), and whether the layers had to be drawn.
  //
- uint16 layer_cells[704];
- uint16 other_cells[704];
- bool other_need[704];
+ uint16 cells[704];
+ uint8 cell_diff[704];
+ bool cell_drawn[704];
+ //
+ // About the last output row done, per original pixel: is the sprite data the original resolution line's, can the layers make a
+ // difference with it, and is what's in WideRowPix the same for any contents of the layers?
+ //
+ bool same[704];
+ bool need[704];
+ bool keep[704];
+ bool drawn[704];	// Whether the layers' row and coordinates are valid.
+ //
+ // What's different in the row's sprite data, by word, 16 in each: from the last row's, from the original resolution line's, and
+ // from the word to the left.
+ //
+ uint16 last_diff[352 * OutScaleMax / 16 + 1];
+ uint16 ref_diff[352 * OutScaleMax / 16 + 1];
+ uint16 left_diff[352 * OutScaleMax / 16 + 1];
 } WideRot;
+
+int32 WideRotKRow[2][352 + 1];	// For WideRotCoords().
 
 enum : int32 { WideRotNoCoeff = -0x7FFFFFFF - 1 };	// Coefficient with the MSB(transparent, or use the other parameter set) set.
 
@@ -600,8 +755,8 @@ enum
 //
 //
 //
-static uint32 ColorCache[2048];
-static void CacheCRE(const unsigned cri)
+uint32 ColorCache[2048];
+void CacheCRE(const unsigned cri)
 {
  if(CRAM_Mode & CRAM_MODE_RGB888_1024)
  {
@@ -619,7 +774,7 @@ static void CacheCRE(const unsigned cri)
  }
 }
 
-static void RecalcColorCache(void)
+void RecalcColorCache(void)
 {
  if(CRAM_Mode & CRAM_MODE_RGB888_1024)
  {
@@ -638,7 +793,7 @@ static void RecalcColorCache(void)
 //
 // Register writes seem to always be 16-bit
 //
-static INLINE void RegsWrite(uint32 A, uint16 V)
+INLINE void RegsWrite(uint32 A, uint16 V)
 {
  A &= 0x1FE;
 
@@ -1036,7 +1191,7 @@ static INLINE void RegsWrite(uint32 A, uint16 V)
 }
 
 template<typename T>
-static INLINE void MemW(uint32 A, const uint16 DB)
+INLINE void MemW(uint32 A, const uint16 DB)
 {
  A &= 0x1FFFFF;
 
@@ -1096,7 +1251,7 @@ static INLINE void MemW(uint32 A, const uint16 DB)
 }
 
 
-static void Reset(bool powering_up)
+void Reset(bool powering_up)
 {
  if(powering_up)
  {
@@ -1311,7 +1466,7 @@ enum
  //SPECIAL_CCALC_SHIFT = 63
 };
 
-static INLINE void GetCWV(const uint8 ctrl, const bool* const xmet, bool* cwv)
+INLINE void GetCWV(const uint8 ctrl, const bool* const xmet, bool* cwv)
 {
  const bool logic = (ctrl >> 7) & 1;	// 0 = OR, 1 = AND
  const bool w_enable[2] = { (bool)(ctrl & 0x02), (bool)(ctrl & 0x08) };
@@ -1336,7 +1491,7 @@ static INLINE void GetCWV(const uint8 ctrl, const bool* const xmet, bool* cwv)
  }
 }
 
-static void GetWinRotAB(void)
+void GetWinRotAB(void)
 {
  unsigned x = 0;
 
@@ -1370,7 +1525,7 @@ static void GetWinRotAB(void)
 // For the enlarged mix: copies of the 1x line buffers of the other layers, the output pixels that need mixing, and the
 // sprite layer's window masks per 1x pixel(index: the sprite pixel's sprite window bit).
 //
-static struct
+struct
 {
  uint64 spr[704];	// Only for lines without enlarged sprite data.
  uint64 rbg0[704];
@@ -1378,7 +1533,7 @@ static struct
  uint8 lc[704];
 } WideBak;
 
-static struct
+struct
 {
  // One more than can be listed; see WideRotGather().
  uint16 word[704 * OutScaleMax + 1];
@@ -1394,18 +1549,18 @@ static struct
 } WideComp;
 
 // Per 1x pixel of the line: the last sprite word mixed for it in an earlier row(0x10000 = none yet), and the result.
-static struct
+struct
 {
  uint32 word[704];
  uint32 out[704];
 } WideCache;
 
-static uint64 WideWinMask[704][2];
+uint64 WideWinMask[704][2];
 
 // Output pixels of a row mixed as a mesh("ss.vdp1.mesh_blend"): where they go, and which pair of entries.  And per 1x
 // pixel of the line, the last pair of sprite words mixed for it(1 << 32 | first | second << 16; 0 = none yet) and the
 // result, as WideCache.
-static struct
+struct
 {
  uint16 j[704 * OutScaleMax];
  uint16 m[704 * OutScaleMax];
@@ -1414,91 +1569,75 @@ static struct
 } WideMB;
 
 //
-// One output row of the enlarged mix: output pixels whose sprite word is the same as the 1x line's at that position
-// get the 1x line's mixed pixel, and likewise for a word already mixed for that position in an earlier row; the others
-// are listed in WideComp(repeats within the row separately).  Returns how many were listed.
+// The last output row done of the line, as its sprite words and mixed pixels(without blended meshes).  Before the first one, the
+// 1x line's, enlarged.
 //
-template<unsigned OS, bool HR>
-static unsigned WideGather(const uint16* const src, const uint16* const sw_spr, const uint32* const mixed1x, uint32* const wt, const unsigned w)
+alignas(16) uint16 WideRowWord[352 * OutScaleMax];
+alignas(16) uint16 WideRefWord[352 * OutScaleMax];	// Always the 1x line's.
+uint32 WideRowPix[704 * OutScaleMax];
+
+template<unsigned OS>
+void WideRowInit(const uint16* const sw_spr, const uint32* const mixed1x, const unsigned w, const bool hr)
 {
- unsigned k = 0;
+ for(unsigned x = 0; x < (w >> hr); x++)
+ {
+  for(unsigned s = 0; s < OS; s++)
+   WideRowWord[x * OS + s] = WideRefWord[x * OS + s] = sw_spr[x];
+ }
 
  for(unsigned i = 0; i < w; i++)
  {
-  const unsigned j0 = i * OS;
-  const uint16 ref = sw_spr[i >> HR];
-  const uint32 m1 = mixed1x[i];
-  bool all = true;
-
-  if(OS == 4 && !HR)
-  {
-   // Common case, four words at once.
-   uint64 v4;
-
-   memcpy(&v4, &src[j0], sizeof(v4));
-
-   if(MDFN_LIKELY(v4 == ref * (uint64)0x0001000100010001ULL))
-   {
-    const uint64 m2 = m1 * (uint64)0x0000000100000001ULL;
-
-    memcpy(&wt[j0 + 0], &m2, sizeof(m2));
-    memcpy(&wt[j0 + 2], &m2, sizeof(m2));
-    continue;
-   }
-   all = false;
-  }
-  else if(OS == 4 && HR)
-  {
-   // Hi-res: four output pixels, two enlarged sprite words.
-   uint32 v2;
-
-   memcpy(&v2, &src[j0 >> 1], sizeof(v2));
-
-   if(MDFN_LIKELY(v2 == ref * (uint32)0x00010001U))
-   {
-    const uint64 m2 = m1 * (uint64)0x0000000100000001ULL;
-
-    memcpy(&wt[j0 + 0], &m2, sizeof(m2));
-    memcpy(&wt[j0 + 2], &m2, sizeof(m2));
-    continue;
-   }
-   all = false;
-  }
-  else
-  {
-   for(unsigned s = 0; s < OS; s++)
-    all &= (src[(j0 + s) >> HR] == ref);
-  }
-
-  if(MDFN_LIKELY(all))
-  {
-   for(unsigned s = 0; s < OS; s++)
-    wt[j0 + s] = m1;
-
-   continue;
-  }
-
   for(unsigned s = 0; s < OS; s++)
-  {
-   const unsigned j = j0 + s;
-   const uint16 v = src[j >> HR];
+   WideRowPix[i * OS + s] = mixed1x[i];
+ }
+}
 
-   if(v == ref)
-    wt[j] = m1;
-   else if(v == WideCache.word[i])
-    wt[j] = WideCache.out[i];
-   else if(k && WideComp.i[k - 1] == i && WideComp.word[k - 1] == v)
+static void (LineRenderer::*const WideRowInitTab[OutScaleMax - 1])(const uint16*, const uint32*, unsigned, bool);
+
+//
+// One output row of the enlarged mix: output pixels whose sprite word is the same as in the row before keep their mixed
+// pixel.  Of the others, those with the same word as the 1x line at that position get the 1x line's mixed pixel, and
+// likewise for a word already mixed for that position in an earlier row; the rest are listed in WideComp(repeats within
+// the row separately).  Returns how many were listed.
+//
+template<unsigned OS, bool HR>
+unsigned WideGather(const uint16* const src, const uint16* const sw_spr, const uint32* const mixed1x, const unsigned w)
+{
+ const unsigned sw = (w * OS) >> HR;	// Always a multiple of 16.
+ unsigned k = 0;
+
+ for(unsigned x0 = 0; x0 < sw; x0 += 16)
+ {
+  for(uint32 diff = WideDiff16(&src[x0], &WideRowWord[x0]); diff; diff &= diff - 1)
+  {
+   const unsigned x = x0 + MDFN_tzcount32(diff);
+   const uint16 v = src[x];
+   const uint16 ref = sw_spr[x / OS];
+
+   WideRowWord[x] = v;
+
+   for(unsigned s = 0; s <= (unsigned)HR; s++)
    {
-    WideComp.dup_j[WideComp.dup_count] = j;
-    WideComp.dup_m[WideComp.dup_count] = k - 1;
-    WideComp.dup_count++;
-   }
-   else
-   {
-    WideComp.word[k] = v;
-    WideComp.i[k] = i;
-    WideComp.j[k] = j;
-    k++;
+    const unsigned j = (x << HR) + s;
+    const unsigned i = j / OS;
+
+    if(v == ref)
+     WideRowPix[j] = mixed1x[i];
+    else if(v == WideCache.word[i])
+     WideRowPix[j] = WideCache.out[i];
+    else if(k && WideComp.i[k - 1] == i && WideComp.word[k - 1] == v)
+    {
+     WideComp.dup_j[WideComp.dup_count] = j;
+     WideComp.dup_m[WideComp.dup_count] = k - 1;
+     WideComp.dup_count++;
+    }
+    else
+    {
+     WideComp.word[k] = v;
+     WideComp.i[k] = i;
+     WideComp.j[k] = j;
+     k++;
+    }
    }
   }
  }
@@ -1506,19 +1645,10 @@ static unsigned WideGather(const uint16* const src, const uint16* const sw_spr, 
  return k;
 }
 
-static unsigned (*const WideGatherTab[OutScaleMax - 1][2])(const uint16*, const uint16*, const uint32*, uint32*, unsigned) =
-{
- { WideGather<2, false>, WideGather<2, true> },
- { WideGather<3, false>, WideGather<3, true> },
- { WideGather<4, false>, WideGather<4, true> },
- { WideGather<5, false>, WideGather<5, true> },
- { WideGather<6, false>, WideGather<6, true> },
- { WideGather<7, false>, WideGather<7, true> },
- { WideGather<8, false>, WideGather<8, true> },
-};
+static unsigned (LineRenderer::*const WideGatherTab[OutScaleMax - 1][2])(const uint16*, const uint16*, const uint32*, unsigned);
 
 // What ApplyWin() would do to a layer's pixels, as AND masks, per pixel and sprite window bit.
-static void MakeWinMasks(const unsigned wlayer, const unsigned w, uint64 (*const out)[2])
+void MakeWinMasks(const unsigned wlayer, const unsigned w, uint64 (*const out)[2])
 {
  unsigned x = 0;
 
@@ -1579,7 +1709,7 @@ static void MakeWinMasks(const unsigned wlayer, const unsigned w, uint64 (*const
   out[x][0] = out[x][1] = ~(uint64)0;
 }
 
-static void ApplyWin(const unsigned wlayer, uint64* buf)
+void ApplyWin(const unsigned wlayer, uint64* buf)
 {
  unsigned x = 0;
 
@@ -1644,7 +1774,7 @@ static void ApplyWin(const unsigned wlayer, uint64* buf)
  #pragma GCC push_options
  #pragma GCC optimize("no-unroll-loops,no-peel-loops,no-crossjumping")
 #endif
-static NO_INLINE void ApplyHMosaic(const unsigned layer, uint64* buf, const unsigned w)
+NO_INLINE void ApplyHMosaic(const unsigned layer, uint64* buf, const unsigned w)
 {
  if(!(MZCTL & (1U << layer)))
   return;
@@ -1692,7 +1822,7 @@ static NO_INLINE void ApplyHMosaic(const unsigned layer, uint64* buf, const unsi
 //	[Entry 44] [Entry 44] [Entry 0] [Entry 1]
 //
 
-static void FetchVCScroll(const unsigned w)
+void FetchVCScroll(const unsigned w)
 {
  const bool vcon[2] = { (bool)(SCRCTL & BGON & !(MZCTL & 0x1)), (bool)((SCRCTL >> 8) & (BGON >> 1) & !(MZCTL & 0x2) & 0x1) };
  const unsigned max_cyc = (HRes & 0x6) ? 4 : 8;
@@ -1775,7 +1905,7 @@ static void FetchVCScroll(const unsigned w)
 }
 
 template<unsigned TA_PrioMode, unsigned TA_CCMode>
-static INLINE void MakeSFCodeLUT(const unsigned layer, int16* const sfcode_lut)
+INLINE void MakeSFCodeLUT(const unsigned layer, int16* const sfcode_lut)
 {
  const uint8 code = SFCODE >> (((SFSEL >> layer) & 1) << 3);
 
@@ -1796,13 +1926,13 @@ static INLINE void MakeSFCodeLUT(const unsigned layer, int16* const sfcode_lut)
  }
 }
 
-static INLINE uint32 rgb15_to_rgb24(uint16 src)
+INLINE uint32 rgb15_to_rgb24(uint16 src)
 {
  return ((((src << 3) & 0xF8) | ((src << 6) & 0xF800) | ((src << 9) & 0xF80000) | ((src << 16) & 0x80000000)));;
 }
 
 template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode, typename T>
-static INLINE uint64 MakeNBGRBGPix(T& tf, const uint32 pix_base_or, const int16* sfcode_lut, const uint32 ix, const uint32 iy)
+INLINE uint64 MakeNBGRBGPix(T& tf, const uint32 pix_base_or, const int16* sfcode_lut, const uint32 ix, const uint32 iy)
 {
  uint32 cellx = (ix ^ tf.cellx_xor);
  const uint16* vrb = &tf.tile_vrb[((cellx * TA_bpp) >> 4)];
@@ -1869,7 +1999,7 @@ static INLINE uint64 MakeNBGRBGPix(T& tf, const uint32 pix_base_or, const int16*
 }
 
 template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
-static void T_DrawNBG(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or)
+void T_DrawNBG(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or)
 {
  assert(n < 2);
  //
@@ -1895,7 +2025,7 @@ static void T_DrawNBG(const unsigned n, uint64* bgbuf, const unsigned w, const u
  tf.AuxMode = (PNCN[n] >> 14) & 1;
  tf.Supp = (PNCN[n] & 0x3FF); // Supplement bits when PNDSize == 1
  //
- tf.Start(n, TA_bmen, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);
+ tf.Start(*this, n, TA_bmen, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);
 
  MakeSFCodeLUT<TA_PrioMode, TA_CCMode>(n, sfcode_lut);
 
@@ -1953,26 +2083,10 @@ static void T_DrawNBG(const unsigned n, uint64* bgbuf, const unsigned w, const u
  }
 }
 
-static void (*DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or) =
-{
- {
-  {  {  { T_DrawNBG<0, 4, 0, 0, 0, 0>, T_DrawNBG<0, 4, 0, 0, 0, 1>, T_DrawNBG<0, 4, 0, 0, 0, 2>, T_DrawNBG<0, 4, 0, 0, 0, 3>,  },  { T_DrawNBG<0, 4, 0, 0, 1, 0>, T_DrawNBG<0, 4, 0, 0, 1, 1>, T_DrawNBG<0, 4, 0, 0, 1, 2>, T_DrawNBG<0, 4, 0, 0, 1, 3>,  },  { T_DrawNBG<0, 4, 0, 0, 2, 0>, T_DrawNBG<0, 4, 0, 0, 2, 1>, T_DrawNBG<0, 4, 0, 0, 2, 2>, T_DrawNBG<0, 4, 0, 0, 2, 3>,  },  },  {  { T_DrawNBG<0, 4, 0, 1, 0, 0>, T_DrawNBG<0, 4, 0, 1, 0, 1>, T_DrawNBG<0, 4, 0, 1, 0, 2>, T_DrawNBG<0, 4, 0, 1, 0, 3>,  },  { T_DrawNBG<0, 4, 0, 1, 1, 0>, T_DrawNBG<0, 4, 0, 1, 1, 1>, T_DrawNBG<0, 4, 0, 1, 1, 2>, T_DrawNBG<0, 4, 0, 1, 1, 3>,  },  { T_DrawNBG<0, 4, 0, 1, 2, 0>, T_DrawNBG<0, 4, 0, 1, 2, 1>, T_DrawNBG<0, 4, 0, 1, 2, 2>, T_DrawNBG<0, 4, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<0, 8, 0, 0, 0, 0>, T_DrawNBG<0, 8, 0, 0, 0, 1>, T_DrawNBG<0, 8, 0, 0, 0, 2>, T_DrawNBG<0, 8, 0, 0, 0, 3>,  },  { T_DrawNBG<0, 8, 0, 0, 1, 0>, T_DrawNBG<0, 8, 0, 0, 1, 1>, T_DrawNBG<0, 8, 0, 0, 1, 2>, T_DrawNBG<0, 8, 0, 0, 1, 3>,  },  { T_DrawNBG<0, 8, 0, 0, 2, 0>, T_DrawNBG<0, 8, 0, 0, 2, 1>, T_DrawNBG<0, 8, 0, 0, 2, 2>, T_DrawNBG<0, 8, 0, 0, 2, 3>,  },  },  {  { T_DrawNBG<0, 8, 0, 1, 0, 0>, T_DrawNBG<0, 8, 0, 1, 0, 1>, T_DrawNBG<0, 8, 0, 1, 0, 2>, T_DrawNBG<0, 8, 0, 1, 0, 3>,  },  { T_DrawNBG<0, 8, 0, 1, 1, 0>, T_DrawNBG<0, 8, 0, 1, 1, 1>, T_DrawNBG<0, 8, 0, 1, 1, 2>, T_DrawNBG<0, 8, 0, 1, 1, 3>,  },  { T_DrawNBG<0, 8, 0, 1, 2, 0>, T_DrawNBG<0, 8, 0, 1, 2, 1>, T_DrawNBG<0, 8, 0, 1, 2, 2>, T_DrawNBG<0, 8, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<0, 16, 0, 0, 0, 0>, T_DrawNBG<0, 16, 0, 0, 0, 1>, T_DrawNBG<0, 16, 0, 0, 0, 2>, T_DrawNBG<0, 16, 0, 0, 0, 3>,  },  { T_DrawNBG<0, 16, 0, 0, 1, 0>, T_DrawNBG<0, 16, 0, 0, 1, 1>, T_DrawNBG<0, 16, 0, 0, 1, 2>, T_DrawNBG<0, 16, 0, 0, 1, 3>,  },  { T_DrawNBG<0, 16, 0, 0, 2, 0>, T_DrawNBG<0, 16, 0, 0, 2, 1>, T_DrawNBG<0, 16, 0, 0, 2, 2>, T_DrawNBG<0, 16, 0, 0, 2, 3>,  },  },  {  { T_DrawNBG<0, 16, 0, 1, 0, 0>, T_DrawNBG<0, 16, 0, 1, 0, 1>, T_DrawNBG<0, 16, 0, 1, 0, 2>, T_DrawNBG<0, 16, 0, 1, 0, 3>,  },  { T_DrawNBG<0, 16, 0, 1, 1, 0>, T_DrawNBG<0, 16, 0, 1, 1, 1>, T_DrawNBG<0, 16, 0, 1, 1, 2>, T_DrawNBG<0, 16, 0, 1, 1, 3>,  },  { T_DrawNBG<0, 16, 0, 1, 2, 0>, T_DrawNBG<0, 16, 0, 1, 2, 1>, T_DrawNBG<0, 16, 0, 1, 2, 2>, T_DrawNBG<0, 16, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<0, 16, 1, 0, 0, 0>, T_DrawNBG<0, 16, 1, 0, 0, 1>, T_DrawNBG<0, 16, 1, 0, 0, 2>, T_DrawNBG<0, 16, 1, 0, 0, 3>,  },  { T_DrawNBG<0, 16, 1, 0, 1, 0>, T_DrawNBG<0, 16, 1, 0, 1, 1>, T_DrawNBG<0, 16, 1, 0, 1, 2>, T_DrawNBG<0, 16, 1, 0, 1, 3>,  },  { T_DrawNBG<0, 16, 1, 0, 2, 0>, T_DrawNBG<0, 16, 1, 0, 2, 1>, T_DrawNBG<0, 16, 1, 0, 2, 2>, T_DrawNBG<0, 16, 1, 0, 2, 3>,  },  },  {  { T_DrawNBG<0, 16, 1, 1, 0, 0>, T_DrawNBG<0, 16, 1, 1, 0, 1>, T_DrawNBG<0, 16, 1, 1, 0, 2>, T_DrawNBG<0, 16, 1, 1, 0, 3>,  },  { T_DrawNBG<0, 16, 1, 1, 1, 0>, T_DrawNBG<0, 16, 1, 1, 1, 1>, T_DrawNBG<0, 16, 1, 1, 1, 2>, T_DrawNBG<0, 16, 1, 1, 1, 3>,  },  { T_DrawNBG<0, 16, 1, 1, 2, 0>, T_DrawNBG<0, 16, 1, 1, 2, 1>, T_DrawNBG<0, 16, 1, 1, 2, 2>, T_DrawNBG<0, 16, 1, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<0, 32, 1, 0, 0, 0>, T_DrawNBG<0, 32, 1, 0, 0, 1>, T_DrawNBG<0, 32, 1, 0, 0, 2>, T_DrawNBG<0, 32, 1, 0, 0, 3>,  },  { T_DrawNBG<0, 32, 1, 0, 1, 0>, T_DrawNBG<0, 32, 1, 0, 1, 1>, T_DrawNBG<0, 32, 1, 0, 1, 2>, T_DrawNBG<0, 32, 1, 0, 1, 3>,  },  { T_DrawNBG<0, 32, 1, 0, 2, 0>, T_DrawNBG<0, 32, 1, 0, 2, 1>, T_DrawNBG<0, 32, 1, 0, 2, 2>, T_DrawNBG<0, 32, 1, 0, 2, 3>,  },  },  {  { T_DrawNBG<0, 32, 1, 1, 0, 0>, T_DrawNBG<0, 32, 1, 1, 0, 1>, T_DrawNBG<0, 32, 1, 1, 0, 2>, T_DrawNBG<0, 32, 1, 1, 0, 3>,  },  { T_DrawNBG<0, 32, 1, 1, 1, 0>, T_DrawNBG<0, 32, 1, 1, 1, 1>, T_DrawNBG<0, 32, 1, 1, 1, 2>, T_DrawNBG<0, 32, 1, 1, 1, 3>,  },  { T_DrawNBG<0, 32, 1, 1, 2, 0>, T_DrawNBG<0, 32, 1, 1, 2, 1>, T_DrawNBG<0, 32, 1, 1, 2, 2>, T_DrawNBG<0, 32, 1, 1, 2, 3>,  },  },  },
- },
- {
-  {  {  { T_DrawNBG<1, 4, 0, 0, 0, 0>, T_DrawNBG<1, 4, 0, 0, 0, 1>, T_DrawNBG<1, 4, 0, 0, 0, 2>, T_DrawNBG<1, 4, 0, 0, 0, 3>,  },  { T_DrawNBG<1, 4, 0, 0, 1, 0>, T_DrawNBG<1, 4, 0, 0, 1, 1>, T_DrawNBG<1, 4, 0, 0, 1, 2>, T_DrawNBG<1, 4, 0, 0, 1, 3>,  },  { T_DrawNBG<1, 4, 0, 0, 2, 0>, T_DrawNBG<1, 4, 0, 0, 2, 1>, T_DrawNBG<1, 4, 0, 0, 2, 2>, T_DrawNBG<1, 4, 0, 0, 2, 3>,  },  },  {  { T_DrawNBG<1, 4, 0, 1, 0, 0>, T_DrawNBG<1, 4, 0, 1, 0, 1>, T_DrawNBG<1, 4, 0, 1, 0, 2>, T_DrawNBG<1, 4, 0, 1, 0, 3>,  },  { T_DrawNBG<1, 4, 0, 1, 1, 0>, T_DrawNBG<1, 4, 0, 1, 1, 1>, T_DrawNBG<1, 4, 0, 1, 1, 2>, T_DrawNBG<1, 4, 0, 1, 1, 3>,  },  { T_DrawNBG<1, 4, 0, 1, 2, 0>, T_DrawNBG<1, 4, 0, 1, 2, 1>, T_DrawNBG<1, 4, 0, 1, 2, 2>, T_DrawNBG<1, 4, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<1, 8, 0, 0, 0, 0>, T_DrawNBG<1, 8, 0, 0, 0, 1>, T_DrawNBG<1, 8, 0, 0, 0, 2>, T_DrawNBG<1, 8, 0, 0, 0, 3>,  },  { T_DrawNBG<1, 8, 0, 0, 1, 0>, T_DrawNBG<1, 8, 0, 0, 1, 1>, T_DrawNBG<1, 8, 0, 0, 1, 2>, T_DrawNBG<1, 8, 0, 0, 1, 3>,  },  { T_DrawNBG<1, 8, 0, 0, 2, 0>, T_DrawNBG<1, 8, 0, 0, 2, 1>, T_DrawNBG<1, 8, 0, 0, 2, 2>, T_DrawNBG<1, 8, 0, 0, 2, 3>,  },  },  {  { T_DrawNBG<1, 8, 0, 1, 0, 0>, T_DrawNBG<1, 8, 0, 1, 0, 1>, T_DrawNBG<1, 8, 0, 1, 0, 2>, T_DrawNBG<1, 8, 0, 1, 0, 3>,  },  { T_DrawNBG<1, 8, 0, 1, 1, 0>, T_DrawNBG<1, 8, 0, 1, 1, 1>, T_DrawNBG<1, 8, 0, 1, 1, 2>, T_DrawNBG<1, 8, 0, 1, 1, 3>,  },  { T_DrawNBG<1, 8, 0, 1, 2, 0>, T_DrawNBG<1, 8, 0, 1, 2, 1>, T_DrawNBG<1, 8, 0, 1, 2, 2>, T_DrawNBG<1, 8, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<1, 16, 0, 0, 0, 0>, T_DrawNBG<1, 16, 0, 0, 0, 1>, T_DrawNBG<1, 16, 0, 0, 0, 2>, T_DrawNBG<1, 16, 0, 0, 0, 3>,  },  { T_DrawNBG<1, 16, 0, 0, 1, 0>, T_DrawNBG<1, 16, 0, 0, 1, 1>, T_DrawNBG<1, 16, 0, 0, 1, 2>, T_DrawNBG<1, 16, 0, 0, 1, 3>,  },  { T_DrawNBG<1, 16, 0, 0, 2, 0>, T_DrawNBG<1, 16, 0, 0, 2, 1>, T_DrawNBG<1, 16, 0, 0, 2, 2>, T_DrawNBG<1, 16, 0, 0, 2, 3>,  },  },  {  { T_DrawNBG<1, 16, 0, 1, 0, 0>, T_DrawNBG<1, 16, 0, 1, 0, 1>, T_DrawNBG<1, 16, 0, 1, 0, 2>, T_DrawNBG<1, 16, 0, 1, 0, 3>,  },  { T_DrawNBG<1, 16, 0, 1, 1, 0>, T_DrawNBG<1, 16, 0, 1, 1, 1>, T_DrawNBG<1, 16, 0, 1, 1, 2>, T_DrawNBG<1, 16, 0, 1, 1, 3>,  },  { T_DrawNBG<1, 16, 0, 1, 2, 0>, T_DrawNBG<1, 16, 0, 1, 2, 1>, T_DrawNBG<1, 16, 0, 1, 2, 2>, T_DrawNBG<1, 16, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<1, 16, 1, 0, 0, 0>, T_DrawNBG<1, 16, 1, 0, 0, 1>, T_DrawNBG<1, 16, 1, 0, 0, 2>, T_DrawNBG<1, 16, 1, 0, 0, 3>,  },  { T_DrawNBG<1, 16, 1, 0, 1, 0>, T_DrawNBG<1, 16, 1, 0, 1, 1>, T_DrawNBG<1, 16, 1, 0, 1, 2>, T_DrawNBG<1, 16, 1, 0, 1, 3>,  },  { T_DrawNBG<1, 16, 1, 0, 2, 0>, T_DrawNBG<1, 16, 1, 0, 2, 1>, T_DrawNBG<1, 16, 1, 0, 2, 2>, T_DrawNBG<1, 16, 1, 0, 2, 3>,  },  },  {  { T_DrawNBG<1, 16, 1, 1, 0, 0>, T_DrawNBG<1, 16, 1, 1, 0, 1>, T_DrawNBG<1, 16, 1, 1, 0, 2>, T_DrawNBG<1, 16, 1, 1, 0, 3>,  },  { T_DrawNBG<1, 16, 1, 1, 1, 0>, T_DrawNBG<1, 16, 1, 1, 1, 1>, T_DrawNBG<1, 16, 1, 1, 1, 2>, T_DrawNBG<1, 16, 1, 1, 1, 3>,  },  { T_DrawNBG<1, 16, 1, 1, 2, 0>, T_DrawNBG<1, 16, 1, 1, 2, 1>, T_DrawNBG<1, 16, 1, 1, 2, 2>, T_DrawNBG<1, 16, 1, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawNBG<1, 32, 1, 0, 0, 0>, T_DrawNBG<1, 32, 1, 0, 0, 1>, T_DrawNBG<1, 32, 1, 0, 0, 2>, T_DrawNBG<1, 32, 1, 0, 0, 3>,  },  { T_DrawNBG<1, 32, 1, 0, 1, 0>, T_DrawNBG<1, 32, 1, 0, 1, 1>, T_DrawNBG<1, 32, 1, 0, 1, 2>, T_DrawNBG<1, 32, 1, 0, 1, 3>,  },  { T_DrawNBG<1, 32, 1, 0, 2, 0>, T_DrawNBG<1, 32, 1, 0, 2, 1>, T_DrawNBG<1, 32, 1, 0, 2, 2>, T_DrawNBG<1, 32, 1, 0, 2, 3>,  },  },  {  { T_DrawNBG<1, 32, 1, 1, 0, 0>, T_DrawNBG<1, 32, 1, 1, 0, 1>, T_DrawNBG<1, 32, 1, 1, 0, 2>, T_DrawNBG<1, 32, 1, 1, 0, 3>,  },  { T_DrawNBG<1, 32, 1, 1, 1, 0>, T_DrawNBG<1, 32, 1, 1, 1, 1>, T_DrawNBG<1, 32, 1, 1, 1, 2>, T_DrawNBG<1, 32, 1, 1, 1, 3>,  },  { T_DrawNBG<1, 32, 1, 1, 2, 0>, T_DrawNBG<1, 32, 1, 1, 2, 1>, T_DrawNBG<1, 32, 1, 1, 2, 2>, T_DrawNBG<1, 32, 1, 1, 2, 3>,  },  },  },
- }
-};
+static void (LineRenderer::*const DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or);
 
 template<bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
-static INLINE uint64 MakeNBG23Pix(uint32 dcc, uint32 pbor, const int16* sfcode_lut, uint32 colcacheoffs)
+INLINE uint64 MakeNBG23Pix(uint32 dcc, uint32 pbor, const int16* sfcode_lut, uint32 colcacheoffs)
 {
  uint32 rgb24;
 
@@ -1994,7 +2108,7 @@ static INLINE uint64 MakeNBG23Pix(uint32 dcc, uint32 pbor, const int16* sfcode_l
 // CCMode will be forced to 0 in the effective instantiation if corresponding NBG CCE bit in CCCTL is 0.
 //
 template<unsigned TA_bpp, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
-static void T_DrawNBG23(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or)
+void T_DrawNBG23(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or)
 {
  assert(n >= 2);
  TileFetcher<false> tf;
@@ -2012,7 +2126,7 @@ static void T_DrawNBG23(const unsigned n, uint64* bgbuf, const unsigned w, const
  tf.AuxMode = (PNCN[n] >> 14) & 1;
  tf.Supp = (PNCN[n] & 0x3FF); // Supplement bits when PNDSize == 1
  //
- tf.Start(n, false, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);
+ tf.Start(*this, n, false, (MPOFN >> (n << 2)) & 0x7, MapRegs[n]);
 
  MakeSFCodeLUT<TA_PrioMode, TA_CCMode>(n, sfcode_lut);
 
@@ -2056,7 +2170,7 @@ static void T_DrawNBG23(const unsigned n, uint64* bgbuf, const unsigned w, const
    pbor |= (tf.spr << PIX_PRIO_SHIFT);
   //
   //
-  auto* const mbp = MakeNBG23Pix<TA_igntp, TA_PrioMode, TA_CCMode>;
+  #define mbp MakeNBG23Pix<TA_igntp, TA_PrioMode, TA_CCMode>
 
   if(TA_bpp == 8)
   {
@@ -2115,21 +2229,12 @@ static void T_DrawNBG23(const unsigned n, uint64* bgbuf, const unsigned w, const
   tx++;
   bgbuf += 8;
  }
+ #undef mbp
 }
 
-static void (*DrawNBG23[2/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or) =
-{
- {
-  {    { T_DrawNBG23<4, 0, 0, 0>, T_DrawNBG23<4, 0, 0, 1>, T_DrawNBG23<4, 0, 0, 2>, T_DrawNBG23<4, 0, 0, 3>, },    { T_DrawNBG23<4, 0, 1, 0>, T_DrawNBG23<4, 0, 1, 1>, T_DrawNBG23<4, 0, 1, 2>, T_DrawNBG23<4, 0, 1, 3>, },    { T_DrawNBG23<4, 0, 2, 0>, T_DrawNBG23<4, 0, 2, 1>, T_DrawNBG23<4, 0, 2, 2>, T_DrawNBG23<4, 0, 2, 3>, }, },
-  {    { T_DrawNBG23<4, 1, 0, 0>, T_DrawNBG23<4, 1, 0, 1>, T_DrawNBG23<4, 1, 0, 2>, T_DrawNBG23<4, 1, 0, 3>, },    { T_DrawNBG23<4, 1, 1, 0>, T_DrawNBG23<4, 1, 1, 1>, T_DrawNBG23<4, 1, 1, 2>, T_DrawNBG23<4, 1, 1, 3>, },    { T_DrawNBG23<4, 1, 2, 0>, T_DrawNBG23<4, 1, 2, 1>, T_DrawNBG23<4, 1, 2, 2>, T_DrawNBG23<4, 1, 2, 3>, }, },
- },
- {
-  {    { T_DrawNBG23<8, 0, 0, 0>, T_DrawNBG23<8, 0, 0, 1>, T_DrawNBG23<8, 0, 0, 2>, T_DrawNBG23<8, 0, 0, 3>, },    { T_DrawNBG23<8, 0, 1, 0>, T_DrawNBG23<8, 0, 1, 1>, T_DrawNBG23<8, 0, 1, 2>, T_DrawNBG23<8, 0, 1, 3>, },    { T_DrawNBG23<8, 0, 2, 0>, T_DrawNBG23<8, 0, 2, 1>, T_DrawNBG23<8, 0, 2, 2>, T_DrawNBG23<8, 0, 2, 3>, }, },
-  {    { T_DrawNBG23<8, 1, 0, 0>, T_DrawNBG23<8, 1, 0, 1>, T_DrawNBG23<8, 1, 0, 2>, T_DrawNBG23<8, 1, 0, 3>, },    { T_DrawNBG23<8, 1, 1, 0>, T_DrawNBG23<8, 1, 1, 1>, T_DrawNBG23<8, 1, 1, 2>, T_DrawNBG23<8, 1, 1, 3>, },    { T_DrawNBG23<8, 1, 2, 0>, T_DrawNBG23<8, 1, 2, 1>, T_DrawNBG23<8, 1, 2, 2>, T_DrawNBG23<8, 1, 2, 3>, }, },
- },
-};
+static void (LineRenderer::*const DrawNBG23[2/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or);
 
-static INLINE uint32 GetCoeffAddr(const unsigned i, uint32 offset)
+INLINE uint32 GetCoeffAddr(const unsigned i, uint32 offset)
 {
  const uint32 src_mask = (CRKTE ? 0x3FF : 0x3FFFF);
 
@@ -2140,7 +2245,7 @@ static INLINE uint32 GetCoeffAddr(const unsigned i, uint32 offset)
  return offset;
 }
 
-static INLINE uint32 ReadCoeff(const unsigned i, const uint32 addr)
+INLINE uint32 ReadCoeff(const unsigned i, const uint32 addr)
 {
  const uint16* src = (CRKTE ? &CRAM[0x400] : VRAM);
  uint32 coeff;
@@ -2169,7 +2274,7 @@ static INLINE uint32 ReadCoeff(const unsigned i, const uint32 addr)
 // RBG1 requires RPMD == 0, or else bad things happen?
 
 template<typename T>
-static void SetupRotVars(const T* rs, const unsigned rbg_w)
+void SetupRotVars(const T* rs, const unsigned rbg_w)
 {
  const uint8 EffRPMD = ((BGON & 0x20) ? 0 : RPMD);
 
@@ -2228,7 +2333,7 @@ static void SetupRotVars(const T* rs, const unsigned rbg_w)
   LB.rotv[i].tf.PlaneSize = (PLSZ >> ( 8 + (i << 2))) & 0x3;
   LB.rotv[i].tf.PlaneOver = (PLSZ >> (10 + (i << 2))) & 0x3;
   LB.rotv[i].tf.PlaneOverChar = OVPNR[i];
-  LB.rotv[i].tf.Start(4 + i, !i && ((CHCTLB >> 9) & 1), (MPOFR >> (i << 2)) & 0x7, RotMapRegs[i]);
+  LB.rotv[i].tf.Start(*this, 4 + i, !i && ((CHCTLB >> 9) & 1), (MPOFR >> (i << 2)) & 0x7, RotMapRegs[i]);
  }
 
  //
@@ -2326,7 +2431,7 @@ static void SetupRotVars(const T* rs, const unsigned rbg_w)
 
 // const bool TA_bmen = ((rn == 1) ? false : ((CHCTLB >> 9) & 1));
 template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
-static void T_DrawRBG(const bool rn, uint64* bgbuf, const unsigned w, const uint32 pix_base_or)
+void T_DrawRBG(const bool rn, uint64* bgbuf, const unsigned w, const uint32 pix_base_or)
 {
  // Full color format selection for both RBG0 and RBG1
  // Bitmap only allowed for RBG0
@@ -2380,26 +2485,10 @@ static void T_DrawRBG(const bool rn, uint64* bgbuf, const unsigned w, const uint
 }
 
 //template<unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
-static void (*DrawRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const bool rn, uint64* bgbuf, const unsigned w, const uint32 pix_base_or) =
-{
- {
-  {  {  { T_DrawRBG<0, 4, 0, 0, 0, 0>, T_DrawRBG<0, 4, 0, 0, 0, 1>, T_DrawRBG<0, 4, 0, 0, 0, 2>, T_DrawRBG<0, 4, 0, 0, 0, 3>,  },  { T_DrawRBG<0, 4, 0, 0, 1, 0>, T_DrawRBG<0, 4, 0, 0, 1, 1>, T_DrawRBG<0, 4, 0, 0, 1, 2>, T_DrawRBG<0, 4, 0, 0, 1, 3>,  },  { T_DrawRBG<0, 4, 0, 0, 2, 0>, T_DrawRBG<0, 4, 0, 0, 2, 1>, T_DrawRBG<0, 4, 0, 0, 2, 2>, T_DrawRBG<0, 4, 0, 0, 2, 3>,  },  },  {  { T_DrawRBG<0, 4, 0, 1, 0, 0>, T_DrawRBG<0, 4, 0, 1, 0, 1>, T_DrawRBG<0, 4, 0, 1, 0, 2>, T_DrawRBG<0, 4, 0, 1, 0, 3>,  },  { T_DrawRBG<0, 4, 0, 1, 1, 0>, T_DrawRBG<0, 4, 0, 1, 1, 1>, T_DrawRBG<0, 4, 0, 1, 1, 2>, T_DrawRBG<0, 4, 0, 1, 1, 3>,  },  { T_DrawRBG<0, 4, 0, 1, 2, 0>, T_DrawRBG<0, 4, 0, 1, 2, 1>, T_DrawRBG<0, 4, 0, 1, 2, 2>, T_DrawRBG<0, 4, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<0, 8, 0, 0, 0, 0>, T_DrawRBG<0, 8, 0, 0, 0, 1>, T_DrawRBG<0, 8, 0, 0, 0, 2>, T_DrawRBG<0, 8, 0, 0, 0, 3>,  },  { T_DrawRBG<0, 8, 0, 0, 1, 0>, T_DrawRBG<0, 8, 0, 0, 1, 1>, T_DrawRBG<0, 8, 0, 0, 1, 2>, T_DrawRBG<0, 8, 0, 0, 1, 3>,  },  { T_DrawRBG<0, 8, 0, 0, 2, 0>, T_DrawRBG<0, 8, 0, 0, 2, 1>, T_DrawRBG<0, 8, 0, 0, 2, 2>, T_DrawRBG<0, 8, 0, 0, 2, 3>,  },  },  {  { T_DrawRBG<0, 8, 0, 1, 0, 0>, T_DrawRBG<0, 8, 0, 1, 0, 1>, T_DrawRBG<0, 8, 0, 1, 0, 2>, T_DrawRBG<0, 8, 0, 1, 0, 3>,  },  { T_DrawRBG<0, 8, 0, 1, 1, 0>, T_DrawRBG<0, 8, 0, 1, 1, 1>, T_DrawRBG<0, 8, 0, 1, 1, 2>, T_DrawRBG<0, 8, 0, 1, 1, 3>,  },  { T_DrawRBG<0, 8, 0, 1, 2, 0>, T_DrawRBG<0, 8, 0, 1, 2, 1>, T_DrawRBG<0, 8, 0, 1, 2, 2>, T_DrawRBG<0, 8, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<0, 16, 0, 0, 0, 0>, T_DrawRBG<0, 16, 0, 0, 0, 1>, T_DrawRBG<0, 16, 0, 0, 0, 2>, T_DrawRBG<0, 16, 0, 0, 0, 3>,  },  { T_DrawRBG<0, 16, 0, 0, 1, 0>, T_DrawRBG<0, 16, 0, 0, 1, 1>, T_DrawRBG<0, 16, 0, 0, 1, 2>, T_DrawRBG<0, 16, 0, 0, 1, 3>,  },  { T_DrawRBG<0, 16, 0, 0, 2, 0>, T_DrawRBG<0, 16, 0, 0, 2, 1>, T_DrawRBG<0, 16, 0, 0, 2, 2>, T_DrawRBG<0, 16, 0, 0, 2, 3>,  },  },  {  { T_DrawRBG<0, 16, 0, 1, 0, 0>, T_DrawRBG<0, 16, 0, 1, 0, 1>, T_DrawRBG<0, 16, 0, 1, 0, 2>, T_DrawRBG<0, 16, 0, 1, 0, 3>,  },  { T_DrawRBG<0, 16, 0, 1, 1, 0>, T_DrawRBG<0, 16, 0, 1, 1, 1>, T_DrawRBG<0, 16, 0, 1, 1, 2>, T_DrawRBG<0, 16, 0, 1, 1, 3>,  },  { T_DrawRBG<0, 16, 0, 1, 2, 0>, T_DrawRBG<0, 16, 0, 1, 2, 1>, T_DrawRBG<0, 16, 0, 1, 2, 2>, T_DrawRBG<0, 16, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<0, 16, 1, 0, 0, 0>, T_DrawRBG<0, 16, 1, 0, 0, 1>, T_DrawRBG<0, 16, 1, 0, 0, 2>, T_DrawRBG<0, 16, 1, 0, 0, 3>,  },  { T_DrawRBG<0, 16, 1, 0, 1, 0>, T_DrawRBG<0, 16, 1, 0, 1, 1>, T_DrawRBG<0, 16, 1, 0, 1, 2>, T_DrawRBG<0, 16, 1, 0, 1, 3>,  },  { T_DrawRBG<0, 16, 1, 0, 2, 0>, T_DrawRBG<0, 16, 1, 0, 2, 1>, T_DrawRBG<0, 16, 1, 0, 2, 2>, T_DrawRBG<0, 16, 1, 0, 2, 3>,  },  },  {  { T_DrawRBG<0, 16, 1, 1, 0, 0>, T_DrawRBG<0, 16, 1, 1, 0, 1>, T_DrawRBG<0, 16, 1, 1, 0, 2>, T_DrawRBG<0, 16, 1, 1, 0, 3>,  },  { T_DrawRBG<0, 16, 1, 1, 1, 0>, T_DrawRBG<0, 16, 1, 1, 1, 1>, T_DrawRBG<0, 16, 1, 1, 1, 2>, T_DrawRBG<0, 16, 1, 1, 1, 3>,  },  { T_DrawRBG<0, 16, 1, 1, 2, 0>, T_DrawRBG<0, 16, 1, 1, 2, 1>, T_DrawRBG<0, 16, 1, 1, 2, 2>, T_DrawRBG<0, 16, 1, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<0, 32, 1, 0, 0, 0>, T_DrawRBG<0, 32, 1, 0, 0, 1>, T_DrawRBG<0, 32, 1, 0, 0, 2>, T_DrawRBG<0, 32, 1, 0, 0, 3>,  },  { T_DrawRBG<0, 32, 1, 0, 1, 0>, T_DrawRBG<0, 32, 1, 0, 1, 1>, T_DrawRBG<0, 32, 1, 0, 1, 2>, T_DrawRBG<0, 32, 1, 0, 1, 3>,  },  { T_DrawRBG<0, 32, 1, 0, 2, 0>, T_DrawRBG<0, 32, 1, 0, 2, 1>, T_DrawRBG<0, 32, 1, 0, 2, 2>, T_DrawRBG<0, 32, 1, 0, 2, 3>,  },  },  {  { T_DrawRBG<0, 32, 1, 1, 0, 0>, T_DrawRBG<0, 32, 1, 1, 0, 1>, T_DrawRBG<0, 32, 1, 1, 0, 2>, T_DrawRBG<0, 32, 1, 1, 0, 3>,  },  { T_DrawRBG<0, 32, 1, 1, 1, 0>, T_DrawRBG<0, 32, 1, 1, 1, 1>, T_DrawRBG<0, 32, 1, 1, 1, 2>, T_DrawRBG<0, 32, 1, 1, 1, 3>,  },  { T_DrawRBG<0, 32, 1, 1, 2, 0>, T_DrawRBG<0, 32, 1, 1, 2, 1>, T_DrawRBG<0, 32, 1, 1, 2, 2>, T_DrawRBG<0, 32, 1, 1, 2, 3>,  },  },  },
- },
- {
-  {  {  { T_DrawRBG<1, 4, 0, 0, 0, 0>, T_DrawRBG<1, 4, 0, 0, 0, 1>, T_DrawRBG<1, 4, 0, 0, 0, 2>, T_DrawRBG<1, 4, 0, 0, 0, 3>,  },  { T_DrawRBG<1, 4, 0, 0, 1, 0>, T_DrawRBG<1, 4, 0, 0, 1, 1>, T_DrawRBG<1, 4, 0, 0, 1, 2>, T_DrawRBG<1, 4, 0, 0, 1, 3>,  },  { T_DrawRBG<1, 4, 0, 0, 2, 0>, T_DrawRBG<1, 4, 0, 0, 2, 1>, T_DrawRBG<1, 4, 0, 0, 2, 2>, T_DrawRBG<1, 4, 0, 0, 2, 3>,  },  },  {  { T_DrawRBG<1, 4, 0, 1, 0, 0>, T_DrawRBG<1, 4, 0, 1, 0, 1>, T_DrawRBG<1, 4, 0, 1, 0, 2>, T_DrawRBG<1, 4, 0, 1, 0, 3>,  },  { T_DrawRBG<1, 4, 0, 1, 1, 0>, T_DrawRBG<1, 4, 0, 1, 1, 1>, T_DrawRBG<1, 4, 0, 1, 1, 2>, T_DrawRBG<1, 4, 0, 1, 1, 3>,  },  { T_DrawRBG<1, 4, 0, 1, 2, 0>, T_DrawRBG<1, 4, 0, 1, 2, 1>, T_DrawRBG<1, 4, 0, 1, 2, 2>, T_DrawRBG<1, 4, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<1, 8, 0, 0, 0, 0>, T_DrawRBG<1, 8, 0, 0, 0, 1>, T_DrawRBG<1, 8, 0, 0, 0, 2>, T_DrawRBG<1, 8, 0, 0, 0, 3>,  },  { T_DrawRBG<1, 8, 0, 0, 1, 0>, T_DrawRBG<1, 8, 0, 0, 1, 1>, T_DrawRBG<1, 8, 0, 0, 1, 2>, T_DrawRBG<1, 8, 0, 0, 1, 3>,  },  { T_DrawRBG<1, 8, 0, 0, 2, 0>, T_DrawRBG<1, 8, 0, 0, 2, 1>, T_DrawRBG<1, 8, 0, 0, 2, 2>, T_DrawRBG<1, 8, 0, 0, 2, 3>,  },  },  {  { T_DrawRBG<1, 8, 0, 1, 0, 0>, T_DrawRBG<1, 8, 0, 1, 0, 1>, T_DrawRBG<1, 8, 0, 1, 0, 2>, T_DrawRBG<1, 8, 0, 1, 0, 3>,  },  { T_DrawRBG<1, 8, 0, 1, 1, 0>, T_DrawRBG<1, 8, 0, 1, 1, 1>, T_DrawRBG<1, 8, 0, 1, 1, 2>, T_DrawRBG<1, 8, 0, 1, 1, 3>,  },  { T_DrawRBG<1, 8, 0, 1, 2, 0>, T_DrawRBG<1, 8, 0, 1, 2, 1>, T_DrawRBG<1, 8, 0, 1, 2, 2>, T_DrawRBG<1, 8, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<1, 16, 0, 0, 0, 0>, T_DrawRBG<1, 16, 0, 0, 0, 1>, T_DrawRBG<1, 16, 0, 0, 0, 2>, T_DrawRBG<1, 16, 0, 0, 0, 3>,  },  { T_DrawRBG<1, 16, 0, 0, 1, 0>, T_DrawRBG<1, 16, 0, 0, 1, 1>, T_DrawRBG<1, 16, 0, 0, 1, 2>, T_DrawRBG<1, 16, 0, 0, 1, 3>,  },  { T_DrawRBG<1, 16, 0, 0, 2, 0>, T_DrawRBG<1, 16, 0, 0, 2, 1>, T_DrawRBG<1, 16, 0, 0, 2, 2>, T_DrawRBG<1, 16, 0, 0, 2, 3>,  },  },  {  { T_DrawRBG<1, 16, 0, 1, 0, 0>, T_DrawRBG<1, 16, 0, 1, 0, 1>, T_DrawRBG<1, 16, 0, 1, 0, 2>, T_DrawRBG<1, 16, 0, 1, 0, 3>,  },  { T_DrawRBG<1, 16, 0, 1, 1, 0>, T_DrawRBG<1, 16, 0, 1, 1, 1>, T_DrawRBG<1, 16, 0, 1, 1, 2>, T_DrawRBG<1, 16, 0, 1, 1, 3>,  },  { T_DrawRBG<1, 16, 0, 1, 2, 0>, T_DrawRBG<1, 16, 0, 1, 2, 1>, T_DrawRBG<1, 16, 0, 1, 2, 2>, T_DrawRBG<1, 16, 0, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<1, 16, 1, 0, 0, 0>, T_DrawRBG<1, 16, 1, 0, 0, 1>, T_DrawRBG<1, 16, 1, 0, 0, 2>, T_DrawRBG<1, 16, 1, 0, 0, 3>,  },  { T_DrawRBG<1, 16, 1, 0, 1, 0>, T_DrawRBG<1, 16, 1, 0, 1, 1>, T_DrawRBG<1, 16, 1, 0, 1, 2>, T_DrawRBG<1, 16, 1, 0, 1, 3>,  },  { T_DrawRBG<1, 16, 1, 0, 2, 0>, T_DrawRBG<1, 16, 1, 0, 2, 1>, T_DrawRBG<1, 16, 1, 0, 2, 2>, T_DrawRBG<1, 16, 1, 0, 2, 3>,  },  },  {  { T_DrawRBG<1, 16, 1, 1, 0, 0>, T_DrawRBG<1, 16, 1, 1, 0, 1>, T_DrawRBG<1, 16, 1, 1, 0, 2>, T_DrawRBG<1, 16, 1, 1, 0, 3>,  },  { T_DrawRBG<1, 16, 1, 1, 1, 0>, T_DrawRBG<1, 16, 1, 1, 1, 1>, T_DrawRBG<1, 16, 1, 1, 1, 2>, T_DrawRBG<1, 16, 1, 1, 1, 3>,  },  { T_DrawRBG<1, 16, 1, 1, 2, 0>, T_DrawRBG<1, 16, 1, 1, 2, 1>, T_DrawRBG<1, 16, 1, 1, 2, 2>, T_DrawRBG<1, 16, 1, 1, 2, 3>,  },  },  },
-  {  {  { T_DrawRBG<1, 32, 1, 0, 0, 0>, T_DrawRBG<1, 32, 1, 0, 0, 1>, T_DrawRBG<1, 32, 1, 0, 0, 2>, T_DrawRBG<1, 32, 1, 0, 0, 3>,  },  { T_DrawRBG<1, 32, 1, 0, 1, 0>, T_DrawRBG<1, 32, 1, 0, 1, 1>, T_DrawRBG<1, 32, 1, 0, 1, 2>, T_DrawRBG<1, 32, 1, 0, 1, 3>,  },  { T_DrawRBG<1, 32, 1, 0, 2, 0>, T_DrawRBG<1, 32, 1, 0, 2, 1>, T_DrawRBG<1, 32, 1, 0, 2, 2>, T_DrawRBG<1, 32, 1, 0, 2, 3>,  },  },  {  { T_DrawRBG<1, 32, 1, 1, 0, 0>, T_DrawRBG<1, 32, 1, 1, 0, 1>, T_DrawRBG<1, 32, 1, 1, 0, 2>, T_DrawRBG<1, 32, 1, 1, 0, 3>,  },  { T_DrawRBG<1, 32, 1, 1, 1, 0>, T_DrawRBG<1, 32, 1, 1, 1, 1>, T_DrawRBG<1, 32, 1, 1, 1, 2>, T_DrawRBG<1, 32, 1, 1, 1, 3>,  },  { T_DrawRBG<1, 32, 1, 1, 2, 0>, T_DrawRBG<1, 32, 1, 1, 2, 1>, T_DrawRBG<1, 32, 1, 1, 2, 2>, T_DrawRBG<1, 32, 1, 1, 2, 3>,  },  },  },
- }
-};
+static void (LineRenderer::*const DrawRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const bool rn, uint64* bgbuf, const unsigned w, const uint32 pix_base_or);
 
 template<typename T>
-static INLINE void Doubleize(T* ptr, const int orig_len)
+INLINE void Doubleize(T* ptr, const int orig_len)
 {
  for(int i = orig_len - 1; MDFN_LIKELY(i >= 0); i--)
  {
@@ -2410,7 +2499,7 @@ static INLINE void Doubleize(T* ptr, const int orig_len)
  }
 }
 
-static void RBGPP(const unsigned layer, uint64* buf, const unsigned rbg_w)
+void RBGPP(const unsigned layer, uint64* buf, const unsigned rbg_w)
 {
  ApplyHMosaic(layer, buf, rbg_w);
 
@@ -2435,7 +2524,7 @@ static void RBGPP(const unsigned layer, uint64* buf, const unsigned rbg_w)
 //
 
 // The coefficient at a table position, as SetupRotVars() reads it.
-static INLINE int32 WideRotReadCoeff(const unsigned p, const uint32 accum, const bool per_line)
+INLINE int32 WideRotReadCoeff(const unsigned p, const uint32 accum, const bool per_line)
 {
  const uint32 addr = GetCoeffAddr(p, accum);
  uint32 coeff = 0;
@@ -2453,7 +2542,7 @@ static INLINE int32 WideRotReadCoeff(const unsigned p, const uint32 accum, const
 // In perspective, the scale is in proportion to the distance, whose reciprocal changes evenly over the screen.  For other
 // uses neighbors are close, and it makes no difference.
 //
-static INLINE int32 WideRotMixCoeff(const int32 a, const int32 b, const double f, const bool is_position)
+INLINE int32 WideRotMixCoeff(const int32 a, const int32 b, const double f, const bool is_position)
 {
  if(a == b || f <= 0 || a == WideRotNoCoeff || b == WideRotNoCoeff)
   return a;
@@ -2472,12 +2561,12 @@ static INLINE int32 WideRotMixCoeff(const int32 a, const int32 b, const double f
  return (int32)((double)a * b / (b + f * ((double)a - b)));
 }
 
-static INLINE bool WideRotSmooth(const int64 d1, const int64 d2)
+INLINE bool WideRotSmooth(const int64 d1, const int64 d2)
 {
  return std::abs(d1 - d2) <= (std::max<int64>(std::abs(d1), std::abs(d2)) / 2 + 16);
 }
 
-static INLINE void WideRotGetLine(const VDP2Rend_LIB& lib, const unsigned p, WideRotLine* l)
+INLINE void WideRotGetLine(const VDP2Rend_LIB& lib, const unsigned p, WideRotLine* l)
 {
  const auto& r = lib.rv[p];
 
@@ -2493,7 +2582,7 @@ static INLINE void WideRotGetLine(const VDP2Rend_LIB& lib, const unsigned p, Wid
  l->DKAx = r.DKAx;
 }
 
-static INLINE void WideRotPredict(const VDP2Rend_LIB& lib, const unsigned p, const WideRotLine& l, WideRotLine* next)
+INLINE void WideRotPredict(const VDP2Rend_LIB& lib, const unsigned p, const WideRotLine& l, WideRotLine* next)
 {
  *next = l;
  next->v[WR_XSP] += lib.rv[p].dXspL;
@@ -2502,7 +2591,7 @@ static INLINE void WideRotPredict(const VDP2Rend_LIB& lib, const unsigned p, con
 }
 
 // Did the game change the parameters between the line before this one and this one?
-static INLINE bool WideRotChanged(const unsigned vdp2_line, const unsigned p)
+INLINE bool WideRotChanged(const unsigned vdp2_line, const unsigned p)
 {
  WideRotLine prev, pred, cur;
 
@@ -2526,7 +2615,7 @@ static INLINE bool WideRotChanged(const unsigned vdp2_line, const unsigned p)
 // which that's true as well.  If it does so line after line, the change from the previous line to this one is
 // taken to go on, if it's an even one.
 //
-static void WideRotGetLines(const unsigned vdp2_line, const unsigned p, WideRotLine* const l)
+void WideRotGetLines(const unsigned vdp2_line, const unsigned p, WideRotLine* const l)
 {
 
  WideRotGetLine(LIB[vdp2_line], p, &l[0]);
@@ -2561,7 +2650,7 @@ static void WideRotGetLines(const unsigned vdp2_line, const unsigned p, WideRotL
 // Call after SetupRotVars(), and before DrawRBG().  rn as for DrawRBG(): 0 for RBG0, 1 for RBG1.  Adds
 // the layer to WideRot.act if it has anything to draw on the line.
 //
-static void WideRotSetup(const unsigned vdp2_line, const unsigned rbg_w, const bool rn, void (*const draw)(WideRotLayer*), const uint32 pix_base_or, const uint32 prio_max)
+void WideRotSetup(const unsigned vdp2_line, const unsigned rbg_w, const bool rn, void (LineRenderer::*const draw)(WideRotLayer*), const uint32 pix_base_or, const uint32 prio_max)
 {
  const uint8 EffRPMD = ((BGON & 0x20) ? 0 : RPMD);
  WideRotLayer* const wl = &WideRot.layer[rn];
@@ -2648,17 +2737,21 @@ static void WideRotSetup(const unsigned vdp2_line, const unsigned rbg_w, const b
 
 //
 // Map coordinates for the runs of output pixels, at q / den of the way from this line to the next.  nh is the number of
-// output pixels per original pixel(before doubling for the high resolution modes).
+// output pixels per original pixel(before doubling for the high resolution modes); a template
+// parameter so that there are no real divisions by it.
 //
 // The first output row and column of an original pixel are where the VDP2 takes its one sample, so a layer that's not
 // zoomed or turned comes out as the original pixels, enlarged.  Without a coefficient table the same is arranged for
 // layers that are mirrored or turned by right angles, whose samples go through the map backwards; with one, that would
 // make the layer jump as it turns.
 //
-static void WideRotCoords(const WideRotLayer* const wl, const unsigned q, const unsigned den, const unsigned nh, const unsigned rbg_w)
+template<unsigned nh>
+void WideRotCoords(WideRotLayer* const wl, const unsigned q, const unsigned den, const unsigned rbg_w)
 {
  int64 v[2][WR_COUNT];
- static int32 krow[2][352 + 1];
+ auto& krow = WideRotKRow;
+ uint32* const ix = wl->ix[WideRot.cur];
+ uint32* const iy = wl->iy[WideRot.cur];
  const double f = (double)q / den;
 
  for(unsigned p = 0; p < 2; p++)
@@ -2680,7 +2773,7 @@ static void WideRotCoords(const WideRotLayer* const wl, const unsigned q, const 
   }
  }
 
- const auto apply_coeff = [](const unsigned p, const int32 k, int64* Xp, int64* kx, int64* ky)
+ const auto apply_coeff = [this](const unsigned p, const int32 k, int64* Xp, int64* kx, int64* ky)
  {
   switch((KTCTL[p] >> 2) & 0x3)
   {
@@ -2725,60 +2818,84 @@ static void WideRotCoords(const WideRotLayer* const wl, const unsigned q, const 
 
    for(; MDFN_LIKELY(j < bound); j++, uj += du, wj += dw)
    {
-    WideRot.ix[j] = (uint32)(uj >> 20) >> 10;
-    WideRot.iy[j] = (uint32)(wj >> 20) >> 10;
+    ix[j] = (uint32)(uj >> 20) >> 10;
+    iy[j] = (uint32)(wj >> 20) >> 10;
    }
   }
  }
  else
  {
-  unsigned x = ~0U;
-  unsigned p = 0;
-  int64 k = 0, dk = 0;
-
   for(unsigned n = 0; n < WideRot.run_count; n++)
-  for(unsigned j = WideRot.runs[n][0]; MDFN_LIKELY(j < WideRot.runs[n][1]); j++)
   {
-   if(j < x * nh || j >= (x + 1) * nh)	// The runs aren't in order.
-   {
-    x = j / nh;
-    p = wl->ab[x];
+   const unsigned bound = WideRot.runs[n][1];
+   unsigned j = WideRot.runs[n][0];
 
-    if(wl->rotv[p].use_coeff)
+   while(MDFN_LIKELY(j < bound))
+   {
+    const unsigned x = j / nh;
+    const unsigned p = wl->ab[x];
+    const bool use_coeff = wl->rotv[p].use_coeff;
+    const int64* const vp = v[p];
+    const int64 xsp = vp[WR_XSP] + vp[WR_DX] * x;
+    const int64 ysp = vp[WR_YSP] + vp[WR_DY] * x;
+    const int32 s_bound = std::min<unsigned>(nh, bound - x * nh);
+    int32 s = j - x * nh;
+    int64 Xp = vp[WR_XP], kx = vp[WR_KX], ky = vp[WR_KY];
+    int64 k = 0, dk = 0;
+
+    if(use_coeff)
     {
      k = krow[p][x];
      // Same tests as in between lines.
      dk = (WideRotMixCoeff(k, krow[p][x + 1], 1.0, ((KTCTL[p] >> 2) & 0x3) == 3) == k) ? 0 : (krow[p][x + 1] - k);
     }
+
+    if(!dk)
+    {
+     if(use_coeff)
+      apply_coeff(p, k, &Xp, &kx, &ky);
+
+     const int64 u = Xp * 65536 + kx * xsp;
+     const int64 w = vp[WR_YP] * 65536 + ky * ysp;
+     const int64 du = kx * vp[WR_DX];
+     const int64 dw = ky * vp[WR_DY];
+
+     for(; s < s_bound; s++, j++)
+     {
+      ix[j] = (uint32)((u + du * s / (int32)nh) >> 16) >> 10;
+      iy[j] = (uint32)((w + dw * s / (int32)nh) >> 16) >> 10;
+     }
+    }
+    else
+    {
+     for(; s < s_bound; s++, j++)
+     {
+      apply_coeff(p, k + dk * s / (int32)nh, &Xp, &kx, &ky);
+
+      ix[j] = (uint32)((Xp * 65536 + kx * xsp + kx * vp[WR_DX] * s / (int32)nh) >> 16) >> 10;
+      iy[j] = (uint32)((vp[WR_YP] * 65536 + ky * ysp + ky * vp[WR_DY] * s / (int32)nh) >> 16) >> 10;
+     }
+    }
    }
-   //
-   const int64* const vp = v[p];
-   const int32 s = j - x * nh;
-   int64 Xp = vp[WR_XP], kx = vp[WR_KX], ky = vp[WR_KY];
-
-   if(wl->rotv[p].use_coeff)
-    apply_coeff(p, k + dk * s / (int32)nh, &Xp, &kx, &ky);
-
-   WideRot.ix[j] = (uint32)((Xp * 65536 + kx * (vp[WR_XSP] + vp[WR_DX] * x) + kx * vp[WR_DX] * s / (int32)nh) >> 16) >> 10;
-   WideRot.iy[j] = (uint32)((vp[WR_YP] * 65536 + ky * (vp[WR_YSP] + vp[WR_DY] * x) + ky * vp[WR_DY] * s / (int32)nh) >> 16) >> 10;
-   WideRot.p[j] = p;
   }
  }
 }
 
 // Entries that can't be seen are all the same.
-static INLINE uint64 WideRotNormalize(const uint64 pix)
+INLINE uint64 WideRotNormalize(const uint64 pix)
 {
  return ((uint32)pix & (0x7U << PIX_PRIO_SHIFT)) ? pix : 0;
 }
 
 // T_DrawRBG() for the runs of output pixels of one parameter set.
 template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode, bool TA_uniform>
-static INLINE void DrawWideRBGSet(WideRotLayer* const wl, const unsigned p, const int16* const sfcode_lut)
+INLINE void DrawWideRBGSet(WideRotLayer* const wl, const unsigned p, const int16* const sfcode_lut)
 {
  TileFetcher<true> tf = wl->rotv[p].tf;	// A local copy is quite a bit faster.
  const uint32 pix_base_or = wl->pix_base_or;
  uint64* const row = wl->row;
+ const uint32* const ixs = wl->ix[WideRot.cur];
+ const uint32* const iys = wl->iy[WideRot.cur];
  uint32 last_ix = ~0U, last_iy = ~0U;
  bool rot_tp = false;
  uint64 pix = 0;
@@ -2789,11 +2906,11 @@ static INLINE void DrawWideRBGSet(WideRotLayer* const wl, const unsigned p, cons
 
   for(unsigned j = WideRot.runs[n][0]; MDFN_LIKELY(j < bound); j++)
   {
-   if(!TA_uniform && WideRot.p[j] != p)
+   if(!TA_uniform && wl->p[j] != p)
     continue;
 
-   const uint32 ix = WideRot.ix[j];
-   const uint32 iy = WideRot.iy[j];
+   const uint32 ix = ixs[j];
+   const uint32 iy = iys[j];
 
    if(ix != last_ix || iy != last_iy)
    {
@@ -2813,7 +2930,7 @@ static INLINE void DrawWideRBGSet(WideRotLayer* const wl, const unsigned p, cons
 }
 
 template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
-static void T_DrawWideRBG(WideRotLayer* const wl)
+void T_DrawWideRBG(WideRotLayer* const wl)
 {
  int16 sfcode_lut[8];
 
@@ -2831,28 +2948,15 @@ static void T_DrawWideRBG(WideRotLayer* const wl)
  }
 }
 
-#define WRT_CC(bm, bpp, rgb, igntp, prio) { T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 0>, T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 1>, T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 2>, T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 3> }
-#define WRT_PRIO(bm, bpp, rgb, igntp) { WRT_CC(bm, bpp, rgb, igntp, 0), WRT_CC(bm, bpp, rgb, igntp, 1), WRT_CC(bm, bpp, rgb, igntp, 2) }
-#define WRT_COL(bm, bpp, rgb) { WRT_PRIO(bm, bpp, rgb, 0), WRT_PRIO(bm, bpp, rgb, 1) }
-#define WRT_BM(bm) { WRT_COL(bm, 4, 0), WRT_COL(bm, 8, 0), WRT_COL(bm, 16, 0), WRT_COL(bm, 16, 1), WRT_COL(bm, 32, 1) }
 
 // Same order as DrawRBG.
-static void (*const DrawWideRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(WideRotLayer* wl) =
-{
- WRT_BM(0),
- WRT_BM(1)
-};
-
-#undef WRT_BM
-#undef WRT_COL
-#undef WRT_PRIO
-#undef WRT_CC
+static void (LineRenderer::*const DrawWideRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(WideRotLayer* wl);
 
 //
 // Can the rotation layers make a difference to the picture at original pixel i, with this sprite pixel?  Not where something
 // opaque that's not blended is above them, or where they're not displayed.
 //
-static INLINE bool WideRotVisible(const unsigned i, const uint64 spr)
+INLINE bool WideRotVisible(const unsigned i, const uint64 spr)
 {
  const uint8 spr_prio = spr >> PIX_PRIO_TEST_SHIFT;
  const unsigned sw = WideRot.wide_sw ? ((spr >> PIX_SWBIT_SHIFT) & 1) : WideRot.sw[i];
@@ -2874,7 +2978,7 @@ static INLINE bool WideRotVisible(const unsigned i, const uint64 spr)
 // Before the rows of a line are mixed, while the line buffers still have the original resolution line: find the original
 // pixels where the rotation layers can make a difference.
 //
-static void WideRotPrepareMix(const unsigned w, const bool rbgdualen)
+void WideRotPrepareMix(const unsigned w, const bool rbgdualen)
 {
  const unsigned hr = (HRes & 0x2) >> 1;
  bool nbg_shown[4];	// Other scroll layers in the mix.
@@ -2900,6 +3004,14 @@ static void WideRotPrepareMix(const unsigned w, const bool rbgdualen)
 
   for(unsigned i = 0; i < w; i++)
    wl->ref[i] = WideRotNormalize(wl->buf[i]);
+
+  if(!wl->uniform)
+  {
+   const unsigned nh = OutScale << hr;
+
+   for(unsigned x = 0; x < (w >> hr); x++)
+    memset(&wl->p[x * nh], wl->ab[x], nh);
+  }
 
   if(wl->any_tp)
   {
@@ -2951,11 +3063,17 @@ static void WideRotPrepareMix(const unsigned w, const bool rbgdualen)
   WideRot.top_prio[i] = top_prio;
   WideRot.top_hides[i] = (top_prio > WideRot.prio_max) && !(top & (1U << PIX_CCE_SHIFT));
   WideRot.vis[i] = WideRotVisible(i, spr);
+  //
+  // As for a row with the original resolution line's sprite data.
+  WideRot.same[i] = true;
+  WideRot.need[i] = WideRot.vis[i];
+  WideRot.keep[i] = true;
+  WideRot.drawn[i] = false;
  }
 }
 
 // Call before DrawSpriteData()
-static INLINE void MakeSpriteCCLUT(void)
+INLINE void MakeSpriteCCLUT(void)
 {
  const bool cce = ((CCCTL >> 6) & 1);
 
@@ -2978,7 +3096,7 @@ static INLINE void MakeSpriteCCLUT(void)
 }
 
 template<bool TA_HiRes, bool TA_TPShadSel, unsigned TA_SPCTL_Low>
-static void T_DrawSpriteData(const uint16* vdp1sb, const bool vdp1_hires8, unsigned w)
+void T_DrawSpriteData(const uint16* vdp1sb, const bool vdp1_hires8, unsigned w)
 {
  const unsigned SpriteType = (TA_SPCTL_Low & 0xF);
  const bool SpriteWinEn = (TA_SPCTL_Low & 0x10);
@@ -3193,264 +3311,271 @@ static void T_DrawSpriteData(const uint16* vdp1sb, const bool vdp1_hires8, unsig
  }
 }
 
-static void (*DrawSpriteData[2][2][0x40])(const uint16* vdp1sb, const bool vdp1_hires8, unsigned w) =
-{
- {
-  { T_DrawSpriteData<0, 0, 0x00>, T_DrawSpriteData<0, 0, 0x01>, T_DrawSpriteData<0, 0, 0x02>, T_DrawSpriteData<0, 0, 0x03>, T_DrawSpriteData<0, 0, 0x04>, T_DrawSpriteData<0, 0, 0x05>, T_DrawSpriteData<0, 0, 0x06>, T_DrawSpriteData<0, 0, 0x07>, T_DrawSpriteData<0, 0, 0x08>, T_DrawSpriteData<0, 0, 0x09>, T_DrawSpriteData<0, 0, 0x0a>, T_DrawSpriteData<0, 0, 0x0b>, T_DrawSpriteData<0, 0, 0x0c>, T_DrawSpriteData<0, 0, 0x0d>, T_DrawSpriteData<0, 0, 0x0e>, T_DrawSpriteData<0, 0, 0x0f>, T_DrawSpriteData<0, 0, 0x10>, T_DrawSpriteData<0, 0, 0x11>, T_DrawSpriteData<0, 0, 0x12>, T_DrawSpriteData<0, 0, 0x13>, T_DrawSpriteData<0, 0, 0x14>, T_DrawSpriteData<0, 0, 0x15>, T_DrawSpriteData<0, 0, 0x16>, T_DrawSpriteData<0, 0, 0x17>, T_DrawSpriteData<0, 0, 0x18>, T_DrawSpriteData<0, 0, 0x19>, T_DrawSpriteData<0, 0, 0x1a>, T_DrawSpriteData<0, 0, 0x1b>, T_DrawSpriteData<0, 0, 0x1c>, T_DrawSpriteData<0, 0, 0x1d>, T_DrawSpriteData<0, 0, 0x1e>, T_DrawSpriteData<0, 0, 0x1f>, T_DrawSpriteData<0, 0, 0x20>, T_DrawSpriteData<0, 0, 0x21>, T_DrawSpriteData<0, 0, 0x22>, T_DrawSpriteData<0, 0, 0x23>, T_DrawSpriteData<0, 0, 0x24>, T_DrawSpriteData<0, 0, 0x25>, T_DrawSpriteData<0, 0, 0x26>, T_DrawSpriteData<0, 0, 0x27>, T_DrawSpriteData<0, 0, 0x28>, T_DrawSpriteData<0, 0, 0x29>, T_DrawSpriteData<0, 0, 0x2a>, T_DrawSpriteData<0, 0, 0x2b>, T_DrawSpriteData<0, 0, 0x2c>, T_DrawSpriteData<0, 0, 0x2d>, T_DrawSpriteData<0, 0, 0x2e>, T_DrawSpriteData<0, 0, 0x2f>, T_DrawSpriteData<0, 0, 0x30>, T_DrawSpriteData<0, 0, 0x31>, T_DrawSpriteData<0, 0, 0x32>, T_DrawSpriteData<0, 0, 0x33>, T_DrawSpriteData<0, 0, 0x34>, T_DrawSpriteData<0, 0, 0x35>, T_DrawSpriteData<0, 0, 0x36>, T_DrawSpriteData<0, 0, 0x37>, T_DrawSpriteData<0, 0, 0x38>, T_DrawSpriteData<0, 0, 0x39>, T_DrawSpriteData<0, 0, 0x3a>, T_DrawSpriteData<0, 0, 0x3b>, T_DrawSpriteData<0, 0, 0x3c>, T_DrawSpriteData<0, 0, 0x3d>, T_DrawSpriteData<0, 0, 0x3e>, T_DrawSpriteData<0, 0, 0x3f> },
-  { T_DrawSpriteData<0, 1, 0x00>, T_DrawSpriteData<0, 1, 0x01>, T_DrawSpriteData<0, 1, 0x02>, T_DrawSpriteData<0, 1, 0x03>, T_DrawSpriteData<0, 1, 0x04>, T_DrawSpriteData<0, 1, 0x05>, T_DrawSpriteData<0, 1, 0x06>, T_DrawSpriteData<0, 1, 0x07>, T_DrawSpriteData<0, 1, 0x08>, T_DrawSpriteData<0, 1, 0x09>, T_DrawSpriteData<0, 1, 0x0a>, T_DrawSpriteData<0, 1, 0x0b>, T_DrawSpriteData<0, 1, 0x0c>, T_DrawSpriteData<0, 1, 0x0d>, T_DrawSpriteData<0, 1, 0x0e>, T_DrawSpriteData<0, 1, 0x0f>, T_DrawSpriteData<0, 1, 0x10>, T_DrawSpriteData<0, 1, 0x11>, T_DrawSpriteData<0, 1, 0x12>, T_DrawSpriteData<0, 1, 0x13>, T_DrawSpriteData<0, 1, 0x14>, T_DrawSpriteData<0, 1, 0x15>, T_DrawSpriteData<0, 1, 0x16>, T_DrawSpriteData<0, 1, 0x17>, T_DrawSpriteData<0, 1, 0x18>, T_DrawSpriteData<0, 1, 0x19>, T_DrawSpriteData<0, 1, 0x1a>, T_DrawSpriteData<0, 1, 0x1b>, T_DrawSpriteData<0, 1, 0x1c>, T_DrawSpriteData<0, 1, 0x1d>, T_DrawSpriteData<0, 1, 0x1e>, T_DrawSpriteData<0, 1, 0x1f>, T_DrawSpriteData<0, 1, 0x20>, T_DrawSpriteData<0, 1, 0x21>, T_DrawSpriteData<0, 1, 0x22>, T_DrawSpriteData<0, 1, 0x23>, T_DrawSpriteData<0, 1, 0x24>, T_DrawSpriteData<0, 1, 0x25>, T_DrawSpriteData<0, 1, 0x26>, T_DrawSpriteData<0, 1, 0x27>, T_DrawSpriteData<0, 1, 0x28>, T_DrawSpriteData<0, 1, 0x29>, T_DrawSpriteData<0, 1, 0x2a>, T_DrawSpriteData<0, 1, 0x2b>, T_DrawSpriteData<0, 1, 0x2c>, T_DrawSpriteData<0, 1, 0x2d>, T_DrawSpriteData<0, 1, 0x2e>, T_DrawSpriteData<0, 1, 0x2f>, T_DrawSpriteData<0, 1, 0x30>, T_DrawSpriteData<0, 1, 0x31>, T_DrawSpriteData<0, 1, 0x32>, T_DrawSpriteData<0, 1, 0x33>, T_DrawSpriteData<0, 1, 0x34>, T_DrawSpriteData<0, 1, 0x35>, T_DrawSpriteData<0, 1, 0x36>, T_DrawSpriteData<0, 1, 0x37>, T_DrawSpriteData<0, 1, 0x38>, T_DrawSpriteData<0, 1, 0x39>, T_DrawSpriteData<0, 1, 0x3a>, T_DrawSpriteData<0, 1, 0x3b>, T_DrawSpriteData<0, 1, 0x3c>, T_DrawSpriteData<0, 1, 0x3d>, T_DrawSpriteData<0, 1, 0x3e>, T_DrawSpriteData<0, 1, 0x3f> },
- },
- {
-  { T_DrawSpriteData<1, 0, 0x00>, T_DrawSpriteData<1, 0, 0x01>, T_DrawSpriteData<1, 0, 0x02>, T_DrawSpriteData<1, 0, 0x03>, T_DrawSpriteData<1, 0, 0x04>, T_DrawSpriteData<1, 0, 0x05>, T_DrawSpriteData<1, 0, 0x06>, T_DrawSpriteData<1, 0, 0x07>, T_DrawSpriteData<1, 0, 0x08>, T_DrawSpriteData<1, 0, 0x09>, T_DrawSpriteData<1, 0, 0x0a>, T_DrawSpriteData<1, 0, 0x0b>, T_DrawSpriteData<1, 0, 0x0c>, T_DrawSpriteData<1, 0, 0x0d>, T_DrawSpriteData<1, 0, 0x0e>, T_DrawSpriteData<1, 0, 0x0f>, T_DrawSpriteData<1, 0, 0x10>, T_DrawSpriteData<1, 0, 0x11>, T_DrawSpriteData<1, 0, 0x12>, T_DrawSpriteData<1, 0, 0x13>, T_DrawSpriteData<1, 0, 0x14>, T_DrawSpriteData<1, 0, 0x15>, T_DrawSpriteData<1, 0, 0x16>, T_DrawSpriteData<1, 0, 0x17>, T_DrawSpriteData<1, 0, 0x18>, T_DrawSpriteData<1, 0, 0x19>, T_DrawSpriteData<1, 0, 0x1a>, T_DrawSpriteData<1, 0, 0x1b>, T_DrawSpriteData<1, 0, 0x1c>, T_DrawSpriteData<1, 0, 0x1d>, T_DrawSpriteData<1, 0, 0x1e>, T_DrawSpriteData<1, 0, 0x1f>, T_DrawSpriteData<1, 0, 0x20>, T_DrawSpriteData<1, 0, 0x21>, T_DrawSpriteData<1, 0, 0x22>, T_DrawSpriteData<1, 0, 0x23>, T_DrawSpriteData<1, 0, 0x24>, T_DrawSpriteData<1, 0, 0x25>, T_DrawSpriteData<1, 0, 0x26>, T_DrawSpriteData<1, 0, 0x27>, T_DrawSpriteData<1, 0, 0x28>, T_DrawSpriteData<1, 0, 0x29>, T_DrawSpriteData<1, 0, 0x2a>, T_DrawSpriteData<1, 0, 0x2b>, T_DrawSpriteData<1, 0, 0x2c>, T_DrawSpriteData<1, 0, 0x2d>, T_DrawSpriteData<1, 0, 0x2e>, T_DrawSpriteData<1, 0, 0x2f>, T_DrawSpriteData<1, 0, 0x30>, T_DrawSpriteData<1, 0, 0x31>, T_DrawSpriteData<1, 0, 0x32>, T_DrawSpriteData<1, 0, 0x33>, T_DrawSpriteData<1, 0, 0x34>, T_DrawSpriteData<1, 0, 0x35>, T_DrawSpriteData<1, 0, 0x36>, T_DrawSpriteData<1, 0, 0x37>, T_DrawSpriteData<1, 0, 0x38>, T_DrawSpriteData<1, 0, 0x39>, T_DrawSpriteData<1, 0, 0x3a>, T_DrawSpriteData<1, 0, 0x3b>, T_DrawSpriteData<1, 0, 0x3c>, T_DrawSpriteData<1, 0, 0x3d>, T_DrawSpriteData<1, 0, 0x3e>, T_DrawSpriteData<1, 0, 0x3f> },
-  { T_DrawSpriteData<1, 1, 0x00>, T_DrawSpriteData<1, 1, 0x01>, T_DrawSpriteData<1, 1, 0x02>, T_DrawSpriteData<1, 1, 0x03>, T_DrawSpriteData<1, 1, 0x04>, T_DrawSpriteData<1, 1, 0x05>, T_DrawSpriteData<1, 1, 0x06>, T_DrawSpriteData<1, 1, 0x07>, T_DrawSpriteData<1, 1, 0x08>, T_DrawSpriteData<1, 1, 0x09>, T_DrawSpriteData<1, 1, 0x0a>, T_DrawSpriteData<1, 1, 0x0b>, T_DrawSpriteData<1, 1, 0x0c>, T_DrawSpriteData<1, 1, 0x0d>, T_DrawSpriteData<1, 1, 0x0e>, T_DrawSpriteData<1, 1, 0x0f>, T_DrawSpriteData<1, 1, 0x10>, T_DrawSpriteData<1, 1, 0x11>, T_DrawSpriteData<1, 1, 0x12>, T_DrawSpriteData<1, 1, 0x13>, T_DrawSpriteData<1, 1, 0x14>, T_DrawSpriteData<1, 1, 0x15>, T_DrawSpriteData<1, 1, 0x16>, T_DrawSpriteData<1, 1, 0x17>, T_DrawSpriteData<1, 1, 0x18>, T_DrawSpriteData<1, 1, 0x19>, T_DrawSpriteData<1, 1, 0x1a>, T_DrawSpriteData<1, 1, 0x1b>, T_DrawSpriteData<1, 1, 0x1c>, T_DrawSpriteData<1, 1, 0x1d>, T_DrawSpriteData<1, 1, 0x1e>, T_DrawSpriteData<1, 1, 0x1f>, T_DrawSpriteData<1, 1, 0x20>, T_DrawSpriteData<1, 1, 0x21>, T_DrawSpriteData<1, 1, 0x22>, T_DrawSpriteData<1, 1, 0x23>, T_DrawSpriteData<1, 1, 0x24>, T_DrawSpriteData<1, 1, 0x25>, T_DrawSpriteData<1, 1, 0x26>, T_DrawSpriteData<1, 1, 0x27>, T_DrawSpriteData<1, 1, 0x28>, T_DrawSpriteData<1, 1, 0x29>, T_DrawSpriteData<1, 1, 0x2a>, T_DrawSpriteData<1, 1, 0x2b>, T_DrawSpriteData<1, 1, 0x2c>, T_DrawSpriteData<1, 1, 0x2d>, T_DrawSpriteData<1, 1, 0x2e>, T_DrawSpriteData<1, 1, 0x2f>, T_DrawSpriteData<1, 1, 0x30>, T_DrawSpriteData<1, 1, 0x31>, T_DrawSpriteData<1, 1, 0x32>, T_DrawSpriteData<1, 1, 0x33>, T_DrawSpriteData<1, 1, 0x34>, T_DrawSpriteData<1, 1, 0x35>, T_DrawSpriteData<1, 1, 0x36>, T_DrawSpriteData<1, 1, 0x37>, T_DrawSpriteData<1, 1, 0x38>, T_DrawSpriteData<1, 1, 0x39>, T_DrawSpriteData<1, 1, 0x3a>, T_DrawSpriteData<1, 1, 0x3b>, T_DrawSpriteData<1, 1, 0x3c>, T_DrawSpriteData<1, 1, 0x3d>, T_DrawSpriteData<1, 1, 0x3e>, T_DrawSpriteData<1, 1, 0x3f> },
- }
-};
+static void (LineRenderer::*const DrawSpriteData[2][2][0x40])(const uint16* vdp1sb, const bool vdp1_hires8, unsigned w);
 
 //
 // WideGather() for lines with enlarged rotation layers: draws them for the output pixels of the row that need it, and
 // lists the pixels to mix.  DUAL if both are active.  src may be NULL, for the original resolution line's sprite data.  mrow: see the
 // mesh mixing in DrawLine().
 //
+// A mixed pixel depends only on its place in the line, its sprite word and the layers' entries, and those only on their map
+// coordinates.  So what's the same as in the last row is left alone.
+//
 // What becomes of a pixel changes from one to the next in much of the picture, too irregularly for branches to be
 // predicted, hence the counters.
 //
 template<unsigned OS, bool HR, bool DUAL>
-static unsigned WideRotGather(const uint16* const src, const uint16* const mrow, const uint16* const sw_spr, const uint32* const mixed1x, uint32* const wt, const unsigned w, const unsigned q, const unsigned den)
+unsigned WideRotGather(const uint16* const src, const uint16* const mrow, const uint16* const sw_spr, const uint32* const mixed1x, const unsigned w, const unsigned q, const unsigned den)
 {
- const WideRotLayer* const wa = WideRot.act[0];
- const WideRotLayer* const wb = WideRot.act[DUAL];
  // The layers are needed for all pixels of meshes, whatever this one's sprite data is.
  const auto has_mesh = [mrow](const unsigned j0) { return mrow && (mrow[(j0 >> HR) >> 4] | mrow[((j0 + OS - 1) >> HR) >> 4]); };
- unsigned layer_count = 0;
- unsigned other_count = 0;
- unsigned rc = 0;
- unsigned ac = 0;
-
- for(unsigned i = 0; i < w; i++)
+ const auto add_run = [this](const unsigned j0)
  {
-  const unsigned j0 = i * OS;
-  const uint32 m1 = mixed1x[i];
-  bool same = true;
+  unsigned& rc = WideRot.run_count;
 
-  if(src)
-  {
-   const uint16 ref = sw_spr[i >> HR];
-
-   if(!HR && !(OS & 3))
-   {
-    uint64 diff = 0;
-
-    for(unsigned s = 0; s < OS; s += 4)
-    {
-     uint64 v4;
-
-     memcpy(&v4, &src[j0 + s], sizeof(v4));
-     diff |= v4 ^ (ref * (uint64)0x0001000100010001ULL);
-    }
-    same = !diff;
-   }
-   else
-   {
-    unsigned diff = 0;
-
-    for(unsigned s = 0; s < OS; s++)
-     diff |= src[(j0 + s) >> HR] ^ ref;
-
-    same = !diff;
-   }
-  }
-
-  if(MDFN_UNLIKELY(!same))
-   WideRot.other_cells[other_count++] = i;
-  else if(WideRot.vis[i])
-  {
-   WideRot.layer_cells[layer_count++] = i;
-
-   if(rc && WideRot.runs[rc - 1][1] == j0)
-    WideRot.runs[rc - 1][1] = j0 + OS;
-   else
-   {
-    WideRot.runs[rc][0] = j0;
-    WideRot.runs[rc][1] = j0 + OS;
-    rc++;
-   }
-  }
+  if(rc && WideRot.runs[rc - 1][1] == j0)
+   WideRot.runs[rc - 1][1] = j0 + OS;
   else
-  {
-   for(unsigned s = 0; s < OS; s++)
-    wt[j0 + s] = m1;
-  }
- }
-
- //
- // Most of the sprite data that's different is detail in textures, which hides the layers as well as the original
- // resolution line's does.
- //
- for(unsigned c = 0; c < other_count; c++)
- {
-  const unsigned i = WideRot.other_cells[c];
-  const unsigned x0 = (i * OS) >> HR;
-  const unsigned x1 = (i * OS + OS - 1) >> HR;
-  const uint16 ref = sw_spr[i >> HR];
-  bool need = has_mesh(i * OS);
-
-  for(unsigned x = x0; x <= x1; x++)
-  {
-   if(src[x] == ref)
-    need |= WideRot.vis[i];
-   else if(x == x0 || src[x] != src[x - 1])
-   {
-    WideComp.word[ac] = src[x];
-    WideComp.i[ac] = c;
-    ac++;
-   }
-  }
-  WideRot.other_need[c] = need;
- }
-
- if(ac)
- {
-  DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, ac);
-
-  for(unsigned a = 0; a < ac; a++)
-  {
-   const unsigned c = WideComp.i[a];
-   const unsigned i = WideRot.other_cells[c];
-
-   WideRot.other_need[c] |= WideRotVisible(i, LB.spr[a] & WideWinMask[i][(LB.spr[a] >> PIX_SWBIT_SHIFT) & 1]);
-  }
- }
-
- for(unsigned c = 0; c < other_count; c++)
- {
-  const unsigned j0 = WideRot.other_cells[c] * OS;
-
-  if(WideRot.other_need[c])
   {
    WideRot.runs[rc][0] = j0;
    WideRot.runs[rc][1] = j0 + OS;
    rc++;
   }
-  else
+ };
+ const uint32 all = (1U << OS) - 1;
+ // From bits by word of the row, to bits by output pixel of original pixel i.
+ const auto pix_bits = [](const uint16* const word_bits, const unsigned i) -> uint32
+ {
+  const unsigned x0 = (i * OS) >> HR;
+  const uint32 wb = (word_bits[x0 >> 4] | ((uint32)word_bits[(x0 >> 4) + 1] << 16)) >> (x0 & 0xF);
+
+  if(!HR)
+   return wb & ((1U << OS) - 1);
+
+  uint32 ret = 0;
+
+  for(unsigned s = 0; s < OS; s++)
+   ret |= ((wb >> (((i * OS + s) >> 1) - x0)) & 1) << s;
+
+  return ret;
+ };
+ unsigned cell_count = 0;
+ unsigned k = 0;
+ unsigned dc = 0;
+ uint32 any_diff = 0;
+ //
+ // Of original pixel i's output pixels, those in changed are different from the last row's; lists those of them that are in listed, and
+ // gives the others the 1x line's mixed pixel.  again: same as the pixel to the left.
+ //
+ const auto put = [&](const unsigned i, const uint32 changed, uint32 listed, uint32 again)
+ {
+  const unsigned j0 = i * OS;
+
+  listed &= changed;
+  again &= listed << 1;
+
+  WideFill<OS>(&WideRowPix[j0], changed & ~listed, mixed1x[i]);
+
+  for(; listed; listed &= listed - 1)
   {
-   for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+   const unsigned s = MDFN_tzcount32(listed);
+   const unsigned rep = (again >> s) & 1;
+
+   WideComp.word[k] = src ? src[(j0 + s) >> HR] : 0;
+   WideComp.i[k] = i;
+   WideComp.j[k] = j0 + s;
+   k += rep ^ 1;
+
+   WideComp.dup_j[dc] = j0 + s;
+   WideComp.dup_m[dc] = k - 1;
+   dc += rep;
+  }
+ };
+ const auto left_same = [&](const unsigned i) -> uint32
+ {
+  uint32 ret = ~pix_bits(WideRot.left_diff, i);
+
+  if(HR)	// Two output pixels for each word.
+   ret |= (i * OS & 1) ? 0x55 : 0xAA;
+
+  return ret & ~(uint32)1;
+ };
+
+ if(src)
+ {
+  const unsigned sw = (w * OS) >> HR;	// Always a multiple of 16.
+
+  for(unsigned x = 0; x < sw; x += 16)
+   any_diff |= WideRot.last_diff[x >> 4] = WideDiff16(&src[x], &WideRowWord[x]);
+
+  if(any_diff)
+  {
+   memcpy(WideRowWord, src, sw * sizeof(uint16));
+
+   for(unsigned x = 0; x < sw; x += 16)
    {
-    for(unsigned s = 0; s < OS; s++)
-     WideRot.act[a]->row[j0 + s] = 0;
+    WideRot.ref_diff[x >> 4] = WideDiff16(&WideRowWord[x], &WideRefWord[x]);
+    WideRot.left_diff[x >> 4] = x ? WideDiff16(&WideRowWord[x], &WideRowWord[x - 1]) : (WideDiff16(&WideRowWord[1], &WideRowWord[0]) << 1);
    }
   }
  }
 
- if(mrow)
+ //
+ // Where the sprite data isn't the last row's, find out if the layers can make a difference with it.  Most of what's not the
+ // original resolution line's is detail in textures, which hides the layers as well as that does.
+ //
+ if(any_diff)
  {
+  unsigned ac = 0;
+
   for(unsigned i = 0; i < w; i++)
   {
-   const unsigned j0 = i * OS;
+   if(!pix_bits(WideRot.last_diff, i))
+    continue;
 
-   if(!WideRot.vis[i] && has_mesh(j0))	// May be there already, but drawing it twice does no harm.
+   const uint32 ref_diff = pix_bits(WideRot.ref_diff, i);
+
+   WideRot.same[i] = !ref_diff;
+   WideRot.need[i] = (ref_diff != all) & WideRot.vis[i];
+
+   for(uint32 look = ref_diff & ~left_same(i); look; look &= look - 1)
    {
-    WideRot.runs[rc][0] = j0;
-    WideRot.runs[rc][1] = j0 + OS;
-    rc++;
+    WideComp.word[ac] = src[(i * OS + MDFN_tzcount32(look)) >> HR];
+    WideComp.i[ac] = i;
+    ac++;
+   }
+  }
+
+  if(ac)
+  {
+   (this->*DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low])(WideComp.word, false, ac);
+
+   for(unsigned a = 0; a < ac; a++)
+   {
+    const unsigned i = WideComp.i[a];
+
+    WideRot.need[i] |= WideRotVisible(i, LB.spr[a] & WideWinMask[i][(LB.spr[a] >> PIX_SWBIT_SHIFT) & 1]);
    }
   }
  }
 
- if(rc)
- {
-  const int64 t0 = Time::MonoUS();
+ //
+ // List what to mix where the layers don't matter, and where they do, find out what to draw.
+ //
+ WideRot.run_count = 0;
 
-  WideRot.run_count = rc;
+ for(unsigned i = 0; i < w; i++)
+ {
+  const unsigned j0 = i * OS;
+  const bool need = WideRot.need[i] || has_mesh(j0);
+  const uint32 diff = any_diff ? pix_bits(WideRot.last_diff, i) : 0;
+
+  if(need)
+  {
+   add_run(j0);
+   WideRot.cells[cell_count] = i;
+   WideRot.cell_diff[cell_count] = WideRot.drawn[i] ? diff : all;
+   cell_count++;
+  }
+  else if(diff || !WideRot.keep[i])
+  {
+   for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+    memset(&WideRot.act[a]->row[j0], 0, OS * sizeof(uint64));
+
+   if(WideRot.same[i])
+    put(i, WideRot.keep[i] ? diff : all, 0, 0);
+   else
+    put(i, WideRot.keep[i] ? diff : all, pix_bits(WideRot.ref_diff, i), left_same(i));
+  }
+  WideRot.keep[i] = !need;
+  WideRot.drawn[i] = need;
+ }
+
+ if(cell_count)
+ {
+  const int64 t0 = PerfTime();
+  unsigned nc = 0;
+
+  WideRot.cur ^= 1;
+
+  for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+   WideRotCoords<(OS << HR)>(WideRot.act[a], q, den, w >> HR);
+
+  WideRot.run_count = 0;
+
+  for(unsigned c = 0; c < cell_count; c++)
+  {
+   const unsigned i = WideRot.cells[c];
+   const uint32 diff = WideRot.cell_diff[c];
+   const unsigned j0 = i * OS;
+   uint32 moved = 0;
+
+   for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+   {
+    const WideRotLayer* const wl = WideRot.act[a];
+
+    for(unsigned s = 0; s < OS; s++)
+     moved |= (wl->ix[0][j0 + s] ^ wl->ix[1][j0 + s]) | (wl->iy[0][j0 + s] ^ wl->iy[1][j0 + s]);
+   }
+
+   const bool draw = moved || diff == all;
+
+   if(!draw && !diff)
+    continue;
+
+   if(draw)
+   {
+    for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+     memcpy(&WideRot.act[a]->before[j0], &WideRot.act[a]->row[j0], OS * sizeof(uint64));
+
+    add_run(j0);
+   }
+
+   WideRot.cells[nc] = i;
+   WideRot.cell_diff[nc] = diff;
+   WideRot.cell_drawn[nc] = draw;
+   nc++;
+  }
+  cell_count = nc;
+
+  for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+   (this->*WideRot.act[a]->draw)(WideRot.act[a]);
+
+  WideT[7] += PerfTime() - t0;
+ }
+
+ for(unsigned c = 0; c < cell_count; c++)
+ {
+  const unsigned i = WideRot.cells[c];
+  const unsigned j0 = i * OS;
+  uint32 changed = WideRot.cell_diff[c];
+  uint32 again = ~(uint32)1;
+  uint32 listed = 0;
 
   for(unsigned a = 0; a <= (unsigned)DUAL; a++)
   {
-   WideRotLayer* const wl = WideRot.act[a];
+   const WideRotLayer* const wl = WideRot.act[a];
+   const uint64* const row = &wl->row[j0];
+   const uint64 win = wl->win[i][WideRot.sw[i]];
 
-   WideRotCoords(wl, q, den, OS << HR, w >> HR);
-   wl->draw(wl);
+   // The row's entries are normalized, and the windows take away either all of the lower half, or nothing of the priority.
+   listed |= ~WideEqual<OS>(row, (uint32)win ? win : 0, wl->ref[i]);
+   again &= WideEqual<OS>(row + 1, row) << 1;
+
+   if(WideRot.cell_drawn[c])
+    changed |= ~WideEqual<OS>(row, &wl->before[j0]);
   }
 
-  WideT[7] += Time::MonoUS() - t0;
- }
- //
- //
- //
- unsigned k = 0;
- unsigned dc = 0;
+  if(!WideRot.vis[i])
+   listed = 0;
 
- for(unsigned c = 0; c < layer_count; c++)
- {
-  const unsigned i = WideRot.layer_cells[c];
-  const unsigned j0 = i * OS;
-  const uint64* const row_a = &wa->row[j0];
-  const uint64* const row_b = &wb->row[j0];
-  const uint32 m1 = mixed1x[i];
-  const uint16 v = src ? sw_spr[i >> HR] : 0;
-  const uint64 win_a = wa->win[i][WideRot.sw[i]];
-  const uint64 win_b = wb->win[i][WideRot.sw[i]];
-  const uint64 ref_a = wa->ref[i];
-  const uint64 ref_b = wb->ref[i];
-
-  for(unsigned s = 0; s < OS; s++)
+  if(!WideRot.same[i])
   {
-   bool again = s && (row_a[s] == row_a[s - 1]);
-   bool listed = (WideRotNormalize(row_a[s] & win_a) != ref_a);
-
-   if(DUAL)
-   {
-    again &= s && (row_b[s] == row_b[s - 1]);
-    listed |= (WideRotNormalize(row_b[s] & win_b) != ref_b);
-   }
-
-   wt[j0 + s] = m1;
-
-   WideComp.word[k] = v;
-   WideComp.i[k] = i;
-   WideComp.j[k] = j0 + s;
-   k += listed & !again;
-
-   WideComp.dup_j[dc] = j0 + s;
-   WideComp.dup_m[dc] = k - 1;
-   dc += listed & again;
+   listed |= pix_bits(WideRot.ref_diff, i);
+   again &= left_same(i);
   }
- }
 
- for(unsigned c = 0; c < other_count; c++)
- {
-  const unsigned i = WideRot.other_cells[c];
-  const unsigned j0 = i * OS;
-  const uint64* const row_a = &wa->row[j0];
-  const uint64* const row_b = &wb->row[j0];
-  const uint32 m1 = mixed1x[i];
-  const uint16 ref = sw_spr[i >> HR];
-  const uint64 win_a = wa->win[i][WideRot.sw[i]];
-  const uint64 win_b = wb->win[i][WideRot.sw[i]];
-  const uint64 ref_a = wa->ref[i];
-  const uint64 ref_b = wb->ref[i];
-  const bool vis = WideRot.vis[i];
-
-  for(unsigned s = 0; s < OS; s++)
-  {
-   const uint16 v = src[(j0 + s) >> HR];
-   bool again = s && (row_a[s] == row_a[s - 1]) & (v == src[(j0 + s - 1) >> HR]);
-   bool listed = (v != ref) | (vis & (WideRotNormalize(row_a[s] & win_a) != ref_a));
-
-   if(DUAL)
-   {
-    again &= s && (row_b[s] == row_b[s - 1]);
-    listed |= vis & (WideRotNormalize(row_b[s] & win_b) != ref_b);
-   }
-
-   wt[j0 + s] = m1;
-
-   WideComp.word[k] = v;
-   WideComp.i[k] = i;
-   WideComp.j[k] = j0 + s;
-   k += listed & !again;
-
-   WideComp.dup_j[dc] = j0 + s;
-   WideComp.dup_m[dc] = k - 1;
-   dc += listed & again;
-  }
+  put(i, changed & all, listed, again);
  }
 
  WideComp.dup_count = dc;
@@ -3458,20 +3583,11 @@ static unsigned WideRotGather(const uint16* const src, const uint16* const mrow,
  return k;
 }
 
-static unsigned (*const WideRotGatherTab[OutScaleMax - 1][2][2])(const uint16*, const uint16*, const uint16*, const uint32*, uint32*, const unsigned, const unsigned, const unsigned) =
-{
- { { WideRotGather<2, false, false>, WideRotGather<2, false, true> }, { WideRotGather<2, true, false>, WideRotGather<2, true, true> } },
- { { WideRotGather<3, false, false>, WideRotGather<3, false, true> }, { WideRotGather<3, true, false>, WideRotGather<3, true, true> } },
- { { WideRotGather<4, false, false>, WideRotGather<4, false, true> }, { WideRotGather<4, true, false>, WideRotGather<4, true, true> } },
- { { WideRotGather<5, false, false>, WideRotGather<5, false, true> }, { WideRotGather<5, true, false>, WideRotGather<5, true, true> } },
- { { WideRotGather<6, false, false>, WideRotGather<6, false, true> }, { WideRotGather<6, true, false>, WideRotGather<6, true, true> } },
- { { WideRotGather<7, false, false>, WideRotGather<7, false, true> }, { WideRotGather<7, true, false>, WideRotGather<7, true, true> } },
- { { WideRotGather<8, false, false>, WideRotGather<8, false, true> }, { WideRotGather<8, true, false>, WideRotGather<8, true, true> } },
-};
+static unsigned (LineRenderer::*const WideRotGatherTab[OutScaleMax - 1][2][2])(const uint16*, const uint16*, const uint16*, const uint32*, const unsigned, const unsigned, const unsigned);
 
 // Puts the rotation layers' entries for the first count pixels in WideComp into the line buffers, with the windows applied.
 // Call with the sprite entries in place.
-static void WideRotPutPix(const unsigned count)
+void WideRotPutPix(const unsigned count)
 {
  for(unsigned a = 0; a < WideRot.act_count; a++)
  {
@@ -3486,7 +3602,7 @@ static void WideRotPutPix(const unsigned count)
  }
 }
 
-static INLINE bool WideRotSamePix(const unsigned j0, const unsigned j1)
+INLINE bool WideRotSamePix(const unsigned j0, const unsigned j1)
 {
  bool same = true;
 
@@ -3511,7 +3627,7 @@ enum
 };
 
 template<bool TA_rbgdualen, unsigned TA_Special, bool TA_CCRTMD, bool TA_CCMD>
-static void T_MixIt(uint32* target, const unsigned vdp2_line, const unsigned w, const uint32 back_rgb24, const uint64* blursrc)
+void T_MixIt(uint32* target, const unsigned vdp2_line, const unsigned w, const uint32 back_rgb24, const uint64* blursrc)
 {
  //printf("MixIt: %d, %d, %d, %d\n", TA_rbgdualen, TA_Special, TA_CCRTMD, TA_CCMD);
  const uint32* lclut = &ColorCache[CurLCColor &~ 0x7F];
@@ -3743,13 +3859,9 @@ static void T_MixIt(uint32* target, const unsigned vdp2_line, const unsigned w, 
 }
 
 //template<bool TA_rbgdualen, unsigned TA_Special, bool TA_CCRTMD, bool TA_CCMD>
-static void (*MixIt[2][7][2][2])(uint32* target, const unsigned vdp2_line, const unsigned w, const uint32 back_rgb24, const uint64* blursrc) =
-{
- {  {  { T_MixIt<0, 0, 0, 0>, T_MixIt<0, 0, 0, 1>,  },  { T_MixIt<0, 0, 1, 0>, T_MixIt<0, 0, 1, 1>,  },  },  {  { T_MixIt<0, 1, 0, 0>, T_MixIt<0, 1, 0, 1>,  },  { T_MixIt<0, 1, 1, 0>, T_MixIt<0, 1, 1, 1>,  },  },  {  { T_MixIt<0, 2, 0, 0>, T_MixIt<0, 2, 0, 1>,  },  { T_MixIt<0, 2, 1, 0>, T_MixIt<0, 2, 1, 1>,  },  },  {  { T_MixIt<0, 3, 0, 0>, T_MixIt<0, 3, 0, 1>,  },  { T_MixIt<0, 3, 1, 0>, T_MixIt<0, 3, 1, 1>,  },  },  {  { T_MixIt<0, 4, 0, 0>, T_MixIt<0, 4, 0, 1>,  },  { T_MixIt<0, 4, 1, 0>, T_MixIt<0, 4, 1, 1>,  },  },  {  { T_MixIt<0, 5, 0, 0>, T_MixIt<0, 5, 0, 1>,  },  { T_MixIt<0, 5, 1, 0>, T_MixIt<0, 5, 1, 1>,  },  },  {  { T_MixIt<0, 6, 0, 0>, T_MixIt<0, 6, 0, 1>,  },  { T_MixIt<0, 6, 1, 0>, T_MixIt<0, 6, 1, 1>,  },  },  },
- {  {  { T_MixIt<1, 0, 0, 0>, T_MixIt<1, 0, 0, 1>,  },  { T_MixIt<1, 0, 1, 0>, T_MixIt<1, 0, 1, 1>,  },  },  {  { T_MixIt<1, 1, 0, 0>, T_MixIt<1, 1, 0, 1>,  },  { T_MixIt<1, 1, 1, 0>, T_MixIt<1, 1, 1, 1>,  },  },  {  { T_MixIt<1, 2, 0, 0>, T_MixIt<1, 2, 0, 1>,  },  { T_MixIt<1, 2, 1, 0>, T_MixIt<1, 2, 1, 1>,  },  },  {  { T_MixIt<1, 3, 0, 0>, T_MixIt<1, 3, 0, 1>,  },  { T_MixIt<1, 3, 1, 0>, T_MixIt<1, 3, 1, 1>,  },  },  {  { T_MixIt<1, 4, 0, 0>, T_MixIt<1, 4, 0, 1>,  },  { T_MixIt<1, 4, 1, 0>, T_MixIt<1, 4, 1, 1>,  },  },  {  { T_MixIt<1, 5, 0, 0>, T_MixIt<1, 5, 0, 1>,  },  { T_MixIt<1, 5, 1, 0>, T_MixIt<1, 5, 1, 1>,  },  },  {  { T_MixIt<1, 6, 0, 0>, T_MixIt<1, 6, 0, 1>,  },  { T_MixIt<1, 6, 1, 0>, T_MixIt<1, 6, 1, 1>,  },  },  },
-};
+static void (LineRenderer::*const MixIt[2][7][2][2])(uint32* target, const unsigned vdp2_line, const unsigned w, const uint32 back_rgb24, const uint64* blursrc);
 
-static int32 ApplyHBlend(uint32* const target, int32 w)
+int32 ApplyHBlend(uint32* const target, int32 w)
 {
  #define BHALF(m, n) ((((uint64)(m) + (n)) - (((m) ^ (n)) & 0x01010101)) >> 1)
 
@@ -3805,7 +3917,7 @@ static int32 ApplyHBlend(uint32* const target, int32 w)
  #undef BHALF
 }
 
-static void ReorderRGB(uint32* target, const unsigned w, const unsigned Rshift, const unsigned Gshift, const unsigned Bshift)
+void ReorderRGB(uint32* target, const unsigned w, const unsigned Rshift, const unsigned Gshift, const unsigned Bshift)
 {
  assert(!(w & 1));
  uint32* const bound = target + w;
@@ -3827,41 +3939,11 @@ static void ReorderRGB(uint32* target, const unsigned w, const unsigned Rshift, 
  }
 }
 
-static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, const bool field)
+//
+// The parts of DrawLine() that later lines depend on.
+//
+INLINE void LineBegin(const uint16 vdp2_line, const bool field)
 {
- uint32* target;
- const int32 tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
- const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
- const unsigned w = ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1);
- const int32 tvxo = std::max<int32>(0, (int32)(tvdw - w) >> 1);
- uint32 back_rgb24;
- uint32 border_ncf;
-
- const unsigned os = OutScale;
- int32 lw_tmp;
- int32& out_lw = MDFN_UNLIKELY(os > 1) ? lw_tmp : espec->LineWidths[out_line];
- int32 tadj_used = 0;
- bool wide_done = false;
-
- target = MDFN_UNLIKELY(os > 1) ? ScaleTmp : (espec->surface->pixels + out_line * espec->surface->pitchinpix);
- out_lw = tvdw;
-
- if(!ShowHOverscan)
- {
-  const int32 ntdw = tvdw * 1024 / 1056;
-  const int32 tadj = std::max<int32>(0, (int32)(espec->DisplayRect.x / os) - ((tvdw - ntdw) >> 1));
-
-  tadj_used = tadj;
-
-  //if(out_line == 100)
-  // printf("tvdw=%d, ntdw=%d, tadj=%d --- tvdw+tadj=%d\n", tvdw, ntdw, tadj, tvdw + tadj);
-
-  assert((tvdw + tadj) <= 704);
-
-  target += tadj;
-  out_lw = ntdw;
- }
-
  //
  // FIXME: Timing
  //
@@ -3911,6 +3993,212 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
   if(LCTA & 0x80000000)
    CurLCTabAddr += 1 << (InterlaceMode == IM_DOUBLE);
  }
+}
+
+INLINE void LineScrollWindow(const uint16 vdp2_line, const bool field)
+{
+ //
+ // Line scroll
+ //
+ const unsigned ls_comp_line = vdp2_line << (InterlaceMode == IM_DOUBLE);
+
+ for(unsigned n = 0; n < 2; n++)
+ {
+  const uint8 sc = (SCRCTL >> (n << 3));
+  const uint8 lss = ((sc >> 4) & 0x3);
+
+  if((ls_comp_line & ((1 << lss) - 1)) == 0)
+  {
+   if(sc & 0x2)	// X
+   {
+    CurXScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
+    CurLSA[n]++;
+    CurXScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+    CurLSA[n]++;
+
+    CurXScrollIF[n] += (XScrollI[n] << 8) + XScrollF[n];
+   }
+
+   if(sc & 0x4) // Y
+   {
+    YCoordAccum[n] = 0;	// Don't (InterlaceMode == IM_DOUBLE && field)
+    //
+    CurYScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
+    CurLSA[n]++;
+    CurYScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+    CurLSA[n]++;
+
+    CurYScrollIF[n] += (YScrollI[n] << 8) + YScrollF[n];
+    //printf("%d %d %08x: %08x \n", vdp2_line, n, CurLSA[n], CurYScrollIF[n]);
+   }
+
+   if(sc & 0x8) // X zoom
+   {
+    CurXCoordInc[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7) << 8;
+    CurLSA[n]++;
+    CurXCoordInc[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
+    CurLSA[n]++;
+   }
+
+   if(InterlaceMode == IM_DOUBLE && !lss)
+    CurLSA[n] += ((bool)(sc & 0x2) + (bool)(sc & 0x4) + (bool)(sc & 0x8)) << 1;
+  }
+
+  if(!(sc & 0x2))
+   CurXScrollIF[n] = (XScrollI[n] << 8) + XScrollF[n];
+
+  if(!(sc & 0x4))
+   CurYScrollIF[n] = (YScrollI[n] << 8) + YScrollF[n];
+
+  if(!(sc & 0x8))
+   CurXCoordInc[n] = XCoordInc[n];
+ }
+
+ //
+ // Line Window
+ //
+ {
+  for(unsigned d = 0; d < 2; d++)
+  {
+   if(Window[d].LineWinEn)
+   {
+    const uint16* vrt = &VRAM[Window[d].CurLineWinAddr & 0x3FFFE];
+
+    Window[d].XStart = vrt[0] & 0x3FF;
+    Window[d].XEnd = vrt[1] & 0x3FF;
+
+    //printf("LWin %d, %d(%08x): %04x %04x\n", vdp2_line, d, Window[d].CurLineWinAddr & 0x3FFFE, vrt[0], vrt[1]);
+   }
+   //
+   //
+   //
+   int32 xs = Window[d].XStart, xe = Window[d].XEnd;
+
+   // FIXME: Kludge, until we can figure out what's going on.
+   if(xs >= 0x380)
+    xs = 0;
+
+   // FIXME: Kludge, until we can figure out what's going on.
+   if(xe >= 0x380)
+   {
+    xs = 2;
+    xe = 0;
+   }
+
+   if(!(HRes & 0x2))
+   {
+    xs >>= 1;
+    xe >>= 1;
+   }
+   Window[d].CurXStart = xs;
+   Window[d].CurXEnd = xe;
+
+   Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
+  }
+ }
+}
+
+INLINE void LineMosaicVCScroll(const bool field, const unsigned w)
+{
+ for(unsigned n = 0; n < 4; n++)
+ {
+  if(!MosaicVCount || !(MZCTL & (1U << n)))
+  {
+   if(n < 2)
+   {
+    MosEff_YCoordAccum[n] = YCoordAccum[n];	// Don't + (InterlaceMode == IM_DOUBLE && field)
+   }
+   else
+   {
+    MosEff_NBG23_YCounter[n & 1] = NBG23_YCounter[n & 1] + (InterlaceMode == IM_DOUBLE && field);
+   }
+  }
+ }
+
+ if(SCRCTL & 0x0101)
+  FetchVCScroll(w);	// Call after handling line scroll, and before DrawNBG() stuff
+}
+
+INLINE void LineEnd(void)
+{
+ //
+ //
+ //
+ // FIXME: Timing
+ //
+ for(unsigned n = 0; n < 2; n++)
+ {
+  YCoordAccum[n] += YCoordInc[n] << (InterlaceMode == IM_DOUBLE);
+  NBG23_YCounter[n & 1] += 1 << (InterlaceMode == IM_DOUBLE);
+ }
+
+ if(MosaicVCount >= ((MZCTL >> 12) & 0xF))
+  MosaicVCount = 0;
+ else
+  MosaicVCount++;
+}
+
+//
+// For a line that another thread draws.  Must not look at anything that belongs to the frame(espec, LIB): when a thread that
+// has fallen behind gets here, that may be the next one already.
+//
+NO_INLINE void SkipLine(const uint16 vdp2_line, const bool field)
+{
+ LineBegin(vdp2_line, field);
+
+ if(vdp2_line != 0xFFFF)
+ {
+  LineScrollWindow(vdp2_line, field);
+  LineMosaicVCScroll(field, ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1));
+  LineEnd();
+ }
+}
+
+//
+// In the high resolution modes, vertical cell scroll of NBG1 isn't fetched by FetchVCScroll(), and what's in the line buffer is
+// used, left there by the line before.
+//
+INLINE bool LineNeedsLast(const uint16 vdp2_line)
+{
+ return vdp2_line != 0xFFFF && (HRes & 0x6) && (SCRCTL & 0x0100) && (BGON & 0x02);
+}
+
+NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, const bool field)
+{
+ uint32* target;
+ const int32 tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
+ const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
+ const unsigned w = ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1);
+ const int32 tvxo = std::max<int32>(0, (int32)(tvdw - w) >> 1);
+ uint32 back_rgb24;
+ uint32 border_ncf;
+
+ const unsigned os = OutScale;
+ int32 lw_tmp;
+ int32& out_lw = MDFN_UNLIKELY(os > 1) ? lw_tmp : espec->LineWidths[out_line];
+ int32 tadj_used = 0;
+ bool wide_done = false;
+
+ target = MDFN_UNLIKELY(os > 1) ? ScaleTmp : (espec->surface->pixels + out_line * espec->surface->pitchinpix);
+ out_lw = tvdw;
+
+ if(!ShowHOverscan)
+ {
+  const int32 ntdw = tvdw * 1024 / 1056;
+  const int32 tadj = std::max<int32>(0, (int32)(espec->DisplayRect.x / os) - ((tvdw - ntdw) >> 1));
+
+  tadj_used = tadj;
+
+  //if(out_line == 100)
+  // printf("tvdw=%d, ntdw=%d, tadj=%d --- tvdw+tadj=%d\n", tvdw, ntdw, tadj, tvdw + tadj);
+
+  assert((tvdw + tadj) <= 704);
+
+  target += tadj;
+  out_lw = ntdw;
+ }
+
+ LineBegin(vdp2_line, field);
 
  back_rgb24 = rgb15_to_rgb24(CurBackColor);
 
@@ -3926,110 +4214,11 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
  }
  else
  {
-  //
-  // Line scroll
-  //
-  const unsigned ls_comp_line = vdp2_line << (InterlaceMode == IM_DOUBLE);
+  LineScrollWindow(vdp2_line, field);
 
-  for(unsigned n = 0; n < 2; n++)
-  {
-   const uint8 sc = (SCRCTL >> (n << 3));
-   const uint8 lss = ((sc >> 4) & 0x3);
-
-   if((ls_comp_line & ((1 << lss) - 1)) == 0)
-   {
-    if(sc & 0x2)	// X
-    {
-     CurXScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
-     CurLSA[n]++;
-     CurXScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-     CurLSA[n]++;
-
-     CurXScrollIF[n] += (XScrollI[n] << 8) + XScrollF[n];
-    }
-
-    if(sc & 0x4) // Y
-    {
-     YCoordAccum[n] = 0;	// Don't (InterlaceMode == IM_DOUBLE && field)
-     //
-     CurYScrollIF[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7FF) << 8;
-     CurLSA[n]++;
-     CurYScrollIF[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-     CurLSA[n]++;
-
-     CurYScrollIF[n] += (YScrollI[n] << 8) + YScrollF[n];
-     //printf("%d %d %08x: %08x \n", vdp2_line, n, CurLSA[n], CurYScrollIF[n]);
-    }
- 
-    if(sc & 0x8) // X zoom
-    {
-     CurXCoordInc[n] = (VRAM[CurLSA[n] & 0x3FFFF] & 0x7) << 8;
-     CurLSA[n]++;
-     CurXCoordInc[n] |= VRAM[CurLSA[n] & 0x3FFFF] >> 8;
-     CurLSA[n]++;
-    }
-
-    if(InterlaceMode == IM_DOUBLE && !lss)
-     CurLSA[n] += ((bool)(sc & 0x2) + (bool)(sc & 0x4) + (bool)(sc & 0x8)) << 1;
-   }
-
-   if(!(sc & 0x2))
-    CurXScrollIF[n] = (XScrollI[n] << 8) + XScrollF[n];
-
-   if(!(sc & 0x4))
-    CurYScrollIF[n] = (YScrollI[n] << 8) + YScrollF[n];
-
-   if(!(sc & 0x8))
-    CurXCoordInc[n] = XCoordInc[n];
-  }
-
-  //
-  // Line Window
-  //
   {
    for(unsigned d = 0; d < 2; d++)
-   {
-    if(Window[d].LineWinEn)
-    {
-     const uint16* vrt = &VRAM[Window[d].CurLineWinAddr & 0x3FFFE];
-
-     Window[d].XStart = vrt[0] & 0x3FF;
-     Window[d].XEnd = vrt[1] & 0x3FF;
-
-     //printf("LWin %d, %d(%08x): %04x %04x\n", vdp2_line, d, Window[d].CurLineWinAddr & 0x3FFFE, vrt[0], vrt[1]);
-    }
-    //
-    //
-    //
-    int32 xs = Window[d].XStart, xe = Window[d].XEnd;
-
-    // FIXME: Kludge, until we can figure out what's going on.
-    if(xs >= 0x380)
-     xs = 0;
-
-    // FIXME: Kludge, until we can figure out what's going on.
-    if(xe >= 0x380)
-    {
-     xs = 2;
-     xe = 0;
-    }
-
-    if(!(HRes & 0x2))
-    {
-     xs >>= 1;
-     xe >>= 1;
-    }
-    Window[d].CurXStart = xs;
-    Window[d].CurXEnd = xe;
-
-    Window[d].CurLineWinAddr += 2 << (InterlaceMode == IM_DOUBLE);
-
     Window[d].YMet = LIB[vdp2_line].win_ymet[d];
-    //
-    //
-    //
-   }
-
    //
    //
    //
@@ -4062,7 +4251,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
   if(MDFN_LIKELY(UserLayerEnableMask & (1U << 6)))
   {
    MakeSpriteCCLUT();
-   DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](LIB[vdp2_line].vdp1_line, LIB[vdp2_line].vdp1_hires8, w);
+   (this->*DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low])(LIB[vdp2_line].vdp1_line, LIB[vdp2_line].vdp1_hires8, w);
   }
   else
    MDFN_FastArraySet(LB.spr, 0, w);
@@ -4114,7 +4303,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
     if(MDFN_UNLIKELY(RotHires) && (prio | priomode) && !(MZCTL & 0x10) && !(HRes & 0x4))
      WideRotSetup(vdp2_line, rbg_w, 0, DrawWideRBG[bmen][colornum][igntp][priomode % 3][ccmode], pix_base_or, prio | (priomode ? 1 : 0));
 
-    DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, LB.rbg0, rbg_w, pix_base_or);
+    (this->*DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode])(0, LB.rbg0, rbg_w, pix_base_or);
     RBGPP(4, LB.rbg0, rbg_w);
    }
    else
@@ -4151,7 +4340,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
      WideRotSetup(vdp2_line, rbg_w, 1, DrawWideRBG[false][colornum][igntp][priomode % 3][ccmode], pix_base_or, prio | (priomode ? 1 : 0));
 
     MDFN_FastArraySet(LB.rotabsel, 1, rbg_w);
-    DrawRBG[false][colornum][igntp][priomode % 3][ccmode](1, LB.nbg[0] + 8, rbg_w, pix_base_or);
+    (this->*DrawRBG[false][colornum][igntp][priomode % 3][ccmode])(1, LB.nbg[0] + 8, rbg_w, pix_base_or);
     RBGPP(0, LB.nbg[0] + 8, rbg_w);
    }
    else if(BGON & 0x20)
@@ -4165,23 +4354,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
   //
   //
   //
-  for(unsigned n = 0; n < 4; n++)
-  {
-   if(!MosaicVCount || !(MZCTL & (1U << n)))
-   {
-    if(n < 2)
-    {
-     MosEff_YCoordAccum[n] = YCoordAccum[n];	// Don't + (InterlaceMode == IM_DOUBLE && field)
-    }
-    else
-    {
-     MosEff_NBG23_YCounter[n & 1] = NBG23_YCounter[n & 1] + (InterlaceMode == IM_DOUBLE && field);
-    }
-   }
-  }
-
-  if(SCRCTL & 0x0101)
-   FetchVCScroll(w);	// Call after handling line scroll, and before DrawNBG() stuff
+  LineMosaicVCScroll(field, w);
 
   if((BGON & 0x30) != 0x30)
   {
@@ -4239,9 +4412,9 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
       pix_base_or |= (prio << PIX_PRIO_SHIFT);
 
      if(n < 2)
-      DrawNBG[bmen][colornum][igntp][priomode % 3][ccmode](n, LB.nbg[n] + 8, w, pix_base_or);
+      (this->*DrawNBG[bmen][colornum][igntp][priomode % 3][ccmode])(n, LB.nbg[n] + 8, w, pix_base_or);
      else
-      DrawNBG23[colornum][igntp][priomode % 3][ccmode](n, LB.nbg[n] + 8, w, pix_base_or);
+      (this->*DrawNBG23[colornum][igntp][priomode % 3][ccmode])(n, LB.nbg[n] + 8, w, pix_base_or);
 
      ApplyHMosaic(n, LB.nbg[n] + 8, w);
      ApplyWin(n, LB.nbg[n] + 8);
@@ -4271,7 +4444,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
    unsigned special = MIXIT_SPECIAL_NONE;
    const bool CCRTMD = (bool)(CCCTL & 0x0200);
    const bool CCMD = (bool)(CCCTL & 0x0100);
-   static const uint64* blurremap[8] = { LB.spr, LB.rbg0, LB.nbg[0] + 8, /*Dummy:*/LB.spr,
+   const uint64* const blurremap[8] = { LB.spr, LB.rbg0, LB.nbg[0] + 8, /*Dummy:*/LB.spr,
 					 LB.nbg[1] + 8, LB.nbg[2] + 8, LB.nbg[3] + 8, /*Dummy:*/LB.spr
 				       };
    const uint64* blursrc = blurremap[(CCCTL >> 12) & 0x7];
@@ -4296,7 +4469,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
      special = MIXIT_SPECIAL_HIRES_CRAM12;
    }
 
-   MixIt[rbgdualen][special][CCRTMD][CCMD](target + tvxo, vdp2_line, w, back_rgb24, blursrc);
+   (this->*MixIt[rbgdualen][special][CCRTMD][CCMD])(target + tvxo, vdp2_line, w, back_rgb24, blursrc);
    ReorderRGB(target + tvxo, w, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
    //
    // Enlarged sprite layer from the VDP1 hardware renderer: mix the line again, once for each output row, with the
@@ -4313,9 +4486,9 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
     unsigned ws = 0;
     size_t wpitch = 0;
     size_t mask_offs = 0;
-    int64 wt0 = Time::MonoUS();
+    int64 wt0 = PerfTime();
     const uint16* wrows = wide_spr ? VDP1::HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs) : nullptr;
-    int64 wt1 = Time::MonoUS();
+    int64 wt1 = PerfTime();
 
     if(!wrows || ws != os)
     {
@@ -4351,6 +4524,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
 
      if(wide_rot)
       WideRotPrepareMix(w, rbgdualen);
+     (this->*WideRowInitTab[os - 2])(sw_spr, mixed1x, w, hr);
 
      for(unsigned i = 0; i < w; i++)
       WideCache.word[i] = 0x10000;
@@ -4361,7 +4535,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
        WideMB.key[i] = 0;
      }
 
-     wt0 = Time::MonoUS();
+     wt0 = PerfTime();
      WideT[2] += wt0 - wt1;
 
      for(unsigned r = 0; r < os; r++)
@@ -4376,7 +4550,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
        continue;
       }
 
-      wt0 = Time::MonoUS();
+      wt0 = PerfTime();
       WideComp.dup_count = 0;
       unsigned k;
 
@@ -4386,12 +4560,12 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
        const unsigned den = os << espec->InterlaceOn;
        const unsigned q = r + (espec->InterlaceOn ? (espec->InterlaceField * os) : 0);
 
-       k = WideRotGatherTab[os - 2][hr][WideRot.act_count > 1](src, (mask_offs ? (src + mask_offs) : nullptr), sw_spr, mixed1x, wt, w, q, den);
+       k = (this->*WideRotGatherTab[os - 2][hr][WideRot.act_count > 1])(src, (mask_offs ? (src + mask_offs) : nullptr), sw_spr, mixed1x, w, q, den);
       }
       else
-       k = WideGatherTab[os - 2][hr](src, sw_spr, mixed1x, wt, w);
+       k = (this->*WideGatherTab[os - 2][hr])(src, sw_spr, mixed1x, w);
 
-      const int64 wtg = Time::MonoUS();
+      const int64 wtg = PerfTime();
 
       WideT[5] += wtg - wt0;
 
@@ -4406,8 +4580,8 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
        }
 
        if(src)
-        DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, k);
-       WideT[6] += Time::MonoUS() - wtg;
+        (this->*DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low])(WideComp.word, false, k);
+       WideT[6] += PerfTime() - wtg;
 
        for(unsigned m = 0; m < k; m++)
        {
@@ -4427,27 +4601,29 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
        if(wide_rot)
         WideRotPutPix(k);
 
-       wt1 = Time::MonoUS();
-       MixIt[rbgdualen][special][CCRTMD][CCMD](WideComp.out, vdp2_line, k, back_rgb24, blursrc);
+       wt1 = PerfTime();
+       (this->*MixIt[rbgdualen][special][CCRTMD][CCMD])(WideComp.out, vdp2_line, k, back_rgb24, blursrc);
        ReorderRGB(WideComp.out, k, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
 
        for(unsigned m = 0; m < k; m++)
        {
         const unsigned i = WideComp.i[m];
 
-        wt[WideComp.j[m]] = WideComp.out[m];
+        WideRowPix[WideComp.j[m]] = WideComp.out[m];
         WideCache.word[i] = WideComp.word[m];
         WideCache.out[i] = WideComp.out[m];
        }
 
        for(unsigned d = 0; d < WideComp.dup_count; d++)
-        wt[WideComp.dup_j[d]] = WideComp.out[WideComp.dup_m[d]];
+        WideRowPix[WideComp.dup_j[d]] = WideComp.out[WideComp.dup_m[d]];
 
        WideT[3] += wt1 - wt0;
-       WideT[4] += Time::MonoUS() - wt1;
+       WideT[4] += PerfTime() - wt1;
       }
       else
-       WideT[3] += Time::MonoUS() - wt0;
+       WideT[3] += PerfTime() - wt0;
+
+      memcpy(wt, WideRowPix, ww * sizeof(uint32));
       //
       // "ss.vdp1.mesh_blend": meshes the VDP1 hardware renderer couldn't mix itself(palette colors, or nothing under
       // them but the VDP2's layers) are marked in a bitmap after the row, holes included.  The sprite word one
@@ -4465,7 +4641,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
        const auto marked = [mrow](unsigned x) { return (bool)((mrow[x >> 4] >> (x & 0xF)) & 1); };
        const auto mix_pairs = [&]()
        {
-        DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, n * 2);
+        (this->*DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low])(WideComp.word, false, n * 2);
 
         for(unsigned m = 0; m < n * 2; m++)
         {
@@ -4481,7 +4657,7 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
         if(wide_rot)
          WideRotPutPix(n * 2);
 
-        MixIt[rbgdualen][special][CCRTMD][CCMD](WideComp.out, vdp2_line, n * 2, back_rgb24, blursrc);
+        (this->*MixIt[rbgdualen][special][CCRTMD][CCMD])(WideComp.out, vdp2_line, n * 2, back_rgb24, blursrc);
         ReorderRGB(WideComp.out, n * 2, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
 
         for(unsigned m = 0; m < n; m++)
@@ -4566,27 +4742,15 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
       WidePix[0] += ww;
       WidePix[1] += k;
      }
+     // For lines that use what's left from the line before; see LineNeedsLast().
+     memcpy(LB.nbg[2] + 8, WideBak.nbg[2], w * sizeof(uint64));
      wide_done = true;
      WideLines[1]++;
     }
    }
   }
 
-  //
-  //
-  //
-  // FIXME: Timing
-  //
-  for(unsigned n = 0; n < 2; n++)
-  {
-   YCoordAccum[n] += YCoordInc[n] << (InterlaceMode == IM_DOUBLE);
-   NBG23_YCounter[n & 1] += 1 << (InterlaceMode == IM_DOUBLE);
-  }
-
-  if(MosaicVCount >= ((MZCTL >> 12) & 0xF))
-   MosaicVCount = 0;
-  else
-   MosaicVCount++;
+  LineEnd();
  }
 
  //
@@ -4631,11 +4795,214 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
   assert((espec->DisplayRect.x + espec->LineWidths[out_line]) <= 704);
  }
 }
+// Everything but the statistics at the start.
+void CopyState(const LineRenderer& from)
+{
+ const size_t offs = offsetof(LineRenderer, VRAM);
+
+ memcpy((uint8*)this + offs, (const uint8*)&from + offs, sizeof(LineRenderer) - offs);
+}
+
+void StateAction(StateMem* sm, const unsigned load, const bool data_only, uint16 (&rr)[0x100], uint16 (&cr)[2048], uint16 (&vr)[262144])
+{
+ SFORMAT StateRegs[] =
+ {
+  SFVAR(Clock28M),	// DUBIOUS
+
+  SFVAR(MosaicVCount),
+
+  SFVAR(VCLast),
+
+  SFVAR(YCoordAccum),
+  SFVAR(MosEff_YCoordAccum),
+
+  SFVAR(CurXScrollIF),
+  SFVAR(CurYScrollIF),
+  SFVAR(CurXCoordInc),
+  SFVAR(CurLSA),
+
+  SFVAR(NBG23_YCounter),
+  SFVAR(MosEff_NBG23_YCounter),
+
+  SFVAR(CurBackTabAddr),
+  SFVAR(CurBackColor),
+
+  SFVAR(CurLCTabAddr),
+  SFVAR(CurLCColor),
+
+  // XStart and XEnd can be modified by line window processing.
+  SFVAR(Window->XStart, 2, sizeof(*Window), Window),
+  SFVAR(Window->XEnd, 2, sizeof(*Window), Window),
+  SFVAR(Window->CurXStart, 2, sizeof(*Window), Window),
+  SFVAR(Window->CurXEnd, 2, sizeof(*Window), Window),
+  SFVAR(Window->CurLineWinAddr, 2, sizeof(*Window), Window),
+
+  SFEND
+ };
+
+ // Calls to RegsWrite() should go before MDFNSS_StateAction(), and before memcpy() to VRAM and CRAM.
+ if(load)
+ {
+  for(unsigned i = 0; i < 0x100; i++)
+  {
+   RegsWrite(i << 1, rr[i]);
+  }
+ }
+
+ MDFNSS_StateAction(sm, load, data_only, StateRegs, "VDP2REND");
+
+ if(load)
+ {
+  memcpy(VRAM, vr, sizeof(VRAM));
+  memcpy(CRAM, cr, sizeof(CRAM));
+
+  RecalcColorCache();
+ }
+}
+
+};
+
+static_assert(std::is_trivially_copyable<LineRenderer>::value && std::is_standard_layout<LineRenderer>::value, "See CopyState().");
+
+void (LineRenderer::*const LineRenderer::WideRowInitTab[OutScaleMax - 1])(const uint16*, const uint32*, unsigned, bool) =
+{
+ &LineRenderer::WideRowInit<2>, &LineRenderer::WideRowInit<3>, &LineRenderer::WideRowInit<4>, &LineRenderer::WideRowInit<5>, &LineRenderer::WideRowInit<6>, &LineRenderer::WideRowInit<7>, &LineRenderer::WideRowInit<8>
+};
+
+unsigned (LineRenderer::*const LineRenderer::WideGatherTab[OutScaleMax - 1][2])(const uint16*, const uint16*, const uint32*, unsigned) =
+{
+ { &LineRenderer::WideGather<2, false>, &LineRenderer::WideGather<2, true> },
+ { &LineRenderer::WideGather<3, false>, &LineRenderer::WideGather<3, true> },
+ { &LineRenderer::WideGather<4, false>, &LineRenderer::WideGather<4, true> },
+ { &LineRenderer::WideGather<5, false>, &LineRenderer::WideGather<5, true> },
+ { &LineRenderer::WideGather<6, false>, &LineRenderer::WideGather<6, true> },
+ { &LineRenderer::WideGather<7, false>, &LineRenderer::WideGather<7, true> },
+ { &LineRenderer::WideGather<8, false>, &LineRenderer::WideGather<8, true> },
+};
+
+void (LineRenderer::*const LineRenderer::DrawNBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or) =
+{
+ {
+  {  {  { &LineRenderer::T_DrawNBG<0, 4, 0, 0, 0, 0>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 0, 1>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 0, 2>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 4, 0, 0, 1, 0>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 1, 1>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 1, 2>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 4, 0, 0, 2, 0>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 2, 1>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 2, 2>, &LineRenderer::T_DrawNBG<0, 4, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<0, 4, 0, 1, 0, 0>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 0, 1>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 0, 2>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 4, 0, 1, 1, 0>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 1, 1>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 1, 2>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 4, 0, 1, 2, 0>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 2, 1>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 2, 2>, &LineRenderer::T_DrawNBG<0, 4, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<0, 8, 0, 0, 0, 0>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 0, 1>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 0, 2>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 8, 0, 0, 1, 0>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 1, 1>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 1, 2>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 8, 0, 0, 2, 0>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 2, 1>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 2, 2>, &LineRenderer::T_DrawNBG<0, 8, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<0, 8, 0, 1, 0, 0>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 0, 1>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 0, 2>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 8, 0, 1, 1, 0>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 1, 1>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 1, 2>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 8, 0, 1, 2, 0>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 2, 1>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 2, 2>, &LineRenderer::T_DrawNBG<0, 8, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<0, 16, 0, 0, 0, 0>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 0, 1>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 0, 2>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 0, 0, 1, 0>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 1, 1>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 1, 2>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 0, 0, 2, 0>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 2, 1>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 2, 2>, &LineRenderer::T_DrawNBG<0, 16, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<0, 16, 0, 1, 0, 0>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 0, 1>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 0, 2>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 0, 1, 1, 0>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 1, 1>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 1, 2>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 0, 1, 2, 0>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 2, 1>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 2, 2>, &LineRenderer::T_DrawNBG<0, 16, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<0, 16, 1, 0, 0, 0>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 0, 1>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 0, 2>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 1, 0, 1, 0>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 1, 1>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 1, 2>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 1, 0, 2, 0>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 2, 1>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 2, 2>, &LineRenderer::T_DrawNBG<0, 16, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<0, 16, 1, 1, 0, 0>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 0, 1>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 0, 2>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 1, 1, 1, 0>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 1, 1>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 1, 2>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 16, 1, 1, 2, 0>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 2, 1>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 2, 2>, &LineRenderer::T_DrawNBG<0, 16, 1, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<0, 32, 1, 0, 0, 0>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 0, 1>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 0, 2>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 32, 1, 0, 1, 0>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 1, 1>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 1, 2>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 32, 1, 0, 2, 0>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 2, 1>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 2, 2>, &LineRenderer::T_DrawNBG<0, 32, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<0, 32, 1, 1, 0, 0>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 0, 1>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 0, 2>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<0, 32, 1, 1, 1, 0>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 1, 1>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 1, 2>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<0, 32, 1, 1, 2, 0>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 2, 1>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 2, 2>, &LineRenderer::T_DrawNBG<0, 32, 1, 1, 2, 3>,  },  },  },
+ },
+ {
+  {  {  { &LineRenderer::T_DrawNBG<1, 4, 0, 0, 0, 0>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 0, 1>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 0, 2>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 4, 0, 0, 1, 0>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 1, 1>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 1, 2>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 4, 0, 0, 2, 0>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 2, 1>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 2, 2>, &LineRenderer::T_DrawNBG<1, 4, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<1, 4, 0, 1, 0, 0>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 0, 1>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 0, 2>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 4, 0, 1, 1, 0>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 1, 1>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 1, 2>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 4, 0, 1, 2, 0>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 2, 1>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 2, 2>, &LineRenderer::T_DrawNBG<1, 4, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<1, 8, 0, 0, 0, 0>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 0, 1>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 0, 2>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 8, 0, 0, 1, 0>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 1, 1>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 1, 2>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 8, 0, 0, 2, 0>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 2, 1>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 2, 2>, &LineRenderer::T_DrawNBG<1, 8, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<1, 8, 0, 1, 0, 0>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 0, 1>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 0, 2>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 8, 0, 1, 1, 0>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 1, 1>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 1, 2>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 8, 0, 1, 2, 0>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 2, 1>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 2, 2>, &LineRenderer::T_DrawNBG<1, 8, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<1, 16, 0, 0, 0, 0>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 0, 1>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 0, 2>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 0, 0, 1, 0>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 1, 1>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 1, 2>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 0, 0, 2, 0>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 2, 1>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 2, 2>, &LineRenderer::T_DrawNBG<1, 16, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<1, 16, 0, 1, 0, 0>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 0, 1>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 0, 2>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 0, 1, 1, 0>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 1, 1>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 1, 2>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 0, 1, 2, 0>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 2, 1>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 2, 2>, &LineRenderer::T_DrawNBG<1, 16, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<1, 16, 1, 0, 0, 0>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 0, 1>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 0, 2>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 1, 0, 1, 0>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 1, 1>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 1, 2>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 1, 0, 2, 0>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 2, 1>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 2, 2>, &LineRenderer::T_DrawNBG<1, 16, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<1, 16, 1, 1, 0, 0>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 0, 1>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 0, 2>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 1, 1, 1, 0>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 1, 1>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 1, 2>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 16, 1, 1, 2, 0>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 2, 1>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 2, 2>, &LineRenderer::T_DrawNBG<1, 16, 1, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawNBG<1, 32, 1, 0, 0, 0>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 0, 1>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 0, 2>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 32, 1, 0, 1, 0>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 1, 1>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 1, 2>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 32, 1, 0, 2, 0>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 2, 1>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 2, 2>, &LineRenderer::T_DrawNBG<1, 32, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawNBG<1, 32, 1, 1, 0, 0>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 0, 1>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 0, 2>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawNBG<1, 32, 1, 1, 1, 0>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 1, 1>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 1, 2>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawNBG<1, 32, 1, 1, 2, 0>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 2, 1>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 2, 2>, &LineRenderer::T_DrawNBG<1, 32, 1, 1, 2, 3>,  },  },  },
+ }
+};
+
+void (LineRenderer::*const LineRenderer::DrawNBG23[2/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const unsigned n, uint64* bgbuf, const unsigned w, const uint32 pix_base_or) =
+{
+ {
+  {    { &LineRenderer::T_DrawNBG23<4, 0, 0, 0>, &LineRenderer::T_DrawNBG23<4, 0, 0, 1>, &LineRenderer::T_DrawNBG23<4, 0, 0, 2>, &LineRenderer::T_DrawNBG23<4, 0, 0, 3>, },    { &LineRenderer::T_DrawNBG23<4, 0, 1, 0>, &LineRenderer::T_DrawNBG23<4, 0, 1, 1>, &LineRenderer::T_DrawNBG23<4, 0, 1, 2>, &LineRenderer::T_DrawNBG23<4, 0, 1, 3>, },    { &LineRenderer::T_DrawNBG23<4, 0, 2, 0>, &LineRenderer::T_DrawNBG23<4, 0, 2, 1>, &LineRenderer::T_DrawNBG23<4, 0, 2, 2>, &LineRenderer::T_DrawNBG23<4, 0, 2, 3>, }, },
+  {    { &LineRenderer::T_DrawNBG23<4, 1, 0, 0>, &LineRenderer::T_DrawNBG23<4, 1, 0, 1>, &LineRenderer::T_DrawNBG23<4, 1, 0, 2>, &LineRenderer::T_DrawNBG23<4, 1, 0, 3>, },    { &LineRenderer::T_DrawNBG23<4, 1, 1, 0>, &LineRenderer::T_DrawNBG23<4, 1, 1, 1>, &LineRenderer::T_DrawNBG23<4, 1, 1, 2>, &LineRenderer::T_DrawNBG23<4, 1, 1, 3>, },    { &LineRenderer::T_DrawNBG23<4, 1, 2, 0>, &LineRenderer::T_DrawNBG23<4, 1, 2, 1>, &LineRenderer::T_DrawNBG23<4, 1, 2, 2>, &LineRenderer::T_DrawNBG23<4, 1, 2, 3>, }, },
+ },
+ {
+  {    { &LineRenderer::T_DrawNBG23<8, 0, 0, 0>, &LineRenderer::T_DrawNBG23<8, 0, 0, 1>, &LineRenderer::T_DrawNBG23<8, 0, 0, 2>, &LineRenderer::T_DrawNBG23<8, 0, 0, 3>, },    { &LineRenderer::T_DrawNBG23<8, 0, 1, 0>, &LineRenderer::T_DrawNBG23<8, 0, 1, 1>, &LineRenderer::T_DrawNBG23<8, 0, 1, 2>, &LineRenderer::T_DrawNBG23<8, 0, 1, 3>, },    { &LineRenderer::T_DrawNBG23<8, 0, 2, 0>, &LineRenderer::T_DrawNBG23<8, 0, 2, 1>, &LineRenderer::T_DrawNBG23<8, 0, 2, 2>, &LineRenderer::T_DrawNBG23<8, 0, 2, 3>, }, },
+  {    { &LineRenderer::T_DrawNBG23<8, 1, 0, 0>, &LineRenderer::T_DrawNBG23<8, 1, 0, 1>, &LineRenderer::T_DrawNBG23<8, 1, 0, 2>, &LineRenderer::T_DrawNBG23<8, 1, 0, 3>, },    { &LineRenderer::T_DrawNBG23<8, 1, 1, 0>, &LineRenderer::T_DrawNBG23<8, 1, 1, 1>, &LineRenderer::T_DrawNBG23<8, 1, 1, 2>, &LineRenderer::T_DrawNBG23<8, 1, 1, 3>, },    { &LineRenderer::T_DrawNBG23<8, 1, 2, 0>, &LineRenderer::T_DrawNBG23<8, 1, 2, 1>, &LineRenderer::T_DrawNBG23<8, 1, 2, 2>, &LineRenderer::T_DrawNBG23<8, 1, 2, 3>, }, },
+ },
+};
+
+void (LineRenderer::*const LineRenderer::DrawRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(const bool rn, uint64* bgbuf, const unsigned w, const uint32 pix_base_or) =
+{
+ {
+  {  {  { &LineRenderer::T_DrawRBG<0, 4, 0, 0, 0, 0>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 0, 1>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 0, 2>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 4, 0, 0, 1, 0>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 1, 1>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 1, 2>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 4, 0, 0, 2, 0>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 2, 1>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 2, 2>, &LineRenderer::T_DrawRBG<0, 4, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<0, 4, 0, 1, 0, 0>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 0, 1>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 0, 2>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 4, 0, 1, 1, 0>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 1, 1>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 1, 2>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 4, 0, 1, 2, 0>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 2, 1>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 2, 2>, &LineRenderer::T_DrawRBG<0, 4, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<0, 8, 0, 0, 0, 0>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 0, 1>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 0, 2>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 8, 0, 0, 1, 0>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 1, 1>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 1, 2>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 8, 0, 0, 2, 0>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 2, 1>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 2, 2>, &LineRenderer::T_DrawRBG<0, 8, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<0, 8, 0, 1, 0, 0>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 0, 1>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 0, 2>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 8, 0, 1, 1, 0>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 1, 1>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 1, 2>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 8, 0, 1, 2, 0>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 2, 1>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 2, 2>, &LineRenderer::T_DrawRBG<0, 8, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<0, 16, 0, 0, 0, 0>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 0, 1>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 0, 2>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 0, 0, 1, 0>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 1, 1>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 1, 2>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 0, 0, 2, 0>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 2, 1>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 2, 2>, &LineRenderer::T_DrawRBG<0, 16, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<0, 16, 0, 1, 0, 0>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 0, 1>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 0, 2>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 0, 1, 1, 0>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 1, 1>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 1, 2>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 0, 1, 2, 0>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 2, 1>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 2, 2>, &LineRenderer::T_DrawRBG<0, 16, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<0, 16, 1, 0, 0, 0>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 0, 1>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 0, 2>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 1, 0, 1, 0>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 1, 1>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 1, 2>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 1, 0, 2, 0>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 2, 1>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 2, 2>, &LineRenderer::T_DrawRBG<0, 16, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<0, 16, 1, 1, 0, 0>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 0, 1>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 0, 2>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 1, 1, 1, 0>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 1, 1>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 1, 2>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 16, 1, 1, 2, 0>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 2, 1>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 2, 2>, &LineRenderer::T_DrawRBG<0, 16, 1, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<0, 32, 1, 0, 0, 0>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 0, 1>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 0, 2>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 32, 1, 0, 1, 0>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 1, 1>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 1, 2>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 32, 1, 0, 2, 0>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 2, 1>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 2, 2>, &LineRenderer::T_DrawRBG<0, 32, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<0, 32, 1, 1, 0, 0>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 0, 1>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 0, 2>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<0, 32, 1, 1, 1, 0>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 1, 1>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 1, 2>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<0, 32, 1, 1, 2, 0>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 2, 1>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 2, 2>, &LineRenderer::T_DrawRBG<0, 32, 1, 1, 2, 3>,  },  },  },
+ },
+ {
+  {  {  { &LineRenderer::T_DrawRBG<1, 4, 0, 0, 0, 0>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 0, 1>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 0, 2>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 4, 0, 0, 1, 0>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 1, 1>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 1, 2>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 4, 0, 0, 2, 0>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 2, 1>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 2, 2>, &LineRenderer::T_DrawRBG<1, 4, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<1, 4, 0, 1, 0, 0>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 0, 1>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 0, 2>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 4, 0, 1, 1, 0>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 1, 1>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 1, 2>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 4, 0, 1, 2, 0>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 2, 1>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 2, 2>, &LineRenderer::T_DrawRBG<1, 4, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<1, 8, 0, 0, 0, 0>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 0, 1>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 0, 2>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 8, 0, 0, 1, 0>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 1, 1>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 1, 2>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 8, 0, 0, 2, 0>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 2, 1>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 2, 2>, &LineRenderer::T_DrawRBG<1, 8, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<1, 8, 0, 1, 0, 0>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 0, 1>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 0, 2>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 8, 0, 1, 1, 0>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 1, 1>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 1, 2>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 8, 0, 1, 2, 0>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 2, 1>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 2, 2>, &LineRenderer::T_DrawRBG<1, 8, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<1, 16, 0, 0, 0, 0>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 0, 1>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 0, 2>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 0, 0, 1, 0>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 1, 1>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 1, 2>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 0, 0, 2, 0>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 2, 1>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 2, 2>, &LineRenderer::T_DrawRBG<1, 16, 0, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<1, 16, 0, 1, 0, 0>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 0, 1>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 0, 2>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 0, 1, 1, 0>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 1, 1>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 1, 2>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 0, 1, 2, 0>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 2, 1>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 2, 2>, &LineRenderer::T_DrawRBG<1, 16, 0, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<1, 16, 1, 0, 0, 0>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 0, 1>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 0, 2>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 1, 0, 1, 0>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 1, 1>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 1, 2>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 1, 0, 2, 0>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 2, 1>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 2, 2>, &LineRenderer::T_DrawRBG<1, 16, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<1, 16, 1, 1, 0, 0>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 0, 1>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 0, 2>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 1, 1, 1, 0>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 1, 1>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 1, 2>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 16, 1, 1, 2, 0>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 2, 1>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 2, 2>, &LineRenderer::T_DrawRBG<1, 16, 1, 1, 2, 3>,  },  },  },
+  {  {  { &LineRenderer::T_DrawRBG<1, 32, 1, 0, 0, 0>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 0, 1>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 0, 2>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 32, 1, 0, 1, 0>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 1, 1>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 1, 2>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 32, 1, 0, 2, 0>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 2, 1>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 2, 2>, &LineRenderer::T_DrawRBG<1, 32, 1, 0, 2, 3>,  },  },  {  { &LineRenderer::T_DrawRBG<1, 32, 1, 1, 0, 0>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 0, 1>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 0, 2>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 0, 3>,  },  { &LineRenderer::T_DrawRBG<1, 32, 1, 1, 1, 0>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 1, 1>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 1, 2>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 1, 3>,  },  { &LineRenderer::T_DrawRBG<1, 32, 1, 1, 2, 0>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 2, 1>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 2, 2>, &LineRenderer::T_DrawRBG<1, 32, 1, 1, 2, 3>,  },  },  },
+ }
+};
+
+#define WRT_CC(bm, bpp, rgb, igntp, prio) { &LineRenderer::T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 0>, &LineRenderer::T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 1>, &LineRenderer::T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 2>, &LineRenderer::T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 3> }
+#define WRT_PRIO(bm, bpp, rgb, igntp) { WRT_CC(bm, bpp, rgb, igntp, 0), WRT_CC(bm, bpp, rgb, igntp, 1), WRT_CC(bm, bpp, rgb, igntp, 2) }
+#define WRT_COL(bm, bpp, rgb) { WRT_PRIO(bm, bpp, rgb, 0), WRT_PRIO(bm, bpp, rgb, 1) }
+#define WRT_BM(bm) { WRT_COL(bm, 4, 0), WRT_COL(bm, 8, 0), WRT_COL(bm, 16, 0), WRT_COL(bm, 16, 1), WRT_COL(bm, 32, 1) }
+
+void (LineRenderer::*const LineRenderer::DrawWideRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(WideRotLayer* wl) =
+{
+ WRT_BM(0),
+ WRT_BM(1)
+};
+
+#undef WRT_BM
+#undef WRT_COL
+#undef WRT_PRIO
+#undef WRT_CC
+
+void (LineRenderer::*const LineRenderer::DrawSpriteData[2][2][0x40])(const uint16* vdp1sb, const bool vdp1_hires8, unsigned w) =
+{
+ {
+  { &LineRenderer::T_DrawSpriteData<0, 0, 0x00>, &LineRenderer::T_DrawSpriteData<0, 0, 0x01>, &LineRenderer::T_DrawSpriteData<0, 0, 0x02>, &LineRenderer::T_DrawSpriteData<0, 0, 0x03>, &LineRenderer::T_DrawSpriteData<0, 0, 0x04>, &LineRenderer::T_DrawSpriteData<0, 0, 0x05>, &LineRenderer::T_DrawSpriteData<0, 0, 0x06>, &LineRenderer::T_DrawSpriteData<0, 0, 0x07>, &LineRenderer::T_DrawSpriteData<0, 0, 0x08>, &LineRenderer::T_DrawSpriteData<0, 0, 0x09>, &LineRenderer::T_DrawSpriteData<0, 0, 0x0a>, &LineRenderer::T_DrawSpriteData<0, 0, 0x0b>, &LineRenderer::T_DrawSpriteData<0, 0, 0x0c>, &LineRenderer::T_DrawSpriteData<0, 0, 0x0d>, &LineRenderer::T_DrawSpriteData<0, 0, 0x0e>, &LineRenderer::T_DrawSpriteData<0, 0, 0x0f>, &LineRenderer::T_DrawSpriteData<0, 0, 0x10>, &LineRenderer::T_DrawSpriteData<0, 0, 0x11>, &LineRenderer::T_DrawSpriteData<0, 0, 0x12>, &LineRenderer::T_DrawSpriteData<0, 0, 0x13>, &LineRenderer::T_DrawSpriteData<0, 0, 0x14>, &LineRenderer::T_DrawSpriteData<0, 0, 0x15>, &LineRenderer::T_DrawSpriteData<0, 0, 0x16>, &LineRenderer::T_DrawSpriteData<0, 0, 0x17>, &LineRenderer::T_DrawSpriteData<0, 0, 0x18>, &LineRenderer::T_DrawSpriteData<0, 0, 0x19>, &LineRenderer::T_DrawSpriteData<0, 0, 0x1a>, &LineRenderer::T_DrawSpriteData<0, 0, 0x1b>, &LineRenderer::T_DrawSpriteData<0, 0, 0x1c>, &LineRenderer::T_DrawSpriteData<0, 0, 0x1d>, &LineRenderer::T_DrawSpriteData<0, 0, 0x1e>, &LineRenderer::T_DrawSpriteData<0, 0, 0x1f>, &LineRenderer::T_DrawSpriteData<0, 0, 0x20>, &LineRenderer::T_DrawSpriteData<0, 0, 0x21>, &LineRenderer::T_DrawSpriteData<0, 0, 0x22>, &LineRenderer::T_DrawSpriteData<0, 0, 0x23>, &LineRenderer::T_DrawSpriteData<0, 0, 0x24>, &LineRenderer::T_DrawSpriteData<0, 0, 0x25>, &LineRenderer::T_DrawSpriteData<0, 0, 0x26>, &LineRenderer::T_DrawSpriteData<0, 0, 0x27>, &LineRenderer::T_DrawSpriteData<0, 0, 0x28>, &LineRenderer::T_DrawSpriteData<0, 0, 0x29>, &LineRenderer::T_DrawSpriteData<0, 0, 0x2a>, &LineRenderer::T_DrawSpriteData<0, 0, 0x2b>, &LineRenderer::T_DrawSpriteData<0, 0, 0x2c>, &LineRenderer::T_DrawSpriteData<0, 0, 0x2d>, &LineRenderer::T_DrawSpriteData<0, 0, 0x2e>, &LineRenderer::T_DrawSpriteData<0, 0, 0x2f>, &LineRenderer::T_DrawSpriteData<0, 0, 0x30>, &LineRenderer::T_DrawSpriteData<0, 0, 0x31>, &LineRenderer::T_DrawSpriteData<0, 0, 0x32>, &LineRenderer::T_DrawSpriteData<0, 0, 0x33>, &LineRenderer::T_DrawSpriteData<0, 0, 0x34>, &LineRenderer::T_DrawSpriteData<0, 0, 0x35>, &LineRenderer::T_DrawSpriteData<0, 0, 0x36>, &LineRenderer::T_DrawSpriteData<0, 0, 0x37>, &LineRenderer::T_DrawSpriteData<0, 0, 0x38>, &LineRenderer::T_DrawSpriteData<0, 0, 0x39>, &LineRenderer::T_DrawSpriteData<0, 0, 0x3a>, &LineRenderer::T_DrawSpriteData<0, 0, 0x3b>, &LineRenderer::T_DrawSpriteData<0, 0, 0x3c>, &LineRenderer::T_DrawSpriteData<0, 0, 0x3d>, &LineRenderer::T_DrawSpriteData<0, 0, 0x3e>, &LineRenderer::T_DrawSpriteData<0, 0, 0x3f> },
+  { &LineRenderer::T_DrawSpriteData<0, 1, 0x00>, &LineRenderer::T_DrawSpriteData<0, 1, 0x01>, &LineRenderer::T_DrawSpriteData<0, 1, 0x02>, &LineRenderer::T_DrawSpriteData<0, 1, 0x03>, &LineRenderer::T_DrawSpriteData<0, 1, 0x04>, &LineRenderer::T_DrawSpriteData<0, 1, 0x05>, &LineRenderer::T_DrawSpriteData<0, 1, 0x06>, &LineRenderer::T_DrawSpriteData<0, 1, 0x07>, &LineRenderer::T_DrawSpriteData<0, 1, 0x08>, &LineRenderer::T_DrawSpriteData<0, 1, 0x09>, &LineRenderer::T_DrawSpriteData<0, 1, 0x0a>, &LineRenderer::T_DrawSpriteData<0, 1, 0x0b>, &LineRenderer::T_DrawSpriteData<0, 1, 0x0c>, &LineRenderer::T_DrawSpriteData<0, 1, 0x0d>, &LineRenderer::T_DrawSpriteData<0, 1, 0x0e>, &LineRenderer::T_DrawSpriteData<0, 1, 0x0f>, &LineRenderer::T_DrawSpriteData<0, 1, 0x10>, &LineRenderer::T_DrawSpriteData<0, 1, 0x11>, &LineRenderer::T_DrawSpriteData<0, 1, 0x12>, &LineRenderer::T_DrawSpriteData<0, 1, 0x13>, &LineRenderer::T_DrawSpriteData<0, 1, 0x14>, &LineRenderer::T_DrawSpriteData<0, 1, 0x15>, &LineRenderer::T_DrawSpriteData<0, 1, 0x16>, &LineRenderer::T_DrawSpriteData<0, 1, 0x17>, &LineRenderer::T_DrawSpriteData<0, 1, 0x18>, &LineRenderer::T_DrawSpriteData<0, 1, 0x19>, &LineRenderer::T_DrawSpriteData<0, 1, 0x1a>, &LineRenderer::T_DrawSpriteData<0, 1, 0x1b>, &LineRenderer::T_DrawSpriteData<0, 1, 0x1c>, &LineRenderer::T_DrawSpriteData<0, 1, 0x1d>, &LineRenderer::T_DrawSpriteData<0, 1, 0x1e>, &LineRenderer::T_DrawSpriteData<0, 1, 0x1f>, &LineRenderer::T_DrawSpriteData<0, 1, 0x20>, &LineRenderer::T_DrawSpriteData<0, 1, 0x21>, &LineRenderer::T_DrawSpriteData<0, 1, 0x22>, &LineRenderer::T_DrawSpriteData<0, 1, 0x23>, &LineRenderer::T_DrawSpriteData<0, 1, 0x24>, &LineRenderer::T_DrawSpriteData<0, 1, 0x25>, &LineRenderer::T_DrawSpriteData<0, 1, 0x26>, &LineRenderer::T_DrawSpriteData<0, 1, 0x27>, &LineRenderer::T_DrawSpriteData<0, 1, 0x28>, &LineRenderer::T_DrawSpriteData<0, 1, 0x29>, &LineRenderer::T_DrawSpriteData<0, 1, 0x2a>, &LineRenderer::T_DrawSpriteData<0, 1, 0x2b>, &LineRenderer::T_DrawSpriteData<0, 1, 0x2c>, &LineRenderer::T_DrawSpriteData<0, 1, 0x2d>, &LineRenderer::T_DrawSpriteData<0, 1, 0x2e>, &LineRenderer::T_DrawSpriteData<0, 1, 0x2f>, &LineRenderer::T_DrawSpriteData<0, 1, 0x30>, &LineRenderer::T_DrawSpriteData<0, 1, 0x31>, &LineRenderer::T_DrawSpriteData<0, 1, 0x32>, &LineRenderer::T_DrawSpriteData<0, 1, 0x33>, &LineRenderer::T_DrawSpriteData<0, 1, 0x34>, &LineRenderer::T_DrawSpriteData<0, 1, 0x35>, &LineRenderer::T_DrawSpriteData<0, 1, 0x36>, &LineRenderer::T_DrawSpriteData<0, 1, 0x37>, &LineRenderer::T_DrawSpriteData<0, 1, 0x38>, &LineRenderer::T_DrawSpriteData<0, 1, 0x39>, &LineRenderer::T_DrawSpriteData<0, 1, 0x3a>, &LineRenderer::T_DrawSpriteData<0, 1, 0x3b>, &LineRenderer::T_DrawSpriteData<0, 1, 0x3c>, &LineRenderer::T_DrawSpriteData<0, 1, 0x3d>, &LineRenderer::T_DrawSpriteData<0, 1, 0x3e>, &LineRenderer::T_DrawSpriteData<0, 1, 0x3f> },
+ },
+ {
+  { &LineRenderer::T_DrawSpriteData<1, 0, 0x00>, &LineRenderer::T_DrawSpriteData<1, 0, 0x01>, &LineRenderer::T_DrawSpriteData<1, 0, 0x02>, &LineRenderer::T_DrawSpriteData<1, 0, 0x03>, &LineRenderer::T_DrawSpriteData<1, 0, 0x04>, &LineRenderer::T_DrawSpriteData<1, 0, 0x05>, &LineRenderer::T_DrawSpriteData<1, 0, 0x06>, &LineRenderer::T_DrawSpriteData<1, 0, 0x07>, &LineRenderer::T_DrawSpriteData<1, 0, 0x08>, &LineRenderer::T_DrawSpriteData<1, 0, 0x09>, &LineRenderer::T_DrawSpriteData<1, 0, 0x0a>, &LineRenderer::T_DrawSpriteData<1, 0, 0x0b>, &LineRenderer::T_DrawSpriteData<1, 0, 0x0c>, &LineRenderer::T_DrawSpriteData<1, 0, 0x0d>, &LineRenderer::T_DrawSpriteData<1, 0, 0x0e>, &LineRenderer::T_DrawSpriteData<1, 0, 0x0f>, &LineRenderer::T_DrawSpriteData<1, 0, 0x10>, &LineRenderer::T_DrawSpriteData<1, 0, 0x11>, &LineRenderer::T_DrawSpriteData<1, 0, 0x12>, &LineRenderer::T_DrawSpriteData<1, 0, 0x13>, &LineRenderer::T_DrawSpriteData<1, 0, 0x14>, &LineRenderer::T_DrawSpriteData<1, 0, 0x15>, &LineRenderer::T_DrawSpriteData<1, 0, 0x16>, &LineRenderer::T_DrawSpriteData<1, 0, 0x17>, &LineRenderer::T_DrawSpriteData<1, 0, 0x18>, &LineRenderer::T_DrawSpriteData<1, 0, 0x19>, &LineRenderer::T_DrawSpriteData<1, 0, 0x1a>, &LineRenderer::T_DrawSpriteData<1, 0, 0x1b>, &LineRenderer::T_DrawSpriteData<1, 0, 0x1c>, &LineRenderer::T_DrawSpriteData<1, 0, 0x1d>, &LineRenderer::T_DrawSpriteData<1, 0, 0x1e>, &LineRenderer::T_DrawSpriteData<1, 0, 0x1f>, &LineRenderer::T_DrawSpriteData<1, 0, 0x20>, &LineRenderer::T_DrawSpriteData<1, 0, 0x21>, &LineRenderer::T_DrawSpriteData<1, 0, 0x22>, &LineRenderer::T_DrawSpriteData<1, 0, 0x23>, &LineRenderer::T_DrawSpriteData<1, 0, 0x24>, &LineRenderer::T_DrawSpriteData<1, 0, 0x25>, &LineRenderer::T_DrawSpriteData<1, 0, 0x26>, &LineRenderer::T_DrawSpriteData<1, 0, 0x27>, &LineRenderer::T_DrawSpriteData<1, 0, 0x28>, &LineRenderer::T_DrawSpriteData<1, 0, 0x29>, &LineRenderer::T_DrawSpriteData<1, 0, 0x2a>, &LineRenderer::T_DrawSpriteData<1, 0, 0x2b>, &LineRenderer::T_DrawSpriteData<1, 0, 0x2c>, &LineRenderer::T_DrawSpriteData<1, 0, 0x2d>, &LineRenderer::T_DrawSpriteData<1, 0, 0x2e>, &LineRenderer::T_DrawSpriteData<1, 0, 0x2f>, &LineRenderer::T_DrawSpriteData<1, 0, 0x30>, &LineRenderer::T_DrawSpriteData<1, 0, 0x31>, &LineRenderer::T_DrawSpriteData<1, 0, 0x32>, &LineRenderer::T_DrawSpriteData<1, 0, 0x33>, &LineRenderer::T_DrawSpriteData<1, 0, 0x34>, &LineRenderer::T_DrawSpriteData<1, 0, 0x35>, &LineRenderer::T_DrawSpriteData<1, 0, 0x36>, &LineRenderer::T_DrawSpriteData<1, 0, 0x37>, &LineRenderer::T_DrawSpriteData<1, 0, 0x38>, &LineRenderer::T_DrawSpriteData<1, 0, 0x39>, &LineRenderer::T_DrawSpriteData<1, 0, 0x3a>, &LineRenderer::T_DrawSpriteData<1, 0, 0x3b>, &LineRenderer::T_DrawSpriteData<1, 0, 0x3c>, &LineRenderer::T_DrawSpriteData<1, 0, 0x3d>, &LineRenderer::T_DrawSpriteData<1, 0, 0x3e>, &LineRenderer::T_DrawSpriteData<1, 0, 0x3f> },
+  { &LineRenderer::T_DrawSpriteData<1, 1, 0x00>, &LineRenderer::T_DrawSpriteData<1, 1, 0x01>, &LineRenderer::T_DrawSpriteData<1, 1, 0x02>, &LineRenderer::T_DrawSpriteData<1, 1, 0x03>, &LineRenderer::T_DrawSpriteData<1, 1, 0x04>, &LineRenderer::T_DrawSpriteData<1, 1, 0x05>, &LineRenderer::T_DrawSpriteData<1, 1, 0x06>, &LineRenderer::T_DrawSpriteData<1, 1, 0x07>, &LineRenderer::T_DrawSpriteData<1, 1, 0x08>, &LineRenderer::T_DrawSpriteData<1, 1, 0x09>, &LineRenderer::T_DrawSpriteData<1, 1, 0x0a>, &LineRenderer::T_DrawSpriteData<1, 1, 0x0b>, &LineRenderer::T_DrawSpriteData<1, 1, 0x0c>, &LineRenderer::T_DrawSpriteData<1, 1, 0x0d>, &LineRenderer::T_DrawSpriteData<1, 1, 0x0e>, &LineRenderer::T_DrawSpriteData<1, 1, 0x0f>, &LineRenderer::T_DrawSpriteData<1, 1, 0x10>, &LineRenderer::T_DrawSpriteData<1, 1, 0x11>, &LineRenderer::T_DrawSpriteData<1, 1, 0x12>, &LineRenderer::T_DrawSpriteData<1, 1, 0x13>, &LineRenderer::T_DrawSpriteData<1, 1, 0x14>, &LineRenderer::T_DrawSpriteData<1, 1, 0x15>, &LineRenderer::T_DrawSpriteData<1, 1, 0x16>, &LineRenderer::T_DrawSpriteData<1, 1, 0x17>, &LineRenderer::T_DrawSpriteData<1, 1, 0x18>, &LineRenderer::T_DrawSpriteData<1, 1, 0x19>, &LineRenderer::T_DrawSpriteData<1, 1, 0x1a>, &LineRenderer::T_DrawSpriteData<1, 1, 0x1b>, &LineRenderer::T_DrawSpriteData<1, 1, 0x1c>, &LineRenderer::T_DrawSpriteData<1, 1, 0x1d>, &LineRenderer::T_DrawSpriteData<1, 1, 0x1e>, &LineRenderer::T_DrawSpriteData<1, 1, 0x1f>, &LineRenderer::T_DrawSpriteData<1, 1, 0x20>, &LineRenderer::T_DrawSpriteData<1, 1, 0x21>, &LineRenderer::T_DrawSpriteData<1, 1, 0x22>, &LineRenderer::T_DrawSpriteData<1, 1, 0x23>, &LineRenderer::T_DrawSpriteData<1, 1, 0x24>, &LineRenderer::T_DrawSpriteData<1, 1, 0x25>, &LineRenderer::T_DrawSpriteData<1, 1, 0x26>, &LineRenderer::T_DrawSpriteData<1, 1, 0x27>, &LineRenderer::T_DrawSpriteData<1, 1, 0x28>, &LineRenderer::T_DrawSpriteData<1, 1, 0x29>, &LineRenderer::T_DrawSpriteData<1, 1, 0x2a>, &LineRenderer::T_DrawSpriteData<1, 1, 0x2b>, &LineRenderer::T_DrawSpriteData<1, 1, 0x2c>, &LineRenderer::T_DrawSpriteData<1, 1, 0x2d>, &LineRenderer::T_DrawSpriteData<1, 1, 0x2e>, &LineRenderer::T_DrawSpriteData<1, 1, 0x2f>, &LineRenderer::T_DrawSpriteData<1, 1, 0x30>, &LineRenderer::T_DrawSpriteData<1, 1, 0x31>, &LineRenderer::T_DrawSpriteData<1, 1, 0x32>, &LineRenderer::T_DrawSpriteData<1, 1, 0x33>, &LineRenderer::T_DrawSpriteData<1, 1, 0x34>, &LineRenderer::T_DrawSpriteData<1, 1, 0x35>, &LineRenderer::T_DrawSpriteData<1, 1, 0x36>, &LineRenderer::T_DrawSpriteData<1, 1, 0x37>, &LineRenderer::T_DrawSpriteData<1, 1, 0x38>, &LineRenderer::T_DrawSpriteData<1, 1, 0x39>, &LineRenderer::T_DrawSpriteData<1, 1, 0x3a>, &LineRenderer::T_DrawSpriteData<1, 1, 0x3b>, &LineRenderer::T_DrawSpriteData<1, 1, 0x3c>, &LineRenderer::T_DrawSpriteData<1, 1, 0x3d>, &LineRenderer::T_DrawSpriteData<1, 1, 0x3e>, &LineRenderer::T_DrawSpriteData<1, 1, 0x3f> },
+ }
+};
+
+unsigned (LineRenderer::*const LineRenderer::WideRotGatherTab[OutScaleMax - 1][2][2])(const uint16*, const uint16*, const uint16*, const uint32*, const unsigned, const unsigned, const unsigned) =
+{
+ { { &LineRenderer::WideRotGather<2, false, false>, &LineRenderer::WideRotGather<2, false, true> }, { &LineRenderer::WideRotGather<2, true, false>, &LineRenderer::WideRotGather<2, true, true> } },
+ { { &LineRenderer::WideRotGather<3, false, false>, &LineRenderer::WideRotGather<3, false, true> }, { &LineRenderer::WideRotGather<3, true, false>, &LineRenderer::WideRotGather<3, true, true> } },
+ { { &LineRenderer::WideRotGather<4, false, false>, &LineRenderer::WideRotGather<4, false, true> }, { &LineRenderer::WideRotGather<4, true, false>, &LineRenderer::WideRotGather<4, true, true> } },
+ { { &LineRenderer::WideRotGather<5, false, false>, &LineRenderer::WideRotGather<5, false, true> }, { &LineRenderer::WideRotGather<5, true, false>, &LineRenderer::WideRotGather<5, true, true> } },
+ { { &LineRenderer::WideRotGather<6, false, false>, &LineRenderer::WideRotGather<6, false, true> }, { &LineRenderer::WideRotGather<6, true, false>, &LineRenderer::WideRotGather<6, true, true> } },
+ { { &LineRenderer::WideRotGather<7, false, false>, &LineRenderer::WideRotGather<7, false, true> }, { &LineRenderer::WideRotGather<7, true, false>, &LineRenderer::WideRotGather<7, true, true> } },
+ { { &LineRenderer::WideRotGather<8, false, false>, &LineRenderer::WideRotGather<8, false, true> }, { &LineRenderer::WideRotGather<8, true, false>, &LineRenderer::WideRotGather<8, true, true> } },
+};
+
+void (LineRenderer::*const LineRenderer::MixIt[2][7][2][2])(uint32* target, const unsigned vdp2_line, const unsigned w, const uint32 back_rgb24, const uint64* blursrc) =
+{
+ {  {  { &LineRenderer::T_MixIt<0, 0, 0, 0>, &LineRenderer::T_MixIt<0, 0, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 0, 1, 0>, &LineRenderer::T_MixIt<0, 0, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<0, 1, 0, 0>, &LineRenderer::T_MixIt<0, 1, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 1, 1, 0>, &LineRenderer::T_MixIt<0, 1, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<0, 2, 0, 0>, &LineRenderer::T_MixIt<0, 2, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 2, 1, 0>, &LineRenderer::T_MixIt<0, 2, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<0, 3, 0, 0>, &LineRenderer::T_MixIt<0, 3, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 3, 1, 0>, &LineRenderer::T_MixIt<0, 3, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<0, 4, 0, 0>, &LineRenderer::T_MixIt<0, 4, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 4, 1, 0>, &LineRenderer::T_MixIt<0, 4, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<0, 5, 0, 0>, &LineRenderer::T_MixIt<0, 5, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 5, 1, 0>, &LineRenderer::T_MixIt<0, 5, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<0, 6, 0, 0>, &LineRenderer::T_MixIt<0, 6, 0, 1>,  },  { &LineRenderer::T_MixIt<0, 6, 1, 0>, &LineRenderer::T_MixIt<0, 6, 1, 1>,  },  },  },
+ {  {  { &LineRenderer::T_MixIt<1, 0, 0, 0>, &LineRenderer::T_MixIt<1, 0, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 0, 1, 0>, &LineRenderer::T_MixIt<1, 0, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<1, 1, 0, 0>, &LineRenderer::T_MixIt<1, 1, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 1, 1, 0>, &LineRenderer::T_MixIt<1, 1, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<1, 2, 0, 0>, &LineRenderer::T_MixIt<1, 2, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 2, 1, 0>, &LineRenderer::T_MixIt<1, 2, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<1, 3, 0, 0>, &LineRenderer::T_MixIt<1, 3, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 3, 1, 0>, &LineRenderer::T_MixIt<1, 3, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<1, 4, 0, 0>, &LineRenderer::T_MixIt<1, 4, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 4, 1, 0>, &LineRenderer::T_MixIt<1, 4, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<1, 5, 0, 0>, &LineRenderer::T_MixIt<1, 5, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 5, 1, 0>, &LineRenderer::T_MixIt<1, 5, 1, 1>,  },  },  {  { &LineRenderer::T_MixIt<1, 6, 0, 0>, &LineRenderer::T_MixIt<1, 6, 0, 1>,  },  { &LineRenderer::T_MixIt<1, 6, 1, 0>, &LineRenderer::T_MixIt<1, 6, 1, 1>,  },  },  },
+};
 
 //
 //
 //
-static MThreading::Thread* RThread = NULL;
+// Rendering threads.
+//
+// The emulation thread puts everything that's written to the VDP2, and the lines to draw, into a queue.  Each rendering thread goes
+// through all of the queue, in order, and does the writes to its own LineRenderer.  So it has the state that the VDP2 had at any
+// line, whatever has been written since.  The thread that gets to a line first draws it, and the others only work out what
+// carries over to later lines.  The picture is the same with any number of threads.
+//
+// Only the first thread is used unless the output is enlarged.
+//
+enum : unsigned { RThreadsMax = 8 };
+
+static LineRenderer Renderers[RThreadsMax];
+
+static struct RThreadInfo
+{
+ MThreading::Thread* Thread;
+ MThreading::Sem* WakeupSem;
+ uint32 LineCounter;	// Lines come across in the queue so far, drawn by this thread or not.
+ //
+ // Shared with the emulation thread.
+ //
+ alignas(64) std::atomic_uint_least32_t ReadPos;	// How far it has got in the queue; goes up forever, and wraps.
+ std::atomic_bool Asleep;
+} RThreads[RThreadsMax];
+
+static unsigned RThreadCount;
+static uint64 RThreadAffinity;
 
 enum
 {
@@ -4649,7 +5016,7 @@ enum
  COMMAND_SET_BUSYWAIT,
 
  COMMAND_RESET,
- COMMAND_EXIT
+ COMMAND_EXIT	// Arg32: number of the first thread it's for; those after it exit too.
 };
 
 struct WQ_Entry
@@ -4660,38 +5027,101 @@ struct WQ_Entry
 };
 
 static std::array<WQ_Entry, 0x80000> WQ;
-static size_t WQ_ReadPos, WQ_WritePos;
-static std::atomic_uint_least32_t WQ_InCount;
-static std::atomic_int_least32_t DrawCounter;
-static bool DoBusyWait;
-static MThreading::Sem* WakeupSem;
+alignas(64) static std::atomic_uint_least32_t WQ_WritePos;	// Same units as RThreadInfo::ReadPos.
+alignas(64) static uint32 WQ_ReadPosMin;	// Emulation thread's idea of where the slowest rendering thread is; may be behind.
 static bool DoWakeupIfNecessary;
+alignas(64) static std::atomic_int_least32_t DrawCounter;	// Lines in the queue that haven't been drawn yet.
+
+// For the last lines that threads have started to draw: their numbers(as RThreadInfo::LineCounter), at index number % size.
+static std::array<std::atomic_uint_least32_t, 1024> LineTaken;
+
+static void WQ_UpdateReadPosMin(void)
+{
+ const uint32 wp = WQ_WritePos.load(std::memory_order_relaxed);
+ uint32 most = 0;
+
+ for(unsigned i = 0; i < RThreadCount; i++)
+  most = std::max<uint32>(most, wp - RThreads[i].ReadPos.load(std::memory_order_acquire));
+
+ WQ_ReadPosMin = wp - most;
+}
+
+static NO_INLINE void WQ_WaitForSpace(void)
+{
+ WQ_UpdateReadPosMin();
+
+ while((WQ_WritePos.load(std::memory_order_relaxed) - WQ_ReadPosMin) >= WQ.size())
+ {
+  Time::SleepMS(1);
+  WQ_UpdateReadPosMin();
+ }
+}
 
 static INLINE void WWQ(uint16 command, uint32 arg32 = 0, uint16 arg16 = 0)
 {
- while(MDFN_UNLIKELY(WQ_InCount.load(std::memory_order_acquire) == WQ.size()))
-  Time::SleepMS(1);
+ const uint32 wp = WQ_WritePos.load(std::memory_order_relaxed);
 
- WQ_Entry* wqe = &WQ[WQ_WritePos];
+ if(MDFN_UNLIKELY((wp - WQ_ReadPosMin) >= WQ.size()))
+  WQ_WaitForSpace();
+
+ WQ_Entry* wqe = &WQ[wp % WQ.size()];
 
  wqe->Command = command;
  wqe->Arg16 = arg16;
  wqe->Arg32 = arg32;
 
- WQ_WritePos = (WQ_WritePos + 1) % WQ.size();
- WQ_InCount.fetch_add(1, std::memory_order_release);
+ WQ_WritePos.store(wp + 1, std::memory_order_release);
+}
+
+// Waits until all threads have done everything that's in the queue; what they have written is safe to look at then.
+static void WQ_Drain(void)
+{
+ for(WQ_UpdateReadPosMin(); WQ_ReadPosMin != WQ_WritePos.load(std::memory_order_relaxed); WQ_UpdateReadPosMin())
+  Time::SleepMS(1);
+}
+
+static void WakeSleeping(void)
+{
+ for(unsigned i = 0; i < RThreadCount; i++)
+ {
+  if(RThreads[i].Asleep.load(std::memory_order_relaxed) && RThreads[i].Asleep.exchange(false, std::memory_order_relaxed))
+   MThreading::Sem_Post(RThreads[i].WakeupSem);
+ }
+}
+
+static INLINE bool TakeLine(const unsigned thread, const uint32 number, const uint16 vdp2_line)
+{
+ if(RThreadCount == 1)
+  return true;
+
+ if(MDFN_UNLIKELY(Renderers[thread].LineNeedsLast(vdp2_line)) && thread)
+  return false;
+
+ auto& lt = LineTaken[number % LineTaken.size()];
+ uint_least32_t last = lt.load(std::memory_order_relaxed);
+
+ return (int32)(number - last) > 0 && lt.compare_exchange_strong(last, number, std::memory_order_relaxed);
 }
 
 static int RThreadEntry(void* data)
 {
+ const unsigned thread = (RThreadInfo*)data - RThreads;
+ RThreadInfo& rt = RThreads[thread];
+ LineRenderer& lr = Renderers[thread];
+ uint32 rp = rt.ReadPos.load(std::memory_order_relaxed);
+ bool DoBusyWait = false;
  bool Running = true;
 
  while(MDFN_LIKELY(Running))
  {
-  while(MDFN_UNLIKELY(WQ_InCount.load(std::memory_order_acquire) == 0))
+  while(MDFN_UNLIKELY(WQ_WritePos.load(std::memory_order_acquire) == rp))
   {
    if(!DoBusyWait)
-    MThreading::Sem_TimedWait(WakeupSem, 1);
+   {
+    rt.Asleep.store(true, std::memory_order_relaxed);
+    MThreading::Sem_TimedWait(rt.WakeupSem, 1);
+    rt.Asleep.store(false, std::memory_order_relaxed);
+   }
    else
    {
 #ifdef MDFN_SS_BUSYWAIT_PAUSE
@@ -4711,60 +5141,116 @@ static int RThreadEntry(void* data)
   //
   //
   //
-  WQ_Entry* wqe = &WQ[WQ_ReadPos];
+  const WQ_Entry* wqe = &WQ[rp % WQ.size()];
 
   switch(wqe->Command)
   {
    case COMMAND_WRITE8:
-	MemW<uint8>(wqe->Arg32, wqe->Arg16);
+	lr.MemW<uint8>(wqe->Arg32, wqe->Arg16);
 	break;
 
    case COMMAND_WRITE16:
-	MemW<uint16>(wqe->Arg32, wqe->Arg16);
+	lr.MemW<uint16>(wqe->Arg32, wqe->Arg16);
 	break;
 
    case COMMAND_DRAW_LINE:
-	//for(unsigned i = 0; i < 2; i++)
-	if(MDFN_UNLIKELY(OutScale > 1 || PerfReport))
+	if(TakeLine(thread, ++rt.LineCounter, wqe->Arg32 >> 16))
 	{
-	 const int64 dt0 = Time::MonoUS();
+	 if(MDFN_UNLIKELY(PerfReport))
+	 {
+	  const int64 dt0 = Time::MonoUS();
 
-	 DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
-	 WideT[0] += Time::MonoUS() - dt0;
-	 WideLines[0]++;
+	  lr.DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
+	  lr.WideT[0] += Time::MonoUS() - dt0;
+	  lr.WideLines[0]++;
+	 }
+	 else
+	  lr.DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
+	 //
+	 DrawCounter.fetch_sub(1, std::memory_order_release);
 	}
 	else
-	 DrawLine((uint16)wqe->Arg32, wqe->Arg32 >> 16, wqe->Arg16);
-	//
-	DrawCounter.fetch_sub(1, std::memory_order_release);
+	 lr.SkipLine(wqe->Arg32 >> 16, wqe->Arg16);
 	break;
 
    case COMMAND_RESET:
-	Reset(wqe->Arg32);
+	lr.Reset(wqe->Arg32);
 	break;
 
    case COMMAND_SET_LEM:
-	UserLayerEnableMask = wqe->Arg32;
+	lr.UserLayerEnableMask = wqe->Arg32;
 	break;
 
    case COMMAND_SET_BUSYWAIT:
-	DoBusyWait = wqe->Arg32;
+	DoBusyWait = wqe->Arg32 && !thread;	// The others are only needed when there's a lot to do, and are woken up then.
 	break;
 
    case COMMAND_EXIT:
-	Running = false;
+	Running = (thread < wqe->Arg32);
 	break;
   }
   //
   //
   //
-  WQ_ReadPos = (WQ_ReadPos + 1) % WQ.size();
-  WQ_InCount.fetch_sub(1, std::memory_order_release);
+  rp++;
+  rt.ReadPos.store(rp, std::memory_order_release);
  }
 
  return 0;
 }
 
+//
+// Changes the number of rendering threads.  There's always the first one.
+//
+static void SetThreadCount(const unsigned count)
+{
+ if(count == RThreadCount)
+  return;
+
+ WWQ(COMMAND_EXIT, 1);
+ WQ_Drain();	// The first thread looks at the number of threads as long as there are lines left.
+
+ for(unsigned i = 1; i < RThreadCount; i++)
+ {
+  MThreading::Thread_Wait(RThreads[i].Thread, NULL);
+  RThreads[i].Thread = NULL;
+ }
+ RThreadCount = 1;
+
+ for(unsigned i = 1; i < count; i++)
+ {
+  RThreadInfo& rt = RThreads[i];
+
+  Renderers[i].CopyState(Renderers[0]);
+  memset(Renderers[i].WideT, 0, sizeof(Renderers[i].WideT));
+  memset(Renderers[i].WideLines, 0, sizeof(Renderers[i].WideLines));
+  memset(Renderers[i].WidePix, 0, sizeof(Renderers[i].WidePix));
+
+  rt.LineCounter = RThreads[0].LineCounter;
+  rt.ReadPos.store(WQ_WritePos.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  rt.Asleep.store(false, std::memory_order_relaxed);
+
+  try
+  {
+   if(!rt.WakeupSem)
+    rt.WakeupSem = MThreading::Sem_Create();
+
+   rt.Thread = MThreading::Thread_Create(RThreadEntry, &rt, "MDFN VDP2 Render");
+  }
+  catch(...)
+  {
+   break;	// The ones there are will do.
+  }
+  RThreadCount = i + 1;
+
+  if(RThreadAffinity)
+   MThreading::Thread_SetAffinity(rt.Thread, RThreadAffinity);
+ }
+
+ // Lines have been drawn without marking them if there was only one thread.
+ for(auto& lt : LineTaken)
+  lt.store(RThreads[0].LineCounter, std::memory_order_relaxed);
+}
 
 //
 //
@@ -4776,18 +5262,25 @@ void VDP2REND_Init(const bool IsPAL, const uint64 affinity)
  PAL = IsPAL;
  VisibleLines = PAL ? 288 : 240;
  //
- UserLayerEnableMask = ~0U;
+ Renderers[0].UserLayerEnableMask = ~0U;
  Clock28M = false;
  //
- WQ_ReadPos = 0;
- WQ_WritePos = 0;
- WQ_InCount.store(0, std::memory_order_release); 
+ WQ_WritePos.store(0, std::memory_order_release);
+ WQ_ReadPosMin = 0;
  DrawCounter.store(0, std::memory_order_release);
 
- WakeupSem = MThreading::Sem_Create();
- RThread = MThreading::Thread_Create(RThreadEntry, NULL, "MDFN VDP2 Render");
+ RThreadInfo& rt = RThreads[0];
+
+ rt.LineCounter = 0;
+ rt.ReadPos.store(0, std::memory_order_release);
+ rt.Asleep.store(false, std::memory_order_release);
+ rt.WakeupSem = MThreading::Sem_Create();
+ rt.Thread = MThreading::Thread_Create(RThreadEntry, &rt, "MDFN VDP2 Render");
+ RThreadCount = 1;
+ RThreadAffinity = affinity;
+
  if(affinity)
-  MThreading::Thread_SetAffinity(RThread, affinity);
+  MThreading::Thread_SetAffinity(rt.Thread, affinity);
 }
 
 // Needed for ss.correct_aspect == 0
@@ -4803,7 +5296,28 @@ void VDP2REND_GetGunXTranslation(const bool clock28m, float* scale, float* offs)
  }
 }
 
-void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale, const bool rotation_hires)
+//
+// The emulation, the VDP1 hardware renderer and the video driver need processor time, too, and two threads on one processor core don't do twice the
+// work of one.
+//
+static unsigned GetAutoThreadCount(void)
+{
+ unsigned cpus = MThreading::CPU_Count();
+
+ if(RThreadAffinity)
+ {
+  unsigned ac = 0;
+
+  for(unsigned i = 0; i < 64; i++)
+   ac += (RThreadAffinity >> i) & 1;
+
+  cpus = std::min<unsigned>(cpus, ac * 2);
+ }
+
+ return std::min<unsigned>(4, std::max<unsigned>(1, cpus / 2));
+}
+
+void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale, const bool rotation_hires, const unsigned threads)
 {
  OutScale = std::min<unsigned>(OutScaleMax, std::max<unsigned>(1, out_scale));
  RotHires = rotation_hires && OutScale > 1;
@@ -4844,6 +5358,8 @@ void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, c
   gi->fb_width *= OutScale;
   gi->fb_height *= OutScale;
  }
+
+ SetThreadCount((OutScale > 1) ? std::min<unsigned>(RThreadsMax, threads ? threads : GetAutoThreadCount()) : 1);
  //
  //
  //
@@ -4860,35 +5376,60 @@ void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, c
 // Timing of the enlarged output; the numbers are read without synchronization, which is good enough for what they're for.
 static void WideReport(void)
 {
- if(WideLines[0])
+ int64 T[8] = { 0 };
+ uint64 Lines[2] = { 0 };
+ uint64 Pix[2] = { 0 };
+
+ for(unsigned i = 0; i < RThreadCount; i++)
  {
-  const double fr = WideLines[0] / 240.0;
+  for(unsigned n = 0; n < 8; n++)
+   T[n] += Renderers[i].WideT[n];
 
-  MDFN_printf("[VDP2] output scale %u: %llu lines, %llu with enlarged sprite rows; per 240 lines: all %.2f ms, of which waiting for rows %.2f ms, widening %.2f ms, sprite data and window %.2f ms, mixing %.2f ms\n", OutScale,
-	(unsigned long long)WideLines[0], (unsigned long long)WideLines[1], WideT[0] / 1000.0 / fr, WideT[1] / 1000.0 / fr, WideT[2] / 1000.0 / fr, WideT[3] / 1000.0 / fr, WideT[4] / 1000.0 / fr);
+  for(unsigned n = 0; n < 2; n++)
+  {
+   Lines[n] += Renderers[i].WideLines[n];
+   Pix[n] += Renderers[i].WidePix[n];
+  }
+ }
 
-  if(WidePix[0])
-   MDFN_printf("[VDP2]  output pixels mixed again: %.1f%%(the rest copied from the 1x line); per 240 lines: comparing %.2f ms, sprite data of the rest %.2f ms\n", 100.0 * WidePix[1] / WidePix[0], WideT[5] / 1000.0 / fr, WideT[6] / 1000.0 / fr);
+ if(Lines[0])
+ {
+  const double fr = Lines[0] / 240.0;
+
+  MDFN_printf("[VDP2] output scale %u, %u threads: %llu lines, %llu with enlarged sprite rows; per 240 lines, all threads together: all %.2f ms, of which waiting for rows %.2f ms, widening %.2f ms, sprite data and window %.2f ms, mixing %.2f ms\n", OutScale, RThreadCount,
+	(unsigned long long)Lines[0], (unsigned long long)Lines[1], T[0] / 1000.0 / fr, T[1] / 1000.0 / fr, T[2] / 1000.0 / fr, T[3] / 1000.0 / fr, T[4] / 1000.0 / fr);
+
+  if(Pix[0])
+   MDFN_printf("[VDP2]  output pixels mixed again: %.1f%%(the rest copied from the 1x line); per 240 lines: comparing %.2f ms, sprite data of the rest %.2f ms\n", 100.0 * Pix[1] / Pix[0], T[5] / 1000.0 / fr, T[6] / 1000.0 / fr);
 
   if(RotHires)
-   MDFN_printf("[VDP2]  of comparing, drawing the rotation layer: %.2f ms per 240 lines\n", WideT[7] / 1000.0 / fr);
+   MDFN_printf("[VDP2]  of comparing, drawing the rotation layer: %.2f ms per 240 lines\n", T[7] / 1000.0 / fr);
  }
 }
 
 void VDP2REND_Kill(void)
 {
- if(RThread != NULL)
+ if(RThreads[0].Thread != NULL)
  {
-  WWQ(COMMAND_EXIT);
-  MThreading::Thread_Wait(RThread, NULL);
+  WWQ(COMMAND_EXIT, 0);
+
+  for(unsigned i = 0; i < RThreadCount; i++)
+  {
+   MThreading::Thread_Wait(RThreads[i].Thread, NULL);
+   RThreads[i].Thread = NULL;
+  }
 
   WideReport();
+  RThreadCount = 0;
  }
 
- if(WakeupSem != NULL)
+ for(unsigned i = 0; i < RThreadsMax; i++)
  {
-  MThreading::Sem_Destroy(WakeupSem);
-  WakeupSem = NULL;
+  if(RThreads[i].WakeupSem != NULL)
+  {
+   MThreading::Sem_Destroy(RThreads[i].WakeupSem);
+   RThreads[i].WakeupSem = NULL;
+  }
  }
 }
 
@@ -4927,7 +5468,7 @@ void VDP2REND_EndFrame(void)
 {
  const int64 ef_t0 = MDFN_UNLIKELY(PerfReport) ? Time::MonoUS() : 0;
 
- if(MDFN_UNLIKELY(OutScale > 1 || PerfReport))
+ if(MDFN_UNLIKELY(PerfReport))
  {
   static unsigned frames;
 
@@ -4936,26 +5477,30 @@ void VDP2REND_EndFrame(void)
    frames = 0;
    WideReport();
 
-   if(PerfReport)
-   {
-    static int64 last_t;
-    const int64 now = Time::MonoUS();
+   static int64 last_t;
+   const int64 now = Time::MonoUS();
 
-    if(last_t)
-    {
-     MDFN_printf("[PERF] 600 frames in %.2f s = %.1f fps; emulation thread per frame: waiting for VDP2 lines %.2f ms, in GPU renderer hooks %.2f ms of which waiting for the render thread's queue %.2f ms\n",
+   if(last_t)
+   {
+    MDFN_printf("[PERF] 600 frames in %.2f s = %.1f fps; emulation thread per frame: waiting for VDP2 lines %.2f ms, in GPU renderer hooks %.2f ms of which waiting for the render thread's queue %.2f ms\n",
 	(now - last_t) / 1000000.0, 600 * 1000000.0 / (now - last_t), PerfEndWaitUS / 600.0 / 1000.0, VDP1::HWR_EmuHookUS / 600.0 / 1000.0, VDP1::HWR_EmuWaitUS / 600.0 / 1000.0);
-    }
-    last_t = now;
-    PerfEndWaitUS = 0;
-    VDP1::HWR_EmuHookUS = 0;
-    VDP1::HWR_EmuWaitUS = 0;
-    memset(WideT, 0, sizeof(WideT));
-    memset(WideLines, 0, sizeof(WideLines));
-    memset(WidePix, 0, sizeof(WidePix));
+   }
+   last_t = now;
+   PerfEndWaitUS = 0;
+   VDP1::HWR_EmuHookUS = 0;
+   VDP1::HWR_EmuWaitUS = 0;
+
+   for(unsigned i = 0; i < RThreadCount; i++)
+   {
+    memset(Renderers[i].WideT, 0, sizeof(Renderers[i].WideT));
+    memset(Renderers[i].WideLines, 0, sizeof(Renderers[i].WideLines));
+    memset(Renderers[i].WidePix, 0, sizeof(Renderers[i].WidePix));
    }
   }
  }
+
+ if(RThreadCount > 1 && DrawCounter.load(std::memory_order_relaxed) > 1)
+  WakeSleeping();
 
  while(MDFN_UNLIKELY(DrawCounter.load(std::memory_order_acquire) != 0))
  {
@@ -5018,7 +5563,7 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32 crt_line, const bool fi
   if(crt_line == bwthresh)
   {
    WWQ(COMMAND_SET_BUSYWAIT, true);
-   MThreading::Sem_Post(WakeupSem);
+   MThreading::Sem_Post(RThreads[0].WakeupSem);
   }
   else if(crt_line < bwthresh)
   {
@@ -5027,10 +5572,14 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32 crt_line, const bool fi
    else if((wdcq + 1) >= 64 && DoWakeupIfNecessary)
    {
     //printf("Post Wakeup: %3d --- crt_line=%3d\n", wdcq + 1, crt_line);
-    MThreading::Sem_Post(WakeupSem);
+    MThreading::Sem_Post(RThreads[0].WakeupSem);
     DoWakeupIfNecessary = false;
    }
   }
+
+  // More to do than one thread is keeping up with?
+  if(RThreadCount > 1 && wdcq >= 8)
+   WakeSleeping();
 
   NextOutLine = crt_line + 1;
  }
@@ -5064,63 +5613,16 @@ void VDP2REND_Write16_DB(uint32 A, uint16 DB)
 
 void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_only, uint16 (&rr)[0x100], uint16 (&cr)[2048], uint16 (&vr)[262144])
 {
- while(MDFN_UNLIKELY(WQ_InCount.load(std::memory_order_acquire) != 0))
-  Time::SleepMS(1);
+ WQ_Drain();
  //
+ // The threads all have the same state now.
  //
- //
- SFORMAT StateRegs[] =
- {
-  SFVAR(Clock28M),	// DUBIOUS
-
-  SFVAR(MosaicVCount),
-
-  SFVAR(VCLast),
-
-  SFVAR(YCoordAccum),
-  SFVAR(MosEff_YCoordAccum),
-
-  SFVAR(CurXScrollIF),
-  SFVAR(CurYScrollIF),
-  SFVAR(CurXCoordInc),
-  SFVAR(CurLSA),
-
-  SFVAR(NBG23_YCounter),
-  SFVAR(MosEff_NBG23_YCounter),
-
-  SFVAR(CurBackTabAddr),
-  SFVAR(CurBackColor),
-
-  SFVAR(CurLCTabAddr),
-  SFVAR(CurLCColor),
-
-  // XStart and XEnd can be modified by line window processing.
-  SFVAR(Window->XStart, 2, sizeof(*Window), Window),
-  SFVAR(Window->XEnd, 2, sizeof(*Window), Window),
-  SFVAR(Window->CurXStart, 2, sizeof(*Window), Window),
-  SFVAR(Window->CurXEnd, 2, sizeof(*Window), Window),
-  SFVAR(Window->CurLineWinAddr, 2, sizeof(*Window), Window),
-
-  SFEND
- };
-
- // Calls to RegsWrite() should go before MDFNSS_StateAction(), and before memcpy() to VRAM and CRAM.
- if(load)
- {
-  for(unsigned i = 0; i < 0x100; i++)
-  {
-   RegsWrite(i << 1, rr[i]);
-  }
- }
-
- MDFNSS_StateAction(sm, load, data_only, StateRegs, "VDP2REND");
+ Renderers[0].StateAction(sm, load, data_only, rr, cr, vr);
 
  if(load)
  {
-  memcpy(VRAM, vr, sizeof(VRAM));
-  memcpy(CRAM, cr, sizeof(CRAM));
-
-  RecalcColorCache();
+  for(unsigned i = 1; i < RThreadCount; i++)
+   Renderers[i].CopyState(Renderers[0]);
  }
 }
 

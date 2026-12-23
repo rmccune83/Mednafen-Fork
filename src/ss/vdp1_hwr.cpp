@@ -382,6 +382,7 @@ static struct
 
 static MThreading::Sem* QSpaceSem = nullptr;
 static MThreading::Sem* PresentSem = nullptr;
+static std::atomic<int> PresentWaiting;	// Number of threads waiting for PresentSem, more or less.
 static std::atomic<uint64> PresentProgress;	// Sequence number of the output copy the render thread is on(upper 32 bits), and how many lines of it are ready.
 enum : unsigned { PresentBands = 8, PresentBandLines = 256 / PresentBands };
 static std::vector<uint16> PresentBuf[2];	// 352 * Scale by 256 * Scale words; sequence number & 1 selects.
@@ -1256,14 +1257,17 @@ const uint16* HWR_DisplayRows(const uint32 seq, const unsigned line, unsigned* s
  if(PresentProgress.load(std::memory_order_acquire) < need)
  {
   const int64 deadline = Time::MonoUS() + 1000000;
+  bool ready;
 
-  while(PresentProgress.load(std::memory_order_acquire) < need)
-  {
-   if(Time::MonoUS() >= deadline)
-    return nullptr;
+  PresentWaiting.fetch_add(1);
 
+  while(!(ready = (PresentProgress.load(std::memory_order_acquire) >= need)) && Time::MonoUS() < deadline)
    MThreading::Sem_TimedWait(PresentSem, 1);
-  }
+
+  PresentWaiting.fetch_sub(1);
+
+  if(!ready)
+   return nullptr;
  }
 
  const unsigned slot = seq & 1;
@@ -4760,6 +4764,13 @@ static void RT_SetTarget(const unsigned which, const bool new_epoch)
  glBindTexture(HGL_TEXTURE_2D, GLTex);
 }
 
+// Wakes up all of the threads that wait for the output copy.
+static void RT_PresentPost(void)
+{
+ for(int i = std::max<int>(1, PresentWaiting.load()); i > 0; i--)
+  MThreading::Sem_Post(PresentSem);
+}
+
 //
 // Makes the output copy of a framebuffer, and brings the part of it that can be displayed over to this side.
 //
@@ -4863,7 +4874,7 @@ static void RT_Present(const unsigned which, const uint32 seq)
 
    lines_done = (i + 1) * PresentBandLines;
    PresentProgress.store(((uint64)seq << 32) | lines_done, std::memory_order_release);
-   MThreading::Sem_Post(PresentSem);
+   RT_PresentPost();
   }
   glBindBuffer(HGL_PIXEL_PACK_BUFFER, 0);
   glViewport(0, 0, FBW * Scale, FBH * Scale);
@@ -4882,7 +4893,7 @@ static void RT_Present(const unsigned which, const uint32 seq)
  {
   PresentBufSeq[slot] = 0;
   PresentProgress.store(((uint64)seq << 32) | FBH, std::memory_order_release);
-  MThreading::Sem_Post(PresentSem);
+  RT_PresentPost();
  }
 }
 

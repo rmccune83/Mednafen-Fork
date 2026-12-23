@@ -440,5 +440,15 @@ uint64 Thread_SetAffinity(Thread* thread, uint64 mask)
  return ret;
 }
 
+unsigned CPU_Count(void) noexcept
+{
+ SYSTEM_INFO si;
+
+ memset(&si, 0, sizeof(si));
+ GetSystemInfo(&si);
+
+ return (si.dwNumberOfProcessors > 0) ? si.dwNumberOfProcessors : 1;
+}
+
 }
 }

@@ -1582,7 +1582,7 @@ static void MDFN_COLD InitCommon(unsigned cpucache_emumode, unsigned horrible_ha
   if(rotation_hires)
    MDFN_printf(_("VDP2 rotation layers at the output resolution: Enabled\n"));
 
-  VDP2::SetGetVideoParams(MDFNGameInfo, correct_aspect, sls, sle, h_overscan, h_blend, out_scale, rotation_hires);
+  VDP2::SetGetVideoParams(MDFNGameInfo, correct_aspect, sls, sle, h_overscan, h_blend, out_scale, rotation_hires, MDFN_GetSettingUI("ss.vdp2.threads"));
  }
 
  MDFN_printf("\n");
@@ -2553,6 +2553,8 @@ static const MDFNSetting SSSettings[] =
  { "ss.vdp1.sprite_filter", MDFNSF_NOFLAGS, gettext_noop("Smooth the edges in sprites when the VDP1 resolution multiplier is above 1."), gettext_noop("Slanted and curved edges in a sprite's artwork are stairs of large square pixels in an enlarged picture.  With this on, the corners of the stairs are cut off or filled in, using only colors that the sprite or what's next to it already has; nothing is blurred.  Sprites that aren't zoomed are treated together, so characters put together from many small sprites are smooth across the joins; zoomed, rotated and distorted sprites, which includes the textured polygons of 3D games, are treated one by one.  Meshes and background layers aren't affected.  An enhancement, not what the hardware does; the emulated system is not affected.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
 
  { "ss.vdp2.rotation_hires", MDFNSF_NOFLAGS, gettext_noop("Draw the VDP2's rotation layers at the full output resolution when the VDP1 resolution multiplier is above 1."), gettext_noop("The rotation layers(RBG0 and RBG1) are what games use for ground, water and sky that stretch to the horizon, and for backgrounds that turn and zoom.  The VDP2 takes one sample of a layer's map per original pixel, and leaves out most of the map's detail in the distance; an enlarged picture only makes those pixels bigger.  With this on, a sample is taken for every pixel of the enlarged picture, with the perspective worked out in between the original lines and pixels.  Nothing is smoothed or made up, but close to the viewer, where one pixel of the map covers many of the screen, there's little to gain.  Makes the VDP2 rendering thread do more work.  An enhancement, not what the hardware does; the emulated system is not affected.  Takes effect when a game is loaded."), MDFNST_BOOL, "0" },
+
+ { "ss.vdp2.threads", MDFNSF_NOFLAGS, gettext_noop("Number of VDP2 rendering threads when the VDP1 resolution multiplier is above 1."), gettext_noop("The lines of the enlarged picture are shared out among this many threads.  More threads are faster when the VDP2 renderer is what limits the speed, and keep more of the processor busy.  The picture is the same with any number of them, except that some lines in the 640 and 704 pixels wide modes could differ in a game that uses vertical cell scroll on NBG1 there; none is known.  0 chooses a number that suits the processor: one for every two logical processors, at most 4.  At the original resolution one thread is always used.  Takes effect when a game is loaded."), MDFNST_UINT, "1", "0", "8" },
 
  { "ss.affinity.vdp2", MDFNSF_NOFLAGS, gettext_noop("VDP2 rendering thread CPU affinity mask."), gettext_noop("Set to 0 to disable changing affinity."), MDFNST_UINT, "0", "0x0000000000000000", "0xFFFFFFFFFFFFFFFF" },
 

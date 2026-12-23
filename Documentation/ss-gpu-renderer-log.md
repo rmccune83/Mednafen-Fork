@@ -18,7 +18,7 @@ Standing requirements:
 | M1 | Proof of concept: GPU polygons at 1x, compared against software | Done on Windows (MSYS2 MINGW64): identity checks pass, mismatches classified. Linux: compiles (2026-12-15, WSL2), not run. |
 | M2 | Full 16bpp primitive set at 1x | Done on Windows (MSYS2 MINGW64, one GPU): exact match in five games. Linux: compiles (2026-12-15), not run; other GPUs not tried; speed not measured. Scaled-coordinate experiment for M4 tried at 4x (see the M2 follow-up). |
 | M3 | Framebuffer lifecycle (swap, erase, CPU writes, aborts) | First version on Windows: enlarged framebuffers are kept across passes and re-seeded from the software one whenever it has changed. CPU writes during a pass and aborted passes still lose the pass. |
-| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Polygon edges can be kept from wobbling (`ss.vdp1.subpixel`, off by default, 2026-12-22), and the edges in sprites smoothed (`ss.vdp1.sprite_filter`, off by default, 2026-12-22). Sprites the game does not zoom are enlarged to exact blocks (2026-12-22; last entry). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
+| M4 | Nx output through VDP2 | Working on Windows (`ss.vdp1.scale`), including interlaced and 704-wide modes; full speed at 4x in Sonic R and Burning Rangers on an Intel UHD laptop, not in a 704 x 480 interlaced game (2x is). Opaque sprites and polygons can be drawn as triangles (`ss.vdp1.triangles`; default on at first, off and labelled experimental since 2026-12-04 for known faults), the rest line by line. Polygon edges can be kept from wobbling (`ss.vdp1.subpixel`, off by default, 2026-12-22), and the edges in sprites smoothed (`ss.vdp1.sprite_filter`, off by default, 2026-12-22). Sprites the game does not zoom are enlarged to exact blocks (2026-12-22). The enlarged picture can be drawn by several threads, 1.2 to 5 times as fast where the VDP2 renderer was the limit (`ss.vdp2.threads`, default 1, 2026-12-22; last entry). Savestates identical to the software renderer's. Rotated and 8bpp framebuffers and the gradation mode fall back to the software framebuffer. |
 | M5 | Selection and fallback hardening | Not started |
 | M6 | Optional: 8bpp modes, double-interlace, GPU-side VDP2 mixing | Not started |
 | L1 | libretro port, first step: the renderer in `beetle-saturn-libretro` at 1x | Done on Windows (MinGW, AMD RX 9070 XT), as a separate core "Beetle Saturn HW" (`mednafen_saturn_hw`): exact match against the software VDP1 in four games and the BIOS, also with all write modes forced; savestates and frames identical to the unmodified core. Not yet built on Linux; no enlarged output yet. |
@@ -1585,3 +1585,87 @@ It needs `ss.vdp1.renderer opengl` and `ss.vdp1.scale` 2 or above, like the othe
 - The picture in motion. Only stills were looked at.
 - The Linux build, other processors, and speed on the Intel laptop, where the VDP2 thread was already the limit in Zen Nihon Pro Wres.
 - Values in between coefficients that vary, other than by eye in the games above.
+
+---
+
+## VDP2 speed: several rendering threads, unchanged pixels reused (`ss.vdp2.threads`)
+
+**Date:** 2026-12-22
+**Status:** done on Windows (MSYS2 MINGW64, Ryzen 7 9850X3D), not committed. On Linux it builds, and the renderer passes the random test there, but no game was run. Not ported to the libretro core.
+
+With an enlarged picture, the VDP2 renderer on the CPU is what limits the speed, not the GPU. This makes it faster without changing any pixel. It was chosen over a Vulkan backend, which would have left this limit where it is.
+
+### How it works
+
+- **Several threads.** Each rendering thread has its own complete copy of the VDP2's state and goes through the whole command queue. Whichever thread reaches a line first draws it. The others only work out what carries over to later lines (`SkipLine()`: scroll, window and mosaic counters).
+- **Setting.** `ss.vdp2.threads` is 0 to 8. The default is 1, as before the change: more threads have to be asked for (changed from 0 on 2026-12-23, at the user's request). 0 takes one for every two logical processors, at most 4. More than 4 gained nothing on this machine. At scale 1 and with the software VDP1, one thread is used, as before.
+- **Unchanged pixels are left alone.** An output pixel depends only on its place in the line, its sprite word and the layers' entries there. Pixels for which none of that differs from the output row above keep their value. Rows are compared 16 words at a time (SSE2, with a plain C++ version for other processors).
+- **Rotation layers** (`rotation_hires`): layers are only drawn where the map coordinates moved from one row to the next, and coordinates are worked out with constant divisions.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/vdp2_render.cpp` | The renderer's state is now a `LineRenderer`, one for each thread; queue with one read position per thread; `TakeLine()`, `SkipLine()`, `SetThreadCount()`; `WideGather()` and `WideRotGather()` compare with the row above. |
+| `src/ss/vdp1_hwr.cpp`, `.h` | Several threads can wait for the enlarged sprite rows. |
+| `src/MThreading.h`, `src/mthreading/*` | `CPU_Count()`. |
+| `src/ss/ss.cpp`, `src/ss/vdp2.cpp`, `.h`, `src/ss/vdp2_render.h` | The setting. |
+
+### Results: same picture, same emulation
+
+"Old" is the build from before this change (b79ca94).
+
+| Check | Result |
+|---|---|
+| Random test, 2,400 set-ups, NTSC and PAL, with 1, 2, 4, 8 and changing numbers of threads (6,323 results each) | Identical, apart from the lines described under "Known limits" |
+| The same with 300 set-ups, allowed only 2 logical processors | Identical |
+| The same on Linux (GCC 15.2, WSL2), 400 set-ups | Identical |
+| ThreadSanitizer on Linux, 360 set-ups, 3, 4, 8 and changing numbers of threads | No races (one found and fixed before, see below) |
+| The older random test of the rotation layers against 1x, set-ups 3000 to 5999, 4 threads | No wrong pixels |
+| Games, final build: 9 scenes from 6 games (Sonic R, Street Racer, Zen Nihon Pro Wres, Burning Rangers, Waku Waku 7, Tactics Formula), 32 combinations of scene and settings, each with the same button presses and three states loaded during play | All 480 screenshots and 480 states identical |
+| Games, final build with the default of one thread (2026-12-23): 8 scenes from 5 games (the above without Tactics Formula), each at 4x, 4x with `rotation_hires` and 8x with `rotation_hires` | All 360 screenshots and 360 states identical |
+| Games, build before the last speed fix: 75 combinations, 10 scenes of the same games, scales 1 to 8, software and OpenGL, `rotation_hires`, `mesh_blend`, `sprite_filter`, `subpixel`, `h_blend`, rewind's state saving | All identical. One run had differed because a key was pressed during it; repeated 8 times, identical |
+
+The random test is a separate program that feeds the same random registers, memory, maps and sprite rows to the old and the new renderer, and compares hashes of all output pixels and of the saved state. It is not in the repository.
+
+### Results: speed
+
+Frames per second, unthrottled, `fill_gaps` on, old and new in turns. "Automatic" is `ss.vdp2.threads 0`, which used 4 threads here; "1 thread" is the default.
+
+| Scene | Old | New, automatic | New, 1 thread |
+|---|---|---|---|
+| Sonic R, 4x, `rotation_hires` | 76 | 163 | 79 |
+| Sonic R, 8x, `rotation_hires` | 33 | 124 | 40 |
+| Street Racer, 1 player, 4x, `rotation_hires` | 51 | 147 | 51 |
+| Street Racer, 1 player, 8x, `rotation_hires` | 20 | 76 | 21 |
+| Street Racer, 4 players, 8x, `rotation_hires` | 17 | 87 | 26 |
+| Sonic R, 8x | 69 | 160 | 100 |
+| Zen Nihon Pro Wres (704 x 480 interlaced), 8x | 33 | 60 | 38 |
+| Sonic R, 4x * | 164 | 214 | 173 |
+| Zen Nihon Pro Wres, 4x * | 92 | 110 | 95 |
+| Burning Rangers, 8x * | 86 | 141 | 113 |
+| Street Racer, 4 players, 8x * | 98 | 174 | 128 |
+| Waku Waku 7, 8x * | 191 | 188 | 193 |
+| Sonic R, 1x * | 219 | 221 | 219 |
+| Sonic R, software VDP1 * | 216 | 215 | 221 |
+
+\* Measured with the build before the last speed fix, which only concerns `rotation_hires`.
+
+The machine's own speed varied by up to a third during the day, so only numbers in the same row can be compared. Restricted to 8 of its 16 logical processors, one-player Street Racer at 4x with `rotation_hires` ran at 51, 107, 126 and 149 fps with 1, 2, 3 and 4 threads (old build: 51), and Zen Nihon Pro Wres at 4x at 91, 104, 109 and 108 (old: 88).
+
+### Findings
+
+- **ThreadSanitizer found a mistake that no comparison had shown.** `SetThreadCount()` lowered the number of threads while the first thread could still have lines to draw, which it might then have drawn a second time. The number is only set when a game is loaded, with nothing in the queue, so it could not happen in play. The queue is now emptied first.
+- **Comparing costs time where everything moves.** In one-player Street Racer at 4x with `rotation_hires`, the new code on one thread was at first slower than the old (40 against 51 fps). Building the comparison masks with fewer instructions fixed it.
+- **Comparing two runs of a game needs care.** States have to be loaded at the same frame of the emulated session. Otherwise, with `ss.vdp1.subpixel` on, some polygons differed between two runs of the old build, up to about 290 frames after loading; probably data that the option keeps from before the load (not looked into). A key pressed while the emulator's window has the focus also changes the run.
+
+### Known limits
+
+- **One case where the number of threads can matter.** In the high resolution modes (640 or 704 wide), vertical cell scroll of NBG1 uses values that Mednafen's renderer does not fetch in those modes: it reads what the line before left in its buffer, at 1x as well. Lines like that are all drawn by the first thread, but with several threads, the first one after other lines can come out differently. In the random test this was 5 to 11 of 250 such places. No game doing this is known. `ss.vdp2.threads 1`, the default, avoids it.
+- These same lines, when enlarged, now use the leftovers of the 1x line. In the old build they depended on which pixels had been mixed again.
+- More threads mean more processor load in total, since each one keeps up the whole state.
+
+### Not verified
+
+- Games on Linux, and other processors. The Intel laptop was only imitated, by allowing 8 of the 16 logical processors here.
+- Rewinding by hand. State loading during play and the per-frame state saving of the rewind function were covered.

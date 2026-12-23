@@ -54,6 +54,9 @@ void Thread_Wait(Thread *thread, int *status);
 uintptr_t Thread_ID(void);
 uint64 Thread_SetAffinity(Thread* thread, uint64 mask) MDFN_COLD;
 
+// Number of logical processors, at least 1.
+unsigned CPU_Count(void) noexcept MDFN_COLD;
+
 //
 // Mutexes
 //
