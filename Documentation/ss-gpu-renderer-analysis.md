@@ -348,6 +348,7 @@ A first version of both exists; the milestone log has the details and the measur
 - **Settings:** `ss.vdp1.scale` and `ss.vdp1.fill_gaps`.
 - **Corner positions:** whole original pixels, as the game gives them, unless `ss.vdp1.subpixel` is on (2026-12-22). That option recovers the fractions from the games' SH-2 calculations; see the milestone log.
 - **Sprite artwork:** enlarged as it is, unless `ss.vdp1.sprite_filter` is on (2026-12-22). That option smooths the edges in it by choosing between neighbouring framebuffer words, so the VDP2 renderer needs no changes; see the milestone log.
+- **Rotation layers (RBG0, RBG1):** one sample per original pixel, unless `ss.vdp2.rotation_hires` is on (2026-12-22). That option samples their maps for every output pixel, in the VDP2 renderer's enlarged mix, on the CPU; see the milestone log.
 
 ### Gaps at higher resolution
 

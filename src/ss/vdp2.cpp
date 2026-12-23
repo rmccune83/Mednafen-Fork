@@ -545,6 +545,10 @@ static INLINE int32 AddHCounter(const sscpu_timestamp_t event_timestamp, int32 c
 
       r.KAstAccum = rp.KAstAccum;
       r.DKAx = rp.DKAx;
+
+      r.dXspL = ((int64)rp.RotMatrix[0] * rp.DXst + (int64)rp.RotMatrix[1] * rp.DYst) >> 10;
+      r.dYspL = ((int64)rp.RotMatrix[3] * rp.DXst + (int64)rp.RotMatrix[4] * rp.DYst) >> 10;
+      r.DKAst = rp.DKAst;
      }
     }
     //printf("%d, 0x%08x(%f) 0x%08x(%f)\n", VCounter, RotParams[0].KAstAccum >> 10, (int32)RotParams[0].DKAst / 1024.0, RotParams[1].KAstAccum >> 10, (int32)RotParams[1].DKAst / 1024.0);
@@ -901,14 +905,14 @@ void Init(const bool IsPAL, const uint64 affinity)
  VDP2REND_Init(IsPAL, affinity);
 }
 
-void SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale)
+void SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale, const bool rotation_hires)
 {
  if(PAL)
   gi->fps = 65536 * 256 * (1734687500.0 / 61 / 4 / 455 / ((313 + 312.5) / 2.0));
  else
   gi->fps = 65536 * 256 * (1746818181.8 / 61 / 4 / 455 / ((263 + 262.5) / 2.0));
 
- VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend, out_scale);
+ VDP2REND_SetGetVideoParams(gi, caspect, sls, sle, show_h_overscan, dohblend, out_scale, rotation_hires);
 }
 
 void Kill(void)

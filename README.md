@@ -129,11 +129,12 @@ The 42 tools, their arguments and their limits are in [Documentation/mcp-server.
 | `ss.vdp1.mesh_blend` | 0 or 1 | `0` | Draws mesh shadows and see-through effects half-transparent. |
 | `ss.vdp1.subpixel` | 0 or 1 | `0` | Keeps the edges of moving polygons from stepping and wobbling in the enlarged picture. |
 | `ss.vdp1.sprite_filter` | 0 or 1 | `0` | Smooths the stair-stepped edges in enlarged sprites. |
+| `ss.vdp2.rotation_hires` | 0 or 1 | `0` | Draws ground, water and other rotating VDP2 backgrounds at the full output resolution. |
 | `video.deinterlacer` | `weave`, `bob`, `bob_offset`, `blend`, `blend_rg`, `adaptive` | `adaptive` | Deinterlacing for interlaced video. Upstream's default is `weave`. |
 | `mcp.enable` | 0 or 1 | `0` | Starts the MCP debug server on 127.0.0.1. Takes effect at startup. |
 | `mcp.port` | 1 to 65535 | `8765` | The MCP server's TCP port. |
 
-The `ss.vdp1` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend`, `subpixel` and `sprite_filter` only have an effect with `renderer opengl` and `scale` 2 or above.
+The `ss.vdp1` and `ss.vdp2` settings take effect when a game is loaded. `fill_gaps`, `triangles`, `mesh_blend`, `subpixel`, `sprite_filter` and `rotation_hires` only have an effect with `renderer opengl` and `scale` 2 or above.
 
 Example:
 
@@ -216,6 +217,7 @@ At scale 1, the GPU renderer's output matched the software VDP1 exactly in Zen N
 - Triangle drawing has known faults in some games and is off by default.
 - Enlarged polygon edges step or wobble while moving unless `ss.vdp1.subpixel` is on, because the Saturn gives polygon corners as whole original pixels. With it on, normal and scaled sprites still move in whole original pixels, and a few stray dots can appear in the first frames after a state is loaded.
 - With `ss.vdp1.sprite_filter` on, zoomed sprites whose pattern has rows cut short by end codes are not smoothed, and joins between zoomed sprites can still show steps.
+- `ss.vdp2.rotation_hires` is work for the CPU. On a fast desktop, 4x ran at full speed in the games tried; 8x did not in Street Racer, and only just did in Sonic R. The other VDP2 backgrounds are not redrawn at the higher resolution.
 - Horizontal blend (`ss.h_blend`) is not applied above scale 1.
 - The light gun crosshair is not adapted to enlarged output.
 - If the CPU writes to a framebuffer during a drawing pass, or a pass is aborted, that framebuffer is shown from the software renderer until the next complete pass into it.

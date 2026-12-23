@@ -50,7 +50,7 @@ static bool DoHBlend;
 //
 static unsigned OutScale = 1;
 enum : unsigned { OutScaleMax = 8 };
-static int64 WideT[7];	// Microseconds: all of DrawLine(), waiting for the enlarged sprite rows, widening, sprite + window, mixing.
+static int64 WideT[8];	// Microseconds: all of DrawLine(), waiting for the enlarged sprite rows, widening, sprite + window, mixing, comparing, sprite data, rotation layer.
 static uint64 WideLines[2];	// Lines drawn, lines drawn with enlarged sprite rows.
 static uint64 WidePix[2];	// Output pixels in rows with enlarged sprite data, and of those, how many had to be mixed.
 static bool OutScaleSplit;
@@ -496,6 +496,91 @@ static struct
  };
  alignas(16) uint8 lc[704 * OutScaleMax];
 } LB;
+
+//
+// "ss.vdp2.rotation_hires": the rotation layers(RBG0, RBG1) with a sample of their maps for each output pixel of the enlarged
+// mix, instead of one per original pixel.  What DrawLine() needs for it is kept here, as the line buffers above share memory
+// with what the rotation layers are drawn from.
+//
+static bool RotHires;
+
+enum { WR_XSP = 0, WR_YSP, WR_XP, WR_YP, WR_DX, WR_DY, WR_KX, WR_KY, WR_COUNT };
+
+struct WideRotLine
+{
+ int32 v[WR_COUNT];	// As in RotVars.
+ uint32 KA, DKAx;	// Coefficient table position at the left edge, and per original pixel.  .10
+};
+
+struct WideRotLayer
+{
+ RotVars rotv[2];
+ uint8 ab[352];		// Rotation parameter set used, and whether the coefficient says transparent, per original pixel.
+ uint8 tp[352];
+ bool any_tp;
+
+ WideRotLine line[2][2];	// [parameter set][this line, the next line]
+ bool used[2];
+ bool uniform;		// One parameter set and one coefficient for the whole line.
+ int32 k[2][2][352 + 1];	// Coefficients: [parameter set][this line, the next line][original pixel], only [0] if uniform.
+
+ void (*draw)(WideRotLayer* wl);
+ uint32 pix_base_or;
+ uint32 prio_max;	// Highest priority a pixel of the layer can have, as in bits 8 ... 15 of a line buffer entry.
+ uint8 sf_layer;	// For MakeSFCodeLUT().
+ uint8 win_layer;
+ uint64* buf;		// Line buffer.
+
+ //
+ // Per original pixel(of the possibly doubled line):
+ //
+ uint64 win[704][2];	// What the windows do to the layer, as WideWinMask; coefficient transparency, too.
+ uint64 ref[704];	// The original resolution line's entries.
+
+ uint64 row[704 * OutScaleMax];	// The current output row.
+};
+
+static struct
+{
+ // From SetupRotVars().
+ bool bank_tab[4];
+ bool perdot;
+
+ WideRotLayer layer[2];		// RBG0, RBG1
+ WideRotLayer* act[2];		// Those with anything to draw enlarged on the current line.
+ unsigned act_count;		// Everything below is only valid if there are any.
+
+ uint32 prio_max;	// Highest of the layers' prio_max.
+
+ //
+ // Per original pixel(of the possibly doubled line):
+ //
+ uint8 sw[704];		// Sprite window bit of the original resolution line.
+ bool vis[704];		// The layers can make a difference here with the original line's sprite pixel.
+ uint8 top_prio[704];	// Highest priority of the other scroll layers, as in bits 8 ... 15 of an entry...
+ bool top_hides[704];	// ...and whether that pixel hides the rotation layers when it's the topmost one.
+ bool wide_sw;		// Use the enlarged sprite data's sprite window bit.
+
+ //
+ // For one output row.  Runs of output pixels to draw the layers for: first, and one past the last.  Then, for the layer
+ // being drawn, map coordinates and parameter set(not if uniform) by output pixel.
+ //
+ uint16 runs[704 * 2][2];
+ unsigned run_count;
+ uint32 ix[704 * OutScaleMax];
+ uint32 iy[704 * OutScaleMax];
+ uint8 p[704 * OutScaleMax];
+ //
+ // Original pixels of the row to look at output pixel by output pixel: those where the sprite data is the original
+ // resolution line's but the layers may differ, and those with different sprite data(and whether the layers can make a
+ // difference there).
+ //
+ uint16 layer_cells[704];
+ uint16 other_cells[704];
+ bool other_need[704];
+} WideRot;
+
+enum : int32 { WideRotNoCoeff = -0x7FFFFFFF - 1 };	// Coefficient with the MSB(transparent, or use the other parameter set) set.
 
 // ColorOffsEn, etc. ?...hmm, discrepancy with ColorCalcEn and LineColorEn...
 enum
@@ -1287,6 +1372,7 @@ static void GetWinRotAB(void)
 //
 static struct
 {
+ uint64 spr[704];	// Only for lines without enlarged sprite data.
  uint64 rbg0[704];
  uint64 nbg[4][704];
  uint8 lc[704];
@@ -1294,15 +1380,16 @@ static struct
 
 static struct
 {
- uint16 word[704 * OutScaleMax];
- uint16 i[704 * OutScaleMax];
- uint16 j[704 * OutScaleMax];
+ // One more than can be listed; see WideRotGather().
+ uint16 word[704 * OutScaleMax + 1];
+ uint16 i[704 * OutScaleMax + 1];
+ uint16 j[704 * OutScaleMax + 1];
  uint32 out[704 * OutScaleMax];
 
  // Output pixels with the same 1x pixel and sprite word as an entry listed just before them in the same row: where
  // they go, and which entry.
- uint16 dup_j[704 * OutScaleMax];
- uint16 dup_m[704 * OutScaleMax];
+ uint16 dup_j[704 * OutScaleMax + 1];
+ uint16 dup_m[704 * OutScaleMax + 1];
  unsigned dup_count;
 } WideComp;
 
@@ -1430,8 +1517,8 @@ static unsigned (*const WideGatherTab[OutScaleMax - 1][2])(const uint16*, const 
  { WideGather<8, false>, WideGather<8, true> },
 };
 
-// What ApplyWin() would do to the sprite layer's pixels, as AND masks, per pixel and sprite window bit.
-static void MakeWinMasks(const unsigned wlayer, const unsigned w)
+// What ApplyWin() would do to a layer's pixels, as AND masks, per pixel and sprite window bit.
+static void MakeWinMasks(const unsigned wlayer, const unsigned w, uint64 (*const out)[2])
 {
  unsigned x = 0;
 
@@ -1481,15 +1568,15 @@ static void MakeWinMasks(const unsigned wlayer, const unsigned w)
 
   for(; MDFN_LIKELY(x < bound); x++)
   {
-   WideWinMask[x][0] = masks[0];
-   WideWinMask[x][1] = masks[1];
+   out[x][0] = masks[0];
+   out[x][1] = masks[1];
   }
 
   x = std::max<unsigned>(x, WinPieces[piece]);
  }
 
  for(; x < w; x++)
-  WideWinMask[x][0] = WideWinMask[x][1] = ~(uint64)0;
+  out[x][0] = out[x][1] = ~(uint64)0;
 }
 
 static void ApplyWin(const unsigned wlayer, uint64* buf)
@@ -2184,6 +2271,12 @@ static void SetupRotVars(const T* rs, const unsigned rbg_w)
   //
   if(CRKTE)
    bank_tab[0] = bank_tab[1] = bank_tab[2] = bank_tab[3] = true;
+
+  if(MDFN_UNLIKELY(RotHires))
+  {
+   memcpy(WideRot.bank_tab, bank_tab, sizeof(bank_tab));
+   WideRot.perdot = !perdot_mask;
+  }
   //
   //
   LB.rotv[0].use_coeff = (bool)(KTCTL[0] & 0x1);
@@ -2335,6 +2428,530 @@ static void RBGPP(const unsigned layer, uint64* buf, const unsigned rbg_w)
   Doubleize(buf, rbg_w);
 
  ApplyWin(layer, buf);
+}
+
+//
+// Enlarged rotation layer.
+//
+
+// The coefficient at a table position, as SetupRotVars() reads it.
+static INLINE int32 WideRotReadCoeff(const unsigned p, const uint32 accum, const bool per_line)
+{
+ const uint32 addr = GetCoeffAddr(p, accum);
+ uint32 coeff = 0;
+
+ if(per_line || WideRot.bank_tab[addr >> 16])
+  coeff = ReadCoeff(p, addr);
+
+ return ((int32)coeff < 0) ? (int32)WideRotNoCoeff : (int32)sign_x_to_s32(24, coeff);
+}
+
+//
+// Coefficient in between two others, f = 0 ... 1.  Stays at the first one if the second is unusable, or so different that
+// something begins or ends there.
+//
+// In perspective, the scale is in proportion to the distance, whose reciprocal changes evenly over the screen.  For other
+// uses neighbors are close, and it makes no difference.
+//
+static INLINE int32 WideRotMixCoeff(const int32 a, const int32 b, const double f, const bool is_position)
+{
+ if(a == b || f <= 0 || a == WideRotNoCoeff || b == WideRotNoCoeff)
+  return a;
+
+ if(is_position)	// Coefficient replaces Xp; .8
+  return (std::abs(b - a) > (16 << 8)) ? a : (int32)(a + (b - a) * f);
+
+ if(!a || !b || (a ^ b) < 0)
+  return a;
+
+ const int32 aa = std::abs(a), ab = std::abs(b);
+
+ if(std::max<int32>(aa, ab) / 4 > std::min<int32>(aa, ab))
+  return a;
+
+ return (int32)((double)a * b / (b + f * ((double)a - b)));
+}
+
+static INLINE bool WideRotSmooth(const int64 d1, const int64 d2)
+{
+ return std::abs(d1 - d2) <= (std::max<int64>(std::abs(d1), std::abs(d2)) / 2 + 16);
+}
+
+static INLINE void WideRotGetLine(const VDP2Rend_LIB& lib, const unsigned p, WideRotLine* l)
+{
+ const auto& r = lib.rv[p];
+
+ l->v[WR_XSP] = r.Xsp;
+ l->v[WR_YSP] = r.Ysp;
+ l->v[WR_XP] = r.Xp;
+ l->v[WR_YP] = r.Yp;
+ l->v[WR_DX] = r.dX;
+ l->v[WR_DY] = r.dY;
+ l->v[WR_KX] = r.kx;
+ l->v[WR_KY] = r.ky;
+ l->KA = r.KAstAccum;
+ l->DKAx = r.DKAx;
+}
+
+static INLINE void WideRotPredict(const VDP2Rend_LIB& lib, const unsigned p, const WideRotLine& l, WideRotLine* next)
+{
+ *next = l;
+ next->v[WR_XSP] += lib.rv[p].dXspL;
+ next->v[WR_YSP] += lib.rv[p].dYspL;
+ next->KA += lib.rv[p].DKAst;
+}
+
+// Did the game change the parameters between the line before this one and this one?
+static INLINE bool WideRotChanged(const unsigned vdp2_line, const unsigned p)
+{
+ WideRotLine prev, pred, cur;
+
+ WideRotGetLine(LIB[vdp2_line - 1], p, &prev);
+ WideRotPredict(LIB[vdp2_line - 1], p, prev, &pred);
+ WideRotGetLine(LIB[vdp2_line], p, &cur);
+
+ // dXspL and dYspL are rounded.
+ for(unsigned c = 0; c < WR_COUNT; c++)
+ {
+  if(std::abs((int64)pred.v[c] - cur.v[c]) > ((c == WR_XSP || c == WR_YSP) ? 2 : 0))
+   return true;
+ }
+
+ return pred.KA != cur.KA || pred.DKAx != cur.DKAx;
+}
+
+//
+// Parameters of this line, and of the next one.  The next line's aren't known yet, but unless the game intervenes they
+// follow from this line's.  A game that changes them on one line(a split screen, say) has started something new, for
+// which that's true as well.  If it does so line after line, the change from the previous line to this one is
+// taken to go on, if it's an even one.
+//
+static void WideRotGetLines(const unsigned vdp2_line, const unsigned p, WideRotLine* const l)
+{
+
+ WideRotGetLine(LIB[vdp2_line], p, &l[0]);
+ WideRotPredict(LIB[vdp2_line], p, l[0], &l[1]);
+
+ if(vdp2_line >= 2 && WideRotChanged(vdp2_line, p) && WideRotChanged(vdp2_line - 1, p))
+ {
+  WideRotLine p1, p2;
+  bool smooth = true;
+
+  WideRotGetLine(LIB[vdp2_line - 1], p, &p1);
+  WideRotGetLine(LIB[vdp2_line - 2], p, &p2);
+
+  for(unsigned c = 0; c < WR_COUNT; c++)
+   smooth &= WideRotSmooth((int64)l[0].v[c] - p1.v[c], (int64)p1.v[c] - p2.v[c]);
+
+  smooth &= WideRotSmooth((int32)(l[0].KA - p1.KA), (int32)(p1.KA - p2.KA));
+
+  l[1] = l[0];
+
+  if(smooth)
+  {
+   for(unsigned c = 0; c < WR_COUNT; c++)
+    l[1].v[c] += l[0].v[c] - p1.v[c];
+
+   l[1].KA += l[0].KA - p1.KA;
+  }
+ }
+}
+
+//
+// Call after SetupRotVars(), and before DrawRBG().  rn as for DrawRBG(): 0 for RBG0, 1 for RBG1.  Adds
+// the layer to WideRot.act if it has anything to draw on the line.
+//
+static void WideRotSetup(const unsigned vdp2_line, const unsigned rbg_w, const bool rn, void (*const draw)(WideRotLayer*), const uint32 pix_base_or, const uint32 prio_max)
+{
+ const uint8 EffRPMD = ((BGON & 0x20) ? 0 : RPMD);
+ WideRotLayer* const wl = &WideRot.layer[rn];
+ bool any = false;
+
+ if((BGON & 0x20) && RPMD >= 2)
+  return;
+
+ wl->used[0] = wl->used[1] = false;
+ wl->any_tp = false;
+
+ for(unsigned x = 0; x < rbg_w; x++)
+ {
+  // RBG1 always uses parameter set B, with one coefficient per line.
+  const unsigned p = rn ? 1 : LB.rotabsel[x];
+  const bool tp = LB.rotv[p].use_coeff && (int32)(rn ? LB.rotv[p].base_coeff : LB.rotcoeff[x]) < 0;
+
+  wl->ab[x] = p;
+  wl->tp[x] = tp;
+  wl->used[p] = true;
+  wl->any_tp |= tp;
+  any |= !tp;
+ }
+
+ if(!any)
+  return;
+
+ wl->uniform = !(wl->used[0] && wl->used[1]);
+
+ for(unsigned p = 0; p < 2; p++)
+ {
+  if(!wl->used[p])
+   continue;
+
+  wl->rotv[p] = LB.rotv[p];
+  WideRotGetLines(vdp2_line, p, wl->line[p]);
+
+  if(!LB.rotv[p].use_coeff)
+   continue;
+  //
+  // With the coefficient's MSB selecting the parameter set, set B's coefficient is read once per line.
+  //
+  const bool per_line = rn || !WideRot.perdot || (EffRPMD == 2 && p == 1);
+  const bool is_position = ((KTCTL[p] >> 2) & 0x3) == 3;
+
+  if(!per_line && wl->line[p][0].DKAx)
+   wl->uniform = false;
+
+  for(unsigned n = 0; n < 2; n++)
+  {
+   const WideRotLine& l = wl->line[p][n];
+   const uint32 step = per_line ? 0 : l.DKAx;
+   const bool frac = ((step | LIB[vdp2_line].rv[p].DKAst) & 0x3FF);	// Table position moves by fractions of an entry.
+   uint32 accum = l.KA;
+
+   for(unsigned x = 0; x <= rbg_w; x++, accum += step)
+   {
+    int32 k;
+
+    if(x && !step)
+     k = wl->k[p][n][0];
+    else
+    {
+     k = WideRotReadCoeff(p, accum, per_line);
+
+     if(frac && (accum & 0x3FF))
+      k = WideRotMixCoeff(k, WideRotReadCoeff(p, accum + 0x400, per_line), (accum & 0x3FF) / 1024.0, is_position);
+    }
+
+    wl->k[p][n][x] = k;
+   }
+  }
+ }
+
+ wl->draw = draw;
+ wl->pix_base_or = pix_base_or;
+ wl->prio_max = prio_max << (PIX_PRIO_SHIFT - PIX_PRIO_TEST_SHIFT);
+ wl->sf_layer = rn ? 0 : 4;
+ wl->win_layer = rn ? WINLAYER_NBG0 : WINLAYER_RBG0;
+ wl->buf = rn ? (LB.nbg[0] + 8) : LB.rbg0;
+
+ WideRot.act[WideRot.act_count++] = wl;
+}
+
+//
+// Map coordinates for the runs of output pixels, at q / den of the way from this line to the next.  nh is the number of
+// output pixels per original pixel(before doubling for the high resolution modes).
+//
+// The first output row and column of an original pixel are where the VDP2 takes its one sample, so a layer that's not
+// zoomed or turned comes out as the original pixels, enlarged.  Without a coefficient table the same is arranged for
+// layers that are mirrored or turned by right angles, whose samples go through the map backwards; with one, that would
+// make the layer jump as it turns.
+//
+static void WideRotCoords(const WideRotLayer* const wl, const unsigned q, const unsigned den, const unsigned nh, const unsigned rbg_w)
+{
+ int64 v[2][WR_COUNT];
+ static int32 krow[2][352 + 1];
+ const double f = (double)q / den;
+
+ for(unsigned p = 0; p < 2; p++)
+ {
+  if(!wl->used[p])
+   continue;
+
+  const WideRotLine* const l = wl->line[p];
+
+  for(unsigned c = 0; c < WR_COUNT; c++)
+   v[p][c] = l[0].v[c] + ((int64)l[1].v[c] - l[0].v[c]) * (int32)q / (int32)den;
+
+  if(wl->rotv[p].use_coeff)
+  {
+   const bool is_position = ((KTCTL[p] >> 2) & 0x3) == 3;
+
+   for(unsigned x = 0; x <= (wl->uniform ? 0 : rbg_w); x++)
+    krow[p][x] = WideRotMixCoeff(wl->k[p][0][x], wl->k[p][1][x], f, is_position);
+  }
+ }
+
+ const auto apply_coeff = [](const unsigned p, const int32 k, int64* Xp, int64* kx, int64* ky)
+ {
+  switch((KTCTL[p] >> 2) & 0x3)
+  {
+   case 0: *kx = *ky = k; break;
+   case 1: *kx = k; break;
+   case 2: *ky = k; break;
+   case 3: *Xp = (int64)k * 4; break;
+  }
+ };
+
+ if(wl->uniform)
+ {
+  const unsigned p = wl->used[1];
+  const int64* const vp = v[p];
+  int64 Xp = vp[WR_XP], kx = vp[WR_KX], ky = vp[WR_KY];
+
+  if(wl->rotv[p].use_coeff)
+   apply_coeff(p, krow[p][0], &Xp, &kx, &ky);
+
+  // .30
+  int64 u = (Xp * 65536 + kx * vp[WR_XSP]) * 16;
+  int64 w = (vp[WR_YP] * 65536 + ky * vp[WR_YSP]) * 16;
+  const int64 du = kx * vp[WR_DX] * 16 / (int32)nh;
+  const int64 dw = ky * vp[WR_DY] * 16 / (int32)nh;
+
+  if(!wl->rotv[p].use_coeff)
+  {
+   const WideRotLine* const l = wl->line[p];
+   const int64 dul = (((int64)l[1].v[WR_XP] - l[0].v[WR_XP]) * 65536 + kx * ((int64)l[1].v[WR_XSP] - l[0].v[WR_XSP])) * 16;
+   const int64 dwl = (((int64)l[1].v[WR_YP] - l[0].v[WR_YP]) * 65536 + ky * ((int64)l[1].v[WR_YSP] - l[0].v[WR_YSP])) * 16;
+
+   u -= std::min<int64>(0, du) * (int32)(nh - 1) + std::min<int64>(0, dul) / (int32)den * (int32)(den - 1);
+   w -= std::min<int64>(0, dw) * (int32)(nh - 1) + std::min<int64>(0, dwl) / (int32)den * (int32)(den - 1);
+  }
+
+  for(unsigned n = 0; n < WideRot.run_count; n++)
+  {
+   const unsigned bound = WideRot.runs[n][1];
+   unsigned j = WideRot.runs[n][0];
+   int64 uj = u + du * j;
+   int64 wj = w + dw * j;
+
+   for(; MDFN_LIKELY(j < bound); j++, uj += du, wj += dw)
+   {
+    WideRot.ix[j] = (uint32)(uj >> 20) >> 10;
+    WideRot.iy[j] = (uint32)(wj >> 20) >> 10;
+   }
+  }
+ }
+ else
+ {
+  unsigned x = ~0U;
+  unsigned p = 0;
+  int64 k = 0, dk = 0;
+
+  for(unsigned n = 0; n < WideRot.run_count; n++)
+  for(unsigned j = WideRot.runs[n][0]; MDFN_LIKELY(j < WideRot.runs[n][1]); j++)
+  {
+   if(j < x * nh || j >= (x + 1) * nh)	// The runs aren't in order.
+   {
+    x = j / nh;
+    p = wl->ab[x];
+
+    if(wl->rotv[p].use_coeff)
+    {
+     k = krow[p][x];
+     // Same tests as in between lines.
+     dk = (WideRotMixCoeff(k, krow[p][x + 1], 1.0, ((KTCTL[p] >> 2) & 0x3) == 3) == k) ? 0 : (krow[p][x + 1] - k);
+    }
+   }
+   //
+   const int64* const vp = v[p];
+   const int32 s = j - x * nh;
+   int64 Xp = vp[WR_XP], kx = vp[WR_KX], ky = vp[WR_KY];
+
+   if(wl->rotv[p].use_coeff)
+    apply_coeff(p, k + dk * s / (int32)nh, &Xp, &kx, &ky);
+
+   WideRot.ix[j] = (uint32)((Xp * 65536 + kx * (vp[WR_XSP] + vp[WR_DX] * x) + kx * vp[WR_DX] * s / (int32)nh) >> 16) >> 10;
+   WideRot.iy[j] = (uint32)((vp[WR_YP] * 65536 + ky * (vp[WR_YSP] + vp[WR_DY] * x) + ky * vp[WR_DY] * s / (int32)nh) >> 16) >> 10;
+   WideRot.p[j] = p;
+  }
+ }
+}
+
+// Entries that can't be seen are all the same.
+static INLINE uint64 WideRotNormalize(const uint64 pix)
+{
+ return ((uint32)pix & (0x7U << PIX_PRIO_SHIFT)) ? pix : 0;
+}
+
+// T_DrawRBG() for the runs of output pixels of one parameter set.
+template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode, bool TA_uniform>
+static INLINE void DrawWideRBGSet(WideRotLayer* const wl, const unsigned p, const int16* const sfcode_lut)
+{
+ TileFetcher<true> tf = wl->rotv[p].tf;	// A local copy is quite a bit faster.
+ const uint32 pix_base_or = wl->pix_base_or;
+ uint64* const row = wl->row;
+ uint32 last_ix = ~0U, last_iy = ~0U;
+ bool rot_tp = false;
+ uint64 pix = 0;
+
+ for(unsigned n = 0; n < WideRot.run_count; n++)
+ {
+  const unsigned bound = WideRot.runs[n][1];
+
+  for(unsigned j = WideRot.runs[n][0]; MDFN_LIKELY(j < bound); j++)
+  {
+   if(!TA_uniform && WideRot.p[j] != p)
+    continue;
+
+   const uint32 ix = WideRot.ix[j];
+   const uint32 iy = WideRot.iy[j];
+
+   if(ix != last_ix || iy != last_iy)
+   {
+    if(((ix ^ last_ix) >> 3) || iy != last_iy)
+     rot_tp = tf.template Fetch<TA_bpp>(TA_bmen, ix, iy);
+
+    pix = MakeNBGRBGPix<TA_bmen, TA_bpp, TA_isrgb, TA_igntp, TA_PrioMode, TA_CCMode>(tf, pix_base_or, sfcode_lut, ix, iy);
+    pix = rot_tp ? 0 : WideRotNormalize(pix);
+
+    last_ix = ix;
+    last_iy = iy;
+   }
+
+   row[j] = pix;
+  }
+ }
+}
+
+template<bool TA_bmen, unsigned TA_bpp, bool TA_isrgb, bool TA_igntp, unsigned TA_PrioMode, unsigned TA_CCMode>
+static void T_DrawWideRBG(WideRotLayer* const wl)
+{
+ int16 sfcode_lut[8];
+
+ MakeSFCodeLUT<TA_PrioMode, TA_CCMode>(wl->sf_layer, sfcode_lut);
+
+ if(wl->uniform)
+  DrawWideRBGSet<TA_bmen, TA_bpp, TA_isrgb, TA_igntp, TA_PrioMode, TA_CCMode, true>(wl, wl->used[1], sfcode_lut);
+ else
+ {
+  for(unsigned p = 0; p < 2; p++)
+  {
+   if(wl->used[p])
+    DrawWideRBGSet<TA_bmen, TA_bpp, TA_isrgb, TA_igntp, TA_PrioMode, TA_CCMode, false>(wl, p, sfcode_lut);
+  }
+ }
+}
+
+#define WRT_CC(bm, bpp, rgb, igntp, prio) { T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 0>, T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 1>, T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 2>, T_DrawWideRBG<bm, bpp, rgb, igntp, prio, 3> }
+#define WRT_PRIO(bm, bpp, rgb, igntp) { WRT_CC(bm, bpp, rgb, igntp, 0), WRT_CC(bm, bpp, rgb, igntp, 1), WRT_CC(bm, bpp, rgb, igntp, 2) }
+#define WRT_COL(bm, bpp, rgb) { WRT_PRIO(bm, bpp, rgb, 0), WRT_PRIO(bm, bpp, rgb, 1) }
+#define WRT_BM(bm) { WRT_COL(bm, 4, 0), WRT_COL(bm, 8, 0), WRT_COL(bm, 16, 0), WRT_COL(bm, 16, 1), WRT_COL(bm, 32, 1) }
+
+// Same order as DrawRBG.
+static void (*const DrawWideRBG[2 /*bitmap enable*/][5/*col mode*/][2/*igntp*/][3/*priomode*/][4/*ccmode*/])(WideRotLayer* wl) =
+{
+ WRT_BM(0),
+ WRT_BM(1)
+};
+
+#undef WRT_BM
+#undef WRT_COL
+#undef WRT_PRIO
+#undef WRT_CC
+
+//
+// Can the rotation layers make a difference to the picture at original pixel i, with this sprite pixel?  Not where something
+// opaque that's not blended is above them, or where they're not displayed.
+//
+static INLINE bool WideRotVisible(const unsigned i, const uint64 spr)
+{
+ const uint8 spr_prio = spr >> PIX_PRIO_TEST_SHIFT;
+ const unsigned sw = WideRot.wide_sw ? ((spr >> PIX_SWBIT_SHIFT) & 1) : WideRot.sw[i];
+ uint32 shown = 0;
+
+ for(unsigned a = 0; a < WideRot.act_count; a++)
+  shown |= (uint32)WideRot.act[a]->win[i][sw];
+
+ if(!shown)
+  return false;
+
+ if(spr_prio >= WideRot.top_prio[i])
+  return spr_prio < WideRot.prio_max || (spr & ((1U << PIX_CCE_SHIFT) | (1U << PIX_DOSHAD_SHIFT)));
+
+ return !WideRot.top_hides[i];
+}
+
+//
+// Before the rows of a line are mixed, while the line buffers still have the original resolution line: find the original
+// pixels where the rotation layers can make a difference.
+//
+static void WideRotPrepareMix(const unsigned w, const bool rbgdualen)
+{
+ const unsigned hr = (HRes & 0x2) >> 1;
+ bool nbg_shown[4];	// Other scroll layers in the mix.
+
+ for(unsigned n = 0; n < 4; n++)
+  nbg_shown[n] = !rbgdualen && ((BGON >> n) & 1);
+
+ if(BGON & 0x20)
+  nbg_shown[0] = true;	// RBG1, unless:
+
+ WideRot.prio_max = 0;
+
+ for(unsigned a = 0; a < WideRot.act_count; a++)
+ {
+  WideRotLayer* const wl = WideRot.act[a];
+
+  if(wl->win_layer == WINLAYER_NBG0)
+   nbg_shown[0] = false;
+
+  WideRot.prio_max = std::max<uint32>(WideRot.prio_max, wl->prio_max);
+
+  MakeWinMasks(wl->win_layer, w, wl->win);
+
+  for(unsigned i = 0; i < w; i++)
+   wl->ref[i] = WideRotNormalize(wl->buf[i]);
+
+  if(wl->any_tp)
+  {
+   for(unsigned i = 0; i < w; i++)
+   {
+    if(wl->tp[i >> hr])
+    {
+     wl->win[i][0] &= ~(uint64)0xFFFFFFFF;
+     wl->win[i][1] &= ~(uint64)0xFFFFFFFF;
+    }
+   }
+  }
+ }
+
+ //
+ // The sprite window's effect on the other layers is worked out at the original resolution.  If one of them depends on it
+ // too, it's likely to be shown where the rotation layer isn't, and the edges have to match.
+ //
+ WideRot.wide_sw = true;
+ for(unsigned n = 0; n < 4; n++)
+ {
+  if(nbg_shown[n] && (WinControl[WINLAYER_NBG0 + n] & 0x20))
+   WideRot.wide_sw = false;
+ }
+
+ for(unsigned i = 0; i < w; i++)
+ {
+  const uint64 spr = LB.spr[i];
+  uint64 top = 0;
+  uint8 top_prio = 0;
+
+  WideRot.sw[i] = (spr >> PIX_SWBIT_SHIFT) & 1;
+
+  for(int n = 3; n >= 0; n--)
+  {
+   if(!nbg_shown[n])
+    continue;
+
+   const uint64 pix = (LB.nbg[n] + 8)[i];
+   const uint8 prio = pix >> PIX_PRIO_TEST_SHIFT;
+
+   if(prio >= top_prio)
+   {
+    top = pix;
+    top_prio = prio;
+   }
+  }
+
+  WideRot.top_prio[i] = top_prio;
+  WideRot.top_hides[i] = (top_prio > WideRot.prio_max) && !(top & (1U << PIX_CCE_SHIFT));
+  WideRot.vis[i] = WideRotVisible(i, spr);
+ }
 }
 
 // Call before DrawSpriteData()
@@ -2587,6 +3204,297 @@ static void (*DrawSpriteData[2][2][0x40])(const uint16* vdp1sb, const bool vdp1_
   { T_DrawSpriteData<1, 1, 0x00>, T_DrawSpriteData<1, 1, 0x01>, T_DrawSpriteData<1, 1, 0x02>, T_DrawSpriteData<1, 1, 0x03>, T_DrawSpriteData<1, 1, 0x04>, T_DrawSpriteData<1, 1, 0x05>, T_DrawSpriteData<1, 1, 0x06>, T_DrawSpriteData<1, 1, 0x07>, T_DrawSpriteData<1, 1, 0x08>, T_DrawSpriteData<1, 1, 0x09>, T_DrawSpriteData<1, 1, 0x0a>, T_DrawSpriteData<1, 1, 0x0b>, T_DrawSpriteData<1, 1, 0x0c>, T_DrawSpriteData<1, 1, 0x0d>, T_DrawSpriteData<1, 1, 0x0e>, T_DrawSpriteData<1, 1, 0x0f>, T_DrawSpriteData<1, 1, 0x10>, T_DrawSpriteData<1, 1, 0x11>, T_DrawSpriteData<1, 1, 0x12>, T_DrawSpriteData<1, 1, 0x13>, T_DrawSpriteData<1, 1, 0x14>, T_DrawSpriteData<1, 1, 0x15>, T_DrawSpriteData<1, 1, 0x16>, T_DrawSpriteData<1, 1, 0x17>, T_DrawSpriteData<1, 1, 0x18>, T_DrawSpriteData<1, 1, 0x19>, T_DrawSpriteData<1, 1, 0x1a>, T_DrawSpriteData<1, 1, 0x1b>, T_DrawSpriteData<1, 1, 0x1c>, T_DrawSpriteData<1, 1, 0x1d>, T_DrawSpriteData<1, 1, 0x1e>, T_DrawSpriteData<1, 1, 0x1f>, T_DrawSpriteData<1, 1, 0x20>, T_DrawSpriteData<1, 1, 0x21>, T_DrawSpriteData<1, 1, 0x22>, T_DrawSpriteData<1, 1, 0x23>, T_DrawSpriteData<1, 1, 0x24>, T_DrawSpriteData<1, 1, 0x25>, T_DrawSpriteData<1, 1, 0x26>, T_DrawSpriteData<1, 1, 0x27>, T_DrawSpriteData<1, 1, 0x28>, T_DrawSpriteData<1, 1, 0x29>, T_DrawSpriteData<1, 1, 0x2a>, T_DrawSpriteData<1, 1, 0x2b>, T_DrawSpriteData<1, 1, 0x2c>, T_DrawSpriteData<1, 1, 0x2d>, T_DrawSpriteData<1, 1, 0x2e>, T_DrawSpriteData<1, 1, 0x2f>, T_DrawSpriteData<1, 1, 0x30>, T_DrawSpriteData<1, 1, 0x31>, T_DrawSpriteData<1, 1, 0x32>, T_DrawSpriteData<1, 1, 0x33>, T_DrawSpriteData<1, 1, 0x34>, T_DrawSpriteData<1, 1, 0x35>, T_DrawSpriteData<1, 1, 0x36>, T_DrawSpriteData<1, 1, 0x37>, T_DrawSpriteData<1, 1, 0x38>, T_DrawSpriteData<1, 1, 0x39>, T_DrawSpriteData<1, 1, 0x3a>, T_DrawSpriteData<1, 1, 0x3b>, T_DrawSpriteData<1, 1, 0x3c>, T_DrawSpriteData<1, 1, 0x3d>, T_DrawSpriteData<1, 1, 0x3e>, T_DrawSpriteData<1, 1, 0x3f> },
  }
 };
+
+//
+// WideGather() for lines with enlarged rotation layers: draws them for the output pixels of the row that need it, and
+// lists the pixels to mix.  DUAL if both are active.  src may be NULL, for the original resolution line's sprite data.  mrow: see the
+// mesh mixing in DrawLine().
+//
+// What becomes of a pixel changes from one to the next in much of the picture, too irregularly for branches to be
+// predicted, hence the counters.
+//
+template<unsigned OS, bool HR, bool DUAL>
+static unsigned WideRotGather(const uint16* const src, const uint16* const mrow, const uint16* const sw_spr, const uint32* const mixed1x, uint32* const wt, const unsigned w, const unsigned q, const unsigned den)
+{
+ const WideRotLayer* const wa = WideRot.act[0];
+ const WideRotLayer* const wb = WideRot.act[DUAL];
+ // The layers are needed for all pixels of meshes, whatever this one's sprite data is.
+ const auto has_mesh = [mrow](const unsigned j0) { return mrow && (mrow[(j0 >> HR) >> 4] | mrow[((j0 + OS - 1) >> HR) >> 4]); };
+ unsigned layer_count = 0;
+ unsigned other_count = 0;
+ unsigned rc = 0;
+ unsigned ac = 0;
+
+ for(unsigned i = 0; i < w; i++)
+ {
+  const unsigned j0 = i * OS;
+  const uint32 m1 = mixed1x[i];
+  bool same = true;
+
+  if(src)
+  {
+   const uint16 ref = sw_spr[i >> HR];
+
+   if(!HR && !(OS & 3))
+   {
+    uint64 diff = 0;
+
+    for(unsigned s = 0; s < OS; s += 4)
+    {
+     uint64 v4;
+
+     memcpy(&v4, &src[j0 + s], sizeof(v4));
+     diff |= v4 ^ (ref * (uint64)0x0001000100010001ULL);
+    }
+    same = !diff;
+   }
+   else
+   {
+    unsigned diff = 0;
+
+    for(unsigned s = 0; s < OS; s++)
+     diff |= src[(j0 + s) >> HR] ^ ref;
+
+    same = !diff;
+   }
+  }
+
+  if(MDFN_UNLIKELY(!same))
+   WideRot.other_cells[other_count++] = i;
+  else if(WideRot.vis[i])
+  {
+   WideRot.layer_cells[layer_count++] = i;
+
+   if(rc && WideRot.runs[rc - 1][1] == j0)
+    WideRot.runs[rc - 1][1] = j0 + OS;
+   else
+   {
+    WideRot.runs[rc][0] = j0;
+    WideRot.runs[rc][1] = j0 + OS;
+    rc++;
+   }
+  }
+  else
+  {
+   for(unsigned s = 0; s < OS; s++)
+    wt[j0 + s] = m1;
+  }
+ }
+
+ //
+ // Most of the sprite data that's different is detail in textures, which hides the layers as well as the original
+ // resolution line's does.
+ //
+ for(unsigned c = 0; c < other_count; c++)
+ {
+  const unsigned i = WideRot.other_cells[c];
+  const unsigned x0 = (i * OS) >> HR;
+  const unsigned x1 = (i * OS + OS - 1) >> HR;
+  const uint16 ref = sw_spr[i >> HR];
+  bool need = has_mesh(i * OS);
+
+  for(unsigned x = x0; x <= x1; x++)
+  {
+   if(src[x] == ref)
+    need |= WideRot.vis[i];
+   else if(x == x0 || src[x] != src[x - 1])
+   {
+    WideComp.word[ac] = src[x];
+    WideComp.i[ac] = c;
+    ac++;
+   }
+  }
+  WideRot.other_need[c] = need;
+ }
+
+ if(ac)
+ {
+  DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, ac);
+
+  for(unsigned a = 0; a < ac; a++)
+  {
+   const unsigned c = WideComp.i[a];
+   const unsigned i = WideRot.other_cells[c];
+
+   WideRot.other_need[c] |= WideRotVisible(i, LB.spr[a] & WideWinMask[i][(LB.spr[a] >> PIX_SWBIT_SHIFT) & 1]);
+  }
+ }
+
+ for(unsigned c = 0; c < other_count; c++)
+ {
+  const unsigned j0 = WideRot.other_cells[c] * OS;
+
+  if(WideRot.other_need[c])
+  {
+   WideRot.runs[rc][0] = j0;
+   WideRot.runs[rc][1] = j0 + OS;
+   rc++;
+  }
+  else
+  {
+   for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+   {
+    for(unsigned s = 0; s < OS; s++)
+     WideRot.act[a]->row[j0 + s] = 0;
+   }
+  }
+ }
+
+ if(mrow)
+ {
+  for(unsigned i = 0; i < w; i++)
+  {
+   const unsigned j0 = i * OS;
+
+   if(!WideRot.vis[i] && has_mesh(j0))	// May be there already, but drawing it twice does no harm.
+   {
+    WideRot.runs[rc][0] = j0;
+    WideRot.runs[rc][1] = j0 + OS;
+    rc++;
+   }
+  }
+ }
+
+ if(rc)
+ {
+  const int64 t0 = Time::MonoUS();
+
+  WideRot.run_count = rc;
+
+  for(unsigned a = 0; a <= (unsigned)DUAL; a++)
+  {
+   WideRotLayer* const wl = WideRot.act[a];
+
+   WideRotCoords(wl, q, den, OS << HR, w >> HR);
+   wl->draw(wl);
+  }
+
+  WideT[7] += Time::MonoUS() - t0;
+ }
+ //
+ //
+ //
+ unsigned k = 0;
+ unsigned dc = 0;
+
+ for(unsigned c = 0; c < layer_count; c++)
+ {
+  const unsigned i = WideRot.layer_cells[c];
+  const unsigned j0 = i * OS;
+  const uint64* const row_a = &wa->row[j0];
+  const uint64* const row_b = &wb->row[j0];
+  const uint32 m1 = mixed1x[i];
+  const uint16 v = src ? sw_spr[i >> HR] : 0;
+  const uint64 win_a = wa->win[i][WideRot.sw[i]];
+  const uint64 win_b = wb->win[i][WideRot.sw[i]];
+  const uint64 ref_a = wa->ref[i];
+  const uint64 ref_b = wb->ref[i];
+
+  for(unsigned s = 0; s < OS; s++)
+  {
+   bool again = s && (row_a[s] == row_a[s - 1]);
+   bool listed = (WideRotNormalize(row_a[s] & win_a) != ref_a);
+
+   if(DUAL)
+   {
+    again &= s && (row_b[s] == row_b[s - 1]);
+    listed |= (WideRotNormalize(row_b[s] & win_b) != ref_b);
+   }
+
+   wt[j0 + s] = m1;
+
+   WideComp.word[k] = v;
+   WideComp.i[k] = i;
+   WideComp.j[k] = j0 + s;
+   k += listed & !again;
+
+   WideComp.dup_j[dc] = j0 + s;
+   WideComp.dup_m[dc] = k - 1;
+   dc += listed & again;
+  }
+ }
+
+ for(unsigned c = 0; c < other_count; c++)
+ {
+  const unsigned i = WideRot.other_cells[c];
+  const unsigned j0 = i * OS;
+  const uint64* const row_a = &wa->row[j0];
+  const uint64* const row_b = &wb->row[j0];
+  const uint32 m1 = mixed1x[i];
+  const uint16 ref = sw_spr[i >> HR];
+  const uint64 win_a = wa->win[i][WideRot.sw[i]];
+  const uint64 win_b = wb->win[i][WideRot.sw[i]];
+  const uint64 ref_a = wa->ref[i];
+  const uint64 ref_b = wb->ref[i];
+  const bool vis = WideRot.vis[i];
+
+  for(unsigned s = 0; s < OS; s++)
+  {
+   const uint16 v = src[(j0 + s) >> HR];
+   bool again = s && (row_a[s] == row_a[s - 1]) & (v == src[(j0 + s - 1) >> HR]);
+   bool listed = (v != ref) | (vis & (WideRotNormalize(row_a[s] & win_a) != ref_a));
+
+   if(DUAL)
+   {
+    again &= s && (row_b[s] == row_b[s - 1]);
+    listed |= vis & (WideRotNormalize(row_b[s] & win_b) != ref_b);
+   }
+
+   wt[j0 + s] = m1;
+
+   WideComp.word[k] = v;
+   WideComp.i[k] = i;
+   WideComp.j[k] = j0 + s;
+   k += listed & !again;
+
+   WideComp.dup_j[dc] = j0 + s;
+   WideComp.dup_m[dc] = k - 1;
+   dc += listed & again;
+  }
+ }
+
+ WideComp.dup_count = dc;
+
+ return k;
+}
+
+static unsigned (*const WideRotGatherTab[OutScaleMax - 1][2][2])(const uint16*, const uint16*, const uint16*, const uint32*, uint32*, const unsigned, const unsigned, const unsigned) =
+{
+ { { WideRotGather<2, false, false>, WideRotGather<2, false, true> }, { WideRotGather<2, true, false>, WideRotGather<2, true, true> } },
+ { { WideRotGather<3, false, false>, WideRotGather<3, false, true> }, { WideRotGather<3, true, false>, WideRotGather<3, true, true> } },
+ { { WideRotGather<4, false, false>, WideRotGather<4, false, true> }, { WideRotGather<4, true, false>, WideRotGather<4, true, true> } },
+ { { WideRotGather<5, false, false>, WideRotGather<5, false, true> }, { WideRotGather<5, true, false>, WideRotGather<5, true, true> } },
+ { { WideRotGather<6, false, false>, WideRotGather<6, false, true> }, { WideRotGather<6, true, false>, WideRotGather<6, true, true> } },
+ { { WideRotGather<7, false, false>, WideRotGather<7, false, true> }, { WideRotGather<7, true, false>, WideRotGather<7, true, true> } },
+ { { WideRotGather<8, false, false>, WideRotGather<8, false, true> }, { WideRotGather<8, true, false>, WideRotGather<8, true, true> } },
+};
+
+// Puts the rotation layers' entries for the first count pixels in WideComp into the line buffers, with the windows applied.
+// Call with the sprite entries in place.
+static void WideRotPutPix(const unsigned count)
+{
+ for(unsigned a = 0; a < WideRot.act_count; a++)
+ {
+  const WideRotLayer* const wl = WideRot.act[a];
+
+  for(unsigned m = 0; m < count; m++)
+  {
+   const unsigned i = WideComp.i[m];
+
+   wl->buf[m] = wl->row[WideComp.j[m]] & wl->win[i][WideRot.wide_sw ? ((LB.spr[m] >> PIX_SWBIT_SHIFT) & 1) : WideRot.sw[i]];
+  }
+ }
+}
+
+static INLINE bool WideRotSamePix(const unsigned j0, const unsigned j1)
+{
+ bool same = true;
+
+ for(unsigned a = 0; a < WideRot.act_count; a++)
+  same &= (WideRot.act[a]->row[j0] == WideRot.act[a]->row[j1]);
+
+ return same;
+}
 
 // Don't change these constants without also updating the template variable
 // setup for the call into MixIt(and the contents of MixIt itself...).
@@ -3165,6 +4073,8 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
   //
   //
   //
+  WideRot.act_count = 0;
+
   if(BGON & 0x30)
   {
    MDFN_FastArraySet(LB.lc, CurLCColor & 0x7F, rbg_w);
@@ -3200,6 +4110,10 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
     else
      pix_base_or |= (prio << PIX_PRIO_SHIFT);
 
+    // Not with mosaic, whose large pixels are intended.
+    if(MDFN_UNLIKELY(RotHires) && (prio | priomode) && !(MZCTL & 0x10) && !(HRes & 0x4))
+     WideRotSetup(vdp2_line, rbg_w, 0, DrawWideRBG[bmen][colornum][igntp][priomode % 3][ccmode], pix_base_or, prio | (priomode ? 1 : 0));
+
     DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, LB.rbg0, rbg_w, pix_base_or);
     RBGPP(4, LB.rbg0, rbg_w);
    }
@@ -3232,6 +4146,9 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
      pix_base_or |= ((prio &~ 1) << PIX_PRIO_SHIFT);
     else
      pix_base_or |= (prio << PIX_PRIO_SHIFT);
+
+    if(MDFN_UNLIKELY(RotHires) && (prio | priomode) && !(MZCTL & 0x01) && !(HRes & 0x4))
+     WideRotSetup(vdp2_line, rbg_w, 1, DrawWideRBG[false][colornum][igntp][priomode % 3][ccmode], pix_base_or, prio | (priomode ? 1 : 0));
 
     MDFN_FastArraySet(LB.rotabsel, 1, rbg_w);
     DrawRBG[false][colornum][igntp][priomode % 3][ccmode](1, LB.nbg[0] + 8, rbg_w, pix_base_or);
@@ -3386,25 +4303,37 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
    // other layers enlarged to match.  (The sprite window's effect on the other layers stays as worked out above, from
    // the software renderer's line.)
    //
-   if(MDFN_UNLIKELY(os > 1) && !(HRes & 0x4) && special != MIXIT_SPECIAL_GRAD && (UserLayerEnableMask & (1U << 6)) && LIB[vdp2_line].vdp1_wide_seq && !LIB[vdp2_line].vdp1_hires8)
+   // Likewise if there are enlarged rotation layers; that's possible without enlarged sprite data, too.
+   //
+   const bool wide_spr = (UserLayerEnableMask & (1U << 6)) && LIB[vdp2_line].vdp1_wide_seq && !LIB[vdp2_line].vdp1_hires8;
+
+   if(MDFN_UNLIKELY(os > 1) && !(HRes & 0x4) && special != MIXIT_SPECIAL_GRAD && (wide_spr || WideRot.act_count))
    {
+    const bool wide_rot = (WideRot.act_count > 0);
     unsigned ws = 0;
     size_t wpitch = 0;
     size_t mask_offs = 0;
     int64 wt0 = Time::MonoUS();
-    const uint16* const wrows = VDP1::HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs);
+    const uint16* wrows = wide_spr ? VDP1::HWR_DisplayRows(LIB[vdp2_line].vdp1_wide_seq, vdp2_line & 0xFF, &ws, &wpitch, &mask_offs) : nullptr;
     int64 wt1 = Time::MonoUS();
+
+    if(!wrows || ws != os)
+    {
+     wrows = nullptr;
+     mask_offs = 0;
+    }
 
     WideT[1] += wt1 - wt0;
 
-    if(wrows && ws == os && (w * os) <= (704 * OutScaleMax))
+    if((wrows || wide_rot) && (w * os) <= (704 * OutScaleMax))
     {
      //
      // Mixing is a function of each pixel's own entries in the line buffers(the gradation mode, which also uses
      // neighbours, isn't handled here), and the sprite window test depends only on the sprite data and x.  So an
      // output pixel whose enlarged sprite word equals the word the software renderer's line has at that position
      // comes out exactly as that pixel of the line mixed above, and is copied from it.  The others are gathered into
-     // the start of the line buffers, mixed in one go, and put in place.
+     // the start of the line buffers, mixed in one go, and put in place.  With enlarged rotation layers, their pixels
+     // have to be the same too, or be hidden.
      //
      const unsigned ww = w * os;
      const unsigned hr = (HRes & 0x2) >> 1;
@@ -3415,7 +4344,13 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
      memcpy(WideBak.lc, LB.lc, w * sizeof(uint8));
      for(unsigned n = 0; n < 4; n++)
       memcpy(WideBak.nbg[n], LB.nbg[n] + 8, w * sizeof(uint64));
-     MakeWinMasks(WINLAYER_SPRITE, w);
+     if(!wrows)
+      memcpy(WideBak.spr, LB.spr, w * sizeof(uint64));
+
+     MakeWinMasks(WINLAYER_SPRITE, w, WideWinMask);
+
+     if(wide_rot)
+      WideRotPrepareMix(w, rbgdualen);
 
      for(unsigned i = 0; i < w; i++)
       WideCache.word[i] = 0x10000;
@@ -3432,10 +4367,10 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
      for(unsigned r = 0; r < os; r++)
      {
       uint32* const wt = espec->surface->pixels + ((size_t)out_line * os + r) * espec->surface->pitchinpix + (size_t)(tadj_used + tvxo) * os;
-      const uint16* const src = wrows + r * wpitch;
+      const uint16* const src = wrows ? (wrows + r * wpitch) : nullptr;
 
       // Same sprite data as the row above gives the same pixels.
-      if(r && !memcmp(src, src - wpitch, (ww >> hr) * sizeof(uint16)) && (!mask_offs || !memcmp(src + mask_offs, src + mask_offs - wpitch, ((ww >> hr) + 15) / 16 * sizeof(uint16))))
+      if(r && !wide_rot && !memcmp(src, src - wpitch, (ww >> hr) * sizeof(uint16)) && (!mask_offs || !memcmp(src + mask_offs, src + mask_offs - wpitch, ((ww >> hr) + 15) / 16 * sizeof(uint16))))
       {
        memcpy(wt, wt - espec->surface->pitchinpix, ww * sizeof(uint32));
        continue;
@@ -3443,7 +4378,19 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
 
       wt0 = Time::MonoUS();
       WideComp.dup_count = 0;
-      unsigned k = WideGatherTab[os - 2][hr](src, sw_spr, mixed1x, wt, w);
+      unsigned k;
+
+      if(wide_rot)
+      {
+       // The two fields' lines are in between each other.
+       const unsigned den = os << espec->InterlaceOn;
+       const unsigned q = r + (espec->InterlaceOn ? (espec->InterlaceField * os) : 0);
+
+       k = WideRotGatherTab[os - 2][hr][WideRot.act_count > 1](src, (mask_offs ? (src + mask_offs) : nullptr), sw_spr, mixed1x, wt, w, q, den);
+      }
+      else
+       k = WideGatherTab[os - 2][hr](src, sw_spr, mixed1x, wt, w);
+
       const int64 wtg = Time::MonoUS();
 
       WideT[5] += wtg - wt0;
@@ -3458,19 +4405,28 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
         k++;
        }
 
-       DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, k);
+       if(src)
+        DrawSpriteData[0][(SDCTL >> 8) & 0x1][SPCTL_Low](WideComp.word, false, k);
        WideT[6] += Time::MonoUS() - wtg;
 
        for(unsigned m = 0; m < k; m++)
        {
         const unsigned i = WideComp.i[m];
 
-        LB.spr[m] &= WideWinMask[i][(LB.spr[m] >> PIX_SWBIT_SHIFT) & 1];
+        if(src)
+         LB.spr[m] &= WideWinMask[i][(LB.spr[m] >> PIX_SWBIT_SHIFT) & 1];
+        else
+         LB.spr[m] = WideBak.spr[i];
+
         LB.rbg0[m] = WideBak.rbg0[i];
         LB.lc[m] = WideBak.lc[i];
         for(unsigned n = 0; n < 4; n++)
          LB.nbg[n][8 + m] = WideBak.nbg[n][i];
        }
+
+       if(wide_rot)
+        WideRotPutPix(k);
+
        wt1 = Time::MonoUS();
        MixIt[rbgdualen][special][CCRTMD][CCMD](WideComp.out, vdp2_line, k, back_rgb24, blursrc);
        ReorderRGB(WideComp.out, k, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
@@ -3521,6 +4477,10 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
          for(unsigned b = 0; b < 4; b++)
           LB.nbg[b][8 + m] = WideBak.nbg[b][i];
         }
+
+        if(wide_rot)
+         WideRotPutPix(n * 2);
+
         MixIt[rbgdualen][special][CCRTMD][CCMD](WideComp.out, vdp2_line, n * 2, back_rgb24, blursrc);
         ReorderRGB(WideComp.out, n * 2, espec->surface->format.Rshift, espec->surface->format.Gshift, espec->surface->format.Bshift);
 
@@ -3573,13 +4533,13 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
           const unsigned j = (x << hr) + s;
           const unsigned i = j / os;
 
-          if(WideMB.key[i] == (((uint64)1 << 32) | a | ((uint32)b << 16)))
+          if(!wide_rot && WideMB.key[i] == (((uint64)1 << 32) | a | ((uint32)b << 16)))
           {
            wt[j] = WideMB.out[i];
            continue;
           }
 
-          if(!n || WideComp.i[n * 2 - 2] != i || WideComp.word[n * 2 - 2] != a || WideComp.word[n * 2 - 1] != b)
+          if(!n || WideComp.i[n * 2 - 2] != i || WideComp.word[n * 2 - 2] != a || WideComp.word[n * 2 - 1] != b || (wide_rot && !WideRotSamePix(WideComp.j[n * 2 - 2], j)))
           {
            if(n == max_pairs)
             mix_pairs();
@@ -3588,6 +4548,8 @@ static NO_INLINE void DrawLine(const uint16 out_line, const uint16 vdp2_line, co
            WideComp.word[n * 2 + 1] = b;
            WideComp.i[n * 2 + 0] = i;
            WideComp.i[n * 2 + 1] = i;
+           WideComp.j[n * 2 + 0] = j;
+           WideComp.j[n * 2 + 1] = j;
            n++;
           }
           WideMB.j[q] = j;
@@ -3841,9 +4803,10 @@ void VDP2REND_GetGunXTranslation(const bool clock28m, float* scale, float* offs)
  }
 }
 
-void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale)
+void VDP2REND_SetGetVideoParams(MDFNGI* gi, const bool caspect, const int sls, const int sle, const bool show_h_overscan, const bool dohblend, const unsigned out_scale, const bool rotation_hires)
 {
  OutScale = std::min<unsigned>(OutScaleMax, std::max<unsigned>(1, out_scale));
+ RotHires = rotation_hires && OutScale > 1;
  OutScaleSplit = (getenv("MDFN_SS_VDP2_SPLIT") != nullptr);
  PerfReport = (getenv("MDFN_SS_PERF") != nullptr);
  CorrectAspect = caspect;
@@ -3906,6 +4869,9 @@ static void WideReport(void)
 
   if(WidePix[0])
    MDFN_printf("[VDP2]  output pixels mixed again: %.1f%%(the rest copied from the 1x line); per 240 lines: comparing %.2f ms, sprite data of the rest %.2f ms\n", 100.0 * WidePix[1] / WidePix[0], WideT[5] / 1000.0 / fr, WideT[6] / 1000.0 / fr);
+
+  if(RotHires)
+   MDFN_printf("[VDP2]  of comparing, drawing the rotation layer: %.2f ms per 240 lines\n", WideT[7] / 1000.0 / fr);
  }
 }
 

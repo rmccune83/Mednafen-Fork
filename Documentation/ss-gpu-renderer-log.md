@@ -1522,3 +1522,66 @@ At 4x with all options off, unless stated. Same 12 scenes as in the previous ent
 
 - Unzoomed sprites turned by 90 degrees. The code handles them, but none of the scenes was checked for one.
 - The Linux build, and other GPUs.
+
+---
+
+## Rotation layers at the output resolution (`ss.vdp2.rotation_hires`)
+
+**Date:** 2026-12-22
+**Status:** done on Windows (MSYS2 MINGW64, AMD RX 9070 XT), not committed. Off by default. Not built on Linux and not ported to the libretro core.
+
+The VDP2's rotation layers, RBG0 and RBG1, are the Saturn's "infinite plane": ground, water and sky up to the horizon, and backgrounds that turn and zoom. Until now an enlarged picture showed them as enlarged 1x pixels. With this option their maps are sampled once for every output pixel. Nothing is smoothed or invented: the extra detail is in the maps, and 1x sampling skips it.
+
+It needs `ss.vdp1.renderer opengl` and `ss.vdp1.scale` 2 or above, like the other enhancements, although the work is done on the CPU.
+
+### How it works
+
+- **Sample positions.** Output pixel (s, r) of an original pixel at scale N is sampled s/N of a pixel to the right and r/N of a line down. The first output pixel of each block is exactly the 1x pixel.
+- **In between lines.** The start of the next line is predicted from this line's parameters (`DXst`, `DYst`, `DKAst`). If the game changes the parameters line after line, the last change is continued if it is an even one, and dropped if not. A change on a single line, such as a split screen, starts afresh.
+- **Perspective.** The coefficient (the scale of a line or dot) is interpolated through its reciprocal, which changes evenly over the screen in perspective.
+- **Without a coefficient table,** mirrored layers and those turned by right angles are sampled from the other end of the block, so that they come out as whole blocks.
+- **Interlace.** The rows of a field cover half of the distance between its lines, starting at the field's own position.
+- **Mixing.** The enlarged mix from the sprite work is used. An output pixel is copied from the 1x line if its sprite word and its rotation layer entries are the same as there, or if the layers are hidden; the rest are mixed again. The layers are not drawn where something opaque covers them.
+
+### Changes
+
+| File | Change |
+|---|---|
+| `src/ss/vdp2_render.cpp` | `WideRot...` functions, `DrawWideRBG` and `WideRotGather()`; the enlarged mix in `DrawLine()` also runs for lines without enlarged sprite data if a rotation layer is active, and mesh blending uses the enlarged layers. |
+| `src/ss/vdp2_render.h`, `src/ss/vdp2.cpp` | Per line, how much the start position and the table position change to the next line. |
+| `src/ss/ss.cpp`, `src/ss/vdp2.h` | The setting. |
+
+### Findings
+
+- **Sonic R:** paving, kerbs, manholes and water are RBG0. The raised track, walls and characters are VDP1 polygons, the skyline is NBG0. A sprite window trims the horizon; the GPU renderer already draws that at Nx, so the sloped edge is sharp.
+- **Street Racer** uses three set-ups: RBG0 and RBG1 blended for one player (the track, and shadows and light on it), one plane changed halfway down the screen for two, and parameter sets A and B side by side, chosen by a window, for four. The first version left RBG1 at 1x, so only the shadows' edges became sharp; that is why RBG1 is covered.
+- **Most of the time went into drawing what could not be seen.** Leaving out pixels hidden by polygons, and replacing branches with counters where neighbouring pixels differ irregularly, took Sonic R at 4x from 81 to about 110 fps.
+
+### Results
+
+| Check | Result |
+|---|---|
+| Setting off, against the 1x picture enlarged (Sonic R, Street Racer, Zen Nihon Pro Wres, Code R; headless) | Identical |
+| Setting on, first pixel of every block against 1x: Sonic R (six scenes, 4x and 3x), Street Racer with one, two and four players (4x) | Identical; 7 to 35% of all pixels changed |
+| The same, Zen Nihon Pro Wres (704 x 480 interlaced) | 12,000 to 26,000 of 337,920 differ, as expected: positions half a line and fractions of a table entry in between are now used |
+| Emulated state, setting off against on, with and without `mesh_blend` (Sonic R, Street Racer) | Identical |
+| 3,000 random register set-ups (below) | Every compared pixel identical |
+| Speed, Sonic R, unthrottled (this game needs 60) | 4x: 175 fps off, about 108 on. 8x: 109 off, about 50 on |
+| Speed, Street Racer, unthrottled (European version, needs 50) | 4x: 66 to 77 fps on. 8x: 24 to 32, too slow |
+
+**The random test.** A separate program links the emulator's VDP2 renderer and feeds it random registers, maps, coefficient tables, windows and sprite data. The expected value of each output pixel comes from the 1x renderer, run with the layers' start shifted by that fraction of a pixel. Coefficients were constant in most set-ups; where they varied, only the first pixel of each block was compared. It covered RBG0, RBG1 and both, all four parameter modes, coefficients per line and per dot, bitmaps, all three colour RAM modes, 320 to 704 wide, interlace, mosaic, split screens, mesh blending, and scales 2, 3, 4 and 8. It found one fault, since fixed: with coefficients per dot, or both parameter sets on a line, some pixels next to enlarged sprites used another pixel's coefficient. Four-player Street Racer had shown it. The program is not in the repository.
+
+### Known limits
+
+- Close to the viewer, where one map pixel covers many screen pixels, there is little to gain.
+- Far away the layer still skips map pixels, so the distance can shimmer in motion. Several samples per output pixel would calm it, at a price in speed.
+- The boundary between parameter sets A and B, the edges of rectangular and line windows, and transparency from coefficients stay at 1x.
+- Lines with mosaic on the layer, with the gradation function, and the exclusive (31 kHz) monitor modes stay at 1x.
+- Where a game's own coefficient table has small steps, they show as small kinks in long lines (Sonic R, about every 50 lines).
+- The normal scroll layers (NBG0 to NBG3) are not changed. They have no detail to add unless a game shrinks them.
+
+### Not verified
+
+- The picture in motion. Only stills were looked at.
+- The Linux build, other processors, and speed on the Intel laptop, where the VDP2 thread was already the limit in Zen Nihon Pro Wres.
+- Values in between coefficients that vary, other than by eye in the games above.
