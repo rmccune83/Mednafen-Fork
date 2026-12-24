@@ -26,6 +26,7 @@ Standing requirements:
 | L3 | libretro port: enlarged output through VDP2 (scale, gap filling, triangles, mesh blend options), interlaced modes per sub-row | Done on Windows: savestates identical to software at 2x and 4x; the optimised enlarged mix gives the same frames as mixing every pixel at 2x, 3x and 4x (BIOS, Sonic R, Zen Nihon Pro Wres, including interlaced 704-wide); every deinterlacer setting exact against software where nothing GPU-drawn shows; stock build unchanged. Not yet run in RetroArch by hand. |
 | L4 | libretro port: adaptive deinterlacer, FastMAD at scale above 1, no deinterlacer allocation during play | Done on Windows: unit test of both methods (no game needed), exact against software at 2x and 4x on a fade, option change during play, stock build identical to before, both deinterlacer code paths (SSE2 and plain C) identical. Not yet looked at by a person on a moving interlaced picture. Continued (committed `54e09a5`): VDP1 rows spread over double-density line pairs at scale above 1 (hairlines at moving edges gone), Adaptive deinterlacing a line's rows together. |
 | L5 | libretro port: Batocera v44 install (curl one-liner writing a userdata core and links into `/usr`; fallback: custom image) | Installer working on the user's Batocera 44 box (2026-12-05, confirmed 2026-12-10). Updater and Ports entry written 2026-12-10; first GitHub release not yet published. See `ss-gpu-renderer-batocera.md`. |
+| L7 | libretro port: sub-pixel corners, sprite filter, even enlargement, rotation layers at output resolution, VDP2 threads | Done on Windows and Linux (2026-12-23), uncommitted: savestates identical to software with everything on, frames identical for 1 to 8 threads, stock build unchanged in output and speed. Not tried by hand in RetroArch |
 
 ---
 
@@ -1715,3 +1716,62 @@ Frames per second, unthrottled, software renderer, median of 3:
 
 - Linux, the Intel laptop, netplay, and play beyond the first two minutes of each game.
 - "Digital Monster Version S", which hangs with full emulation according to a comment in `db.cpp`. ST-V games.
+
+---
+
+## L7: libretro port: sub-pixel corners, sprite filter, rotation layers at output resolution, VDP2 threads
+
+### Status
+
+2026-12-23. Done and tested on Windows and Linux in `C:\Code\beetle-saturn-libretro`, branch `fork-updates` (base `e0a1d64`), uncommitted. Source: this fork's branch `full-cpu-cache` at `cda7b97`.
+
+| Fork commit | In the libretro core |
+|---|---|
+| `64458a2` sub-pixel corners | `beetle_saturn_vdp1_subpixel` |
+| `d95e608` sprite filter, even enlargement of unzoomed sprites | `beetle_saturn_vdp1_sprite_filter`; the even enlargement is always on above 1x |
+| `b79ca94` rotation layers at output resolution | `beetle_saturn_vdp2_rotation_hires` |
+| `8d2b614` VDP2 threads, unchanged pixels reused | `beetle_saturn_vdp2_threads` (`1` by default); the reuse is always on above 1x |
+| `cda7b97` full CPU cache | Nothing to port: the core has `beetle_saturn_cpucache_emumode` |
+| MCP server, debugger and driver changes | Left out: standalone only |
+
+### Differences from the fork
+
+- Threads hand lines over without locks or timed waits: each has its own read position in the command queue and claims lines with a compare-and-swap; idle threads park on an eventcount. The state of each is in `struct LineRenderer`, allocated at load.
+- Rotation values of the line before are only used where that line had rotation layers (`rv_valid`), because this core computes them only on such lines.
+- The SH-2 JIT is off while sub-pixel corners are active, since the tracker follows the interpreter.
+- All of it is under `HAVE_VDP1_HWR`.
+
+### Checks
+
+| Check | Result |
+|---|---|
+| `vdp1_hwr_test.sh 3000`, Windows, new checks 11 to 14 included | All pass; check 8 skipped |
+| `vdp2_rot_test.py` (new) | 360 random setups pass on an earlier build of this work, the final code passes 40 on Windows and 12 on Linux (llvmpipe) |
+| Three faults put into the VDP2 code on purpose | All found by `vdp2_rot_test.py` (one only after blended sprites were made common in its setups) |
+| Burning Rangers, Street Racer, Sonic R with rotation layers enlarged | States as software's; frames identical with 1, 4 and 8 threads and with every pixel mixed |
+| Unevenly enlarged blocks at 4x, one frame | 26,665 of 79,200 before, 608 now |
+| Stock build against the one before, 3 games, 3,000 frames | States and frames identical |
+| `check_lockfree.py`, and on Linux the VDP2 slot, deinterlacer, SH-2 multiplier, scheduler and JIT tests | Pass (run before the last small edits to the VDP2 files) |
+| ThreadSanitizer on `renderer_thread_test.c`, 1 to 8 threads | No warnings |
+| Windows, Linux, and MinGW-w64 cross builds | Clean |
+
+### Speed
+
+Frames per second, unthrottled, Street Racer, 3,000 frames, best of 2:
+
+| Build | 4x | 8x |
+|---|---|---|
+| Before | 359.5 | 290.8 |
+| 1 thread | 352.2 | 296.9 |
+| 2 threads | 347.7 | 356.8 |
+| 4 threads | 342.3 | 348.8 |
+| Rotation layers enlarged, 1 thread | 222.1 | 118.6 |
+| Rotation layers enlarged, 4 threads | 338.5 | 296.9 |
+
+On this machine VDP2 rendering is not the limit at 4x, so more threads only help there with enlarged rotation layers. Stock build: 326.1 fps before, 327.4 after (Street Racer, best of 9).
+
+### Not verified
+
+- Check 8 of the renderer test: no interlaced game on this machine now. Interlaced modes are covered by `vdp2_rot_test.py` only.
+- By hand in RetroArch, on Batocera, or on a weaker machine.
+- "Digital Monster Version S" with full cache emulation.

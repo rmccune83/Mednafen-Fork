@@ -46,7 +46,11 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 | `libretro.c`, `libretro_core_options.h`, `libretro_settings.c/.h` | Options `beetle_saturn_vdp1_renderer` (`software`/`opengl`), `_vdp1_scale` (`1x`..`8x`), `_vdp1_fill_gaps`, `_vdp1_triangles` (off by default, labelled experimental: known faults, user's decision 2026-12-04), `_vdp1_mesh_blend`, all read at load. `out_scale` (from `VDP1_HWR_OutScale()`, so 1 if OpenGL failed): surface, geometry and pushed frame N times larger; `LineWidths`/`DisplayRect` stay in original units. Per-sub-row deinterlacing (`deint_process()`, `deint_sub[7]`); `deint_reserve()` sizes their history (L4); deinterlacer value `adaptive`. No lending of interlaced frames above 1x. |
 | `Makefile`, `Makefile.common` | `HAVE_VDP1_HWR` (default 0): adds the sources and `-DHAVE_VDP1_HWR`, renames the target to `mednafen_saturn_hw`, `-ldl` on Linux. |
 | `mednafen/video/Deinterlacer.c`, `.h` | L4: `DEINT_ADAPTIVE` (`deint_adaptive()`, C89 translation of the fork's `Deinterlacer_Adaptive`), `Deinterlacer_Reserve()` (history allocated at load / option change only; `Process` allocates nothing), FastMAD on reserved buffers without the one-million-pixel cap. `Deinterlacer_ProcessRows()`: Adaptive at scale N takes a line's N rows together (one motion decision per line, widened by one original pixel, moving pixels interpolated between the neighbouring lines; 1x unchanged). |
+| `mednafen/ss/subpix.inc`, `subpix.h` | L7: follows the SH-2s' calculations for sub-pixel corners. Hooks in `sh7095.inc`, `sh7095s_rsu.inc`, `scu.inc` and `ss.c`. The SH-2 JIT is off while it is active. |
+| `mednafen/ss/shaders/vdp1_hwr_filter.glsl` | L7: the sprite filter, included in the other shaders by the generator. |
+| `mednafen/ss/vdp2_rot_hires.inc` | L7: rotation layers at output resolution, included by `vdp2_render.c`. |
 | `tools/vdp1_hwr_test.sh` | The renderer test (see below). |
+| `tools/vdp2_rot_test.py` | L7: enlarged rotation layers and VDP2 threads, with random VDP2 setups; needs no BIOS or game. |
 | `tools/deinterlacer_test.c`, `.sh` | The deinterlacer test (Adaptive and FastMAD; see below). |
 | `tools/batocera/` | The Batocera installer (step 3): `install.sh`, `uninstall.sh`, `saturn-hw-ctl`, `es_overlay.py`, `mednafen_saturn_hw.service`; `make_payload.sh` builds the folder to copy to the box, `install_test.sh` tests it all against a fake Batocera root. See [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). |
 | `tools/headless_runner.c` | The tree's minimal frontend. Added for the port: on Windows it pins the core's `time()` imports, so runs are reproducible (the SMPC RTC reads the host clock); `RUNNER_DUMP` writes only the last frame; `RUNNER_RELOAD=N` loads the game a second time in the same process (L2). |
@@ -59,7 +63,16 @@ Keep this file current: update "Current state" and "Next steps" whenever a step 
 - Left out: debug dumps (`MDFN_SS_VDP1_HWR_DUMP`, `HWR_DumpRequest`) and the emulation-side `MDFN_SS_PERF` hook timing. Kept: `MDFN_SS_VDP1_HWR_FORCEMODES`.
 - VDP2 side (L3): output size follows whether the renderer came up (the fork followed the settings); `DisplayRect`/`LineWidths` stay in original units (the fork scaled them); deinterlacing per sub-row is in `libretro.c` (the fork's was in `MDFNI_Emulate`); no microsecond timing reports.
 
-## Current state (2026-12-04)
+## Current state (2026-12-23)
+
+**L7 done, not committed (2026-12-23)**: the fork's work of 2026-12-22 is in the libretro tree, on branch `fork-updates` (base `e0a1d64`), taken from the fork's branch `full-cpu-cache` (`cda7b97`): sub-pixel corners, the sprite filter, even enlargement of unzoomed sprites, rotation layers at output resolution, VDP2 rendering threads and the reuse of unchanged pixels. Four new options, see the table below. The full CPU cache setting needed no port: the core has it as `beetle_saturn_cpucache_emumode`. Not tried in RetroArch by hand yet, and check 8 of the renderer test has not been run with it (no interlaced game on this machine now). Details in log entry L7.
+
+| Option | Fork setting | Values |
+|---|---|---|
+| `beetle_saturn_vdp1_subpixel` | `ss.vdp1.subpixel` | `disabled` (default), `enabled` |
+| `beetle_saturn_vdp1_sprite_filter` | `ss.vdp1.sprite_filter` | `disabled` (default), `enabled` |
+| `beetle_saturn_vdp2_rotation_hires` | `ss.vdp2.rotation_hires` | `disabled` (default), `enabled` |
+| `beetle_saturn_vdp2_threads` | `ss.vdp2.threads` | `1` (default), `auto`, `2` to `8` |
 
 **L1 done**: the renderer runs at 1x (comparison only) in Beetle Saturn HW on Windows. Zero mismatched pixels against the software VDP1 in all four games (10,000 frames of attract mode each) and in the BIOS, also with all write modes forced. Savestates and frames identical to the unmodified core, and between `software` and `opengl`.
 
@@ -121,6 +134,14 @@ MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro &&
 ```
 
 Adds about 5 minutes. Without the variable, check 8 is skipped.
+
+### The rotation layer and thread test (needs no BIOS or game)
+
+```sh
+MSYSTEM=MINGW64 /c/msys64/usr/bin/bash -lc "cd /c/Code/beetle-saturn-libretro && CC=gcc python tools/vdp2_rot_test.py"
+```
+
+40 random VDP2 setups by default (`[SETUPS [FIRST]]`). What it checks is at the top of the file. Checks 11 to 14 of `vdp1_hwr_test.sh` cover the other parts of L7: even enlargement, the sprite filter, sub-pixel corners, threads.
 
 ### The deinterlacer test (needs no game)
 
@@ -199,13 +220,15 @@ Done (log entry L2). Left for the user: commit the crash-on-exit fix in the libr
 - Researched 2026-12-04; then nothing built or installed. The findings and the proposed plan (a curl install writing to `/userdata` and to links in `/usr`, with a custom image as the fallback) are in [ss-gpu-renderer-batocera.md](ss-gpu-renderer-batocera.md). Step 2 is done; next are the box checks listed there (Batocera 44's glibc is 2.43, newer than the 2.38 the WSL2 build needs, so the WSL2 `.so` can be used).
 - Correction: Batocera's Saturn core is `beetle-saturn` (`/usr/lib/libretro/beetle-saturn_libretro.so`), not `mednafen_saturn`.
 
+### 4. Try L7 in RetroArch (with the user), then commit
+
+- By hand: Sega Touring Car Championship with sub-pixel corners, Sonic R and Street Racer with rotation layers at output resolution and 1, 2 and 4 threads, a 2D game with sprite edge smoothing.
+- Run check 8 of the renderer test when an interlaced game is at hand.
+- Speeds on a Batocera box with 1, 2 and 4 threads, to decide whether `auto` should be the default there.
+
 ## Open questions
 
-- Polygon corners on whole pixels show when enlarged: on the Saturn a polygon's corners reach the VDP1 as whole 1x pixels, so at scale above 1 a long edge tilts in jumps and gets kinks where polygons join (Sega Touring Car Championship, Country Circuit, where the grass or dirt meets the wall; YabaSanshiro upscaled shows the same). In the game's data, not the renderer. Fixed in the fork on 2026-12-22 with the option `ss.vdp1.subpixel`, which follows the games' SH-2 calculations; not ported to this core. A port needs the tracker (`src/ss/subpix.inc`) called before every SH-2 instruction and from both DMA units, and the renderer's fractional corners. See the log entry "Sub-pixel polygon corners (`ss.vdp1.subpixel`)".
-- Smooth sprites: the fork has an option for it since 2026-12-22 (`ss.vdp1.sprite_filter`), not ported to this core. It is all in `vdp1_hwr.cpp` (shaders, a colour table texture, exact texel steps for sprites that are not zoomed), plus `VDP2::GetSpriteColorState()`. See the log entry "Smooth sprites (`ss.vdp1.sprite_filter`)".
-- Rotation layers at the output resolution: the fork has an option for it since 2026-12-22 (`ss.vdp2.rotation_hires`), not ported to this core. It is all in the VDP2 renderer (`vdp2_render.cpp`; three more values per line from `vdp2.cpp`) and adds load to the VDP2 thread, which matters on Batocera boxes. See the log entry "Rotation layers at the output resolution (`ss.vdp2.rotation_hires`)".
-- Uneven sprite pixels: this core still enlarges unzoomed sprites with texels of different sizes (3 to 5 pixels at 4x) wherever it draws line by line (`mednafen/ss/vdp1_hwr.c`; not looked at in a running core, but the stepping code is the same). Fixed in the fork on 2026-12-22, for every scale above 1 and without a setting. Small enough to port on its own: `BlockSteps()`, `RT_SetupExact()` and the two places that use `exact_w` and `exact_h`. See the log entry "Even enlargement of unzoomed sprites".
-- VDP2 speed: since 2026-12-22 the fork can draw the enlarged picture with several threads (`ss.vdp2.threads`, default 1) and leaves pixels alone that are the same as in the row above, not ported to this core. The VDP2 thread is the limit on weaker machines, so this is worth porting; the renderer's state has to move from globals into one structure for each thread first. See the log entry "VDP2 speed: several rendering threads, unchanged pixels reused (`ss.vdp2.threads`)".
+- Polygon corners on whole pixels show when enlarged: the VDP1 gets a polygon's corners as whole 1x pixels, so at scale above 1 long edges tilt in jumps and get kinks where polygons join. `beetle_saturn_vdp1_subpixel` fixes it (ported in L7), at a cost in speed. See the log entry "Sub-pixel polygon corners (`ss.vdp1.subpixel`)".
 - Speed on weaker machines: on this one (RX 9070 XT) 4x costs about 8% unthrottled in Sonic R (261 to 240 fps); the fork's laptop was limited by the VDP2 thread at 3x and 4x in Zen Nihon Pro Wres (704 x 480 interlaced). Batocera boxes may be closer to the laptop.
 - Whether to keep `MDFN_SS_VDP1_HWR_FORCEMODES` and `MDFN_SS_VDP2_WIDE_BRUTE` (getenv in a libretro core) for upstream, or move them to a test-only build flag.
 - Memory at 8x: the surface is 5632 x 4608 x 4 bytes (104 MB), plus about 25 MB of output copies; allocated at load, not checked for failure in `alloc_surface()` (as before).
